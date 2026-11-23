@@ -75,10 +75,46 @@ history. A disabled context CLI result says `enabled: false` and has no receipt.
 Set the same policy for the daemon and child context commands; ask forwards it.
 
 Receipts retain source IDs, wiki hashes, bounded selection reasons, freshness
-metadata and unresolved gaps, rather than duplicate message bodies. Normal
+metadata, unresolved gaps and stage timings, rather than message bodies. Normal
 receipt retention is thirty days, while receipts attached to unresolved
 approvals remain available. Revision receipts retain their own evidence and
 previous owner instructions are read from the existing revision history.
+
+## Stage timings and the latency benchmark (#1730)
+
+A slow owner ask has several possible causes, so each receipt reports the
+stages of one shared-workflow preparation separately instead of one total:
+
+| Field | Meaning |
+| --- | --- |
+| `baseline_size` | Message and wiki page counts and character totals — how much baseline this ask had to build. No bodies. |
+| `baseline_elapsed_ms` | Deterministic baseline construction (conversation window plus initial wiki pages). |
+| `model_decision_elapsed_ms` | Measured model-call time inside the evidence loop. |
+| `retrieval_elapsed_ms` | Measured search/read time inside the evidence loop. |
+| `gate_wait_elapsed_ms` | Time queued for a CLI permit, when measured (#2012). |
+| `source_operations` | Retrieval operations executed; `0` for an acknowledgment that needs no lookup. |
+| `workflow_elapsed_ms` | The whole preparation, as the sum of its measured stages. |
+
+Every stage rounds up to the next millisecond, so a stage that ran is never
+reported as zero. Work outside the shared step (drafting, cards, delivery) is
+not in these fields; measure an owner ask's remaining time from its own
+records. These are timings and counts: no body, contact identifier, prompt or
+draft text enters a receipt.
+
+The benchmark is matched synthetic cases, never real conversation content. The
+live one (`channel-core/tests/draft_context_live.rs`) is opted into with
+`cargo test -p augmentagent-channel-core --test draft_context_live -- --ignored --nocapture`
+and prints one `SYNTHETIC_BENCHMARK_OBSERVATION` line per provider and case —
+evidence present, evidence missing, acknowledgment — carrying the stage
+timings above plus `case_elapsed_ms` (the shared step and that case's drafting
+call, so the remainder is work outside the shared step). A provider that
+cannot be built is reported as `"result":"unavailable"` rather than skipped.
+
+Each line is one observation of one run: latency and reliability population
+rates cannot be read out of a handful of them, and a fallback-chain line
+states the chain's result, not the head provider's. Collect these observations
+before changing retrieval strategy, since a recovery change measured against
+an unknown baseline cannot be shown to have helped.
 
 ## Revisions: edit first (#2012)
 
@@ -167,6 +203,13 @@ and 44.48 seconds respectively. These are individual observations, not populatio
 estimates of recall or faithfulness, and do not establish live behavior for
 other providers. There is no measured before/after owner-edit rate yet; collect
 that through existing revision records rather than inventing a success metric.
+
+Two review-only production asks later reached the 90-second evidence deadline
+and returned a supported draft carrying the incomplete-review warning, inside
+an owner ask dominated by work outside the shared step. Two observations are
+not a failure rate. The stage timings above are the "before" side of that
+comparison; #1730 selects no recovery change and leaves retrieval strategy,
+source scope, read-only retrieval and send approvals as they were.
 
 Receipts cover the shared context step. Existing channel-specific draft tools
 (such as additional wiki or image reads) retain their existing tracing; this

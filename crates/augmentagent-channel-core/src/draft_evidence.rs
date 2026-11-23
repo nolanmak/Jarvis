@@ -121,20 +121,25 @@ pub struct EvidenceOutcome {
 }
 
 impl EvidenceOutcome {
+    /// Measured time this check spent in one kind of step, so a receipt can
+    /// separate model latency from retrieval latency (#1730).
+    pub fn elapsed_ms_for(&self, kind: StepKind) -> u64 {
+        self.step_timings
+            .iter()
+            .filter(|step| step.kind == kind)
+            .map(|step| step.elapsed_ms)
+            .sum()
+    }
+
     pub fn budget_consumer(&self) -> BudgetConsumer {
-        let total = |kind| {
-            self.step_timings
-                .iter()
-                .filter(|step| step.kind == kind)
-                .map(|step| step.elapsed_ms)
-                .sum::<u64>()
-        };
-        let model = total(StepKind::ModelDecision);
+        let model = self.elapsed_ms_for(StepKind::ModelDecision);
         if self.step_timings.is_empty() {
             BudgetConsumer::None
-        } else if total(StepKind::GateWait) > model.max(total(StepKind::Retrieval)) {
+        } else if self.elapsed_ms_for(StepKind::GateWait)
+            > model.max(self.elapsed_ms_for(StepKind::Retrieval))
+        {
             BudgetConsumer::GateWait
-        } else if total(StepKind::Retrieval) > model {
+        } else if self.elapsed_ms_for(StepKind::Retrieval) > model {
             BudgetConsumer::Retrieval
         } else {
             BudgetConsumer::ModelDecision
