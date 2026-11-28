@@ -1,6 +1,7 @@
 //! `augmentagent` binary.
 
 mod approval_context;
+mod crm_cmd;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
@@ -561,6 +562,12 @@ enum Cmd {
         /// Video codec.
         #[arg(long, default_value = "h264")]
         codec: String,
+    },
+    /// Self-maintaining CRM jobs over the wiki (#2790): `crm tags` classifies
+    /// significant contacts into category tags with evidence (#2793).
+    Crm {
+        #[command(subcommand)]
+        op: crm_cmd::CrmOp,
     },
     /// Per-recipient tone-mirroring (#73): backfill sent history, refresh
     /// per-scope voice profiles, and sweep stale rows on a schedule.
@@ -5820,6 +5827,7 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Render { props, out, codec } => run_render(props, out, codec).await,
+        Cmd::Crm { ref op } => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
         Cmd::Tone { op } => match op {
             ToneOp::Backfill { account, limit, since } => {
                 run_tone_backfill(store, account, limit, since).await

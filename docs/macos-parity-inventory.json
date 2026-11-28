@@ -1366,6 +1366,20 @@
     "evidence": null
   },
   {
+    "id": "cli:crm",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux exposes augmentagent crm; record its command-specific effects and authorization.",
+    "macos_target": "Mac exposes augmentagent crm with the same results, side effects and guards.",
+    "prerequisites": [
+      "Rust CLI",
+      "selected feature credentials or synthetic fixtures"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run augmentagent crm --help on both hosts, then add a synthetic behavior/guard test for this command.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:tone",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent tone; record its command-specific effects and authorization.",
@@ -3571,6 +3585,34 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1255",
     "test_plan": "Install the equivalent of augmentagent-telegram-capture.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-crm-tags.service",
+    "source": "systemd/augmentagent-crm-tags.service",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.service systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.service with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-crm-tags.timer",
+    "source": "systemd/augmentagent-crm-tags.timer",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.timer systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.timer with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.timer in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
     "status": "unverified",
     "evidence": null
   },

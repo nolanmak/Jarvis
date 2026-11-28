@@ -104,7 +104,9 @@ fn read_page(root: &Path, path: &Path, seed: &mut ContextSeed) {
     }
     match std::fs::read_to_string(path) {
         Ok(raw) => {
-            let (text, truncated) = bounded(&raw, PAGE_CHAR_BUDGET);
+            // Owner-only tags (#2793) never enter a draft prompt.
+            let visible = augmentagent_wiki::tags::redact_owner_only(&raw);
+            let (text, truncated) = bounded(&visible, PAGE_CHAR_BUDGET);
             if truncated {
                 seed.gaps.push(format!(
                     "Wiki source truncated; retrieve relevant remainder: {relative}"
