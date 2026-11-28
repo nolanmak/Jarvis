@@ -209,3 +209,19 @@ test("composer errors render inline with the code for the turn_id retention rule
   assert.equal(bad.status, 400);
   assert.equal(bad.headers.get("x-jarvis-error"), "bad_request");
 });
+
+// Live E2E: the first turn auto-titles the thread, but the chat header kept
+// saying "New thread" until a full reload. Every log refresh must also swap
+// the header out of band with the current title.
+test("a log refresh also refreshes the thread header out of band", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t-empty/log");
+  assert.match(html, /<header id="thread-header" class="j-head" hx-swap-oob="true">/);
+  assert.match(html, /<h1 id="thread-title">[^<]+<\/h1>/);
+});
+
+test("the full page renders exactly one thread header", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/?thread=t-empty");
+  assert.equal((html.match(/id="thread-header"/g) || []).length, 1);
+});

@@ -43,3 +43,4 @@
   <% } %>
 <% }) %>
 </div>
+<% if (locals.thread && !locals.inPage) { %><%- include("thread-header", { thread, missing: false, oob: true }) %><% } %>
