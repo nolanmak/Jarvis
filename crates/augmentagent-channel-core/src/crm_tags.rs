@@ -337,7 +337,7 @@ pub fn parse_answer(raw: &str, allowed: &BTreeSet<String>, min_confidence: f64) 
     let mut out: Vec<TagFinding> = Vec::new();
     for t in answer.tags {
         let tag = t.tag.trim().to_string();
-        if !tags::is_known_tag(&tag) || !(t.confidence >= min_confidence) {
+        if !tags::is_known_tag(&tag) || t.confidence.is_nan() || t.confidence < min_confidence {
             continue;
         }
         let evidence = if tag == "romantic" {

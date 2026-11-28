@@ -94,7 +94,7 @@ struct RawTags {
 
 fn string_list(v: &serde_yaml_ng::Value) -> Vec<String> {
     match v {
-        serde_yaml_ng::Value::Sequence(items) => items.iter().filter_map(|i| scalar(i)).collect(),
+        serde_yaml_ng::Value::Sequence(items) => items.iter().filter_map(scalar).collect(),
         other => scalar(other).into_iter().collect(),
     }
 }
