@@ -129,36 +129,59 @@ test("outside Access mode nothing changes: a JWT does not replace the key", asyn
 
 const CLIENT_PATH = path.join(__dirname, "..", "public", "js", "admin-auth.js");
 
-async function runClient(modeResponse) {
+// Minimal DOM: #key-gate holding the Unlock button, and #admin-body which the
+// page's unlock handler reveals on a successful load.
+function classList(initial) {
+  const set = new Set(initial);
+  return { add: (c) => set.add(c), remove: (c) => set.delete(c), contains: (c) => set.has(c) };
+}
+
+async function runClient(modeResponse, { unlockLoads = true } = {}) {
   const calls = [];
+  const observers = [];
   let clicks = 0;
-  const classes = new Set();
-  const unlock = { click() { clicks++; } };
-  const gate = {
-    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c) },
-    querySelector: (sel) => (sel === "button" ? unlock : null),
+  const body = { classList: classList(["hidden"]) };
+  const unlock = {
+    click() {
+      clicks++;
+      if (!unlockLoads) return; // e.g. the handler is blocked or the load 401s
+      body.classList.remove("hidden");
+      for (const o of observers) if (o.target === body && !o.done) o.cb([]);
+    },
   };
+  const gate = { classList: classList([]), querySelector: (sel) => (sel === "button" ? unlock : null) };
   const document = {
     readyState: "complete",
-    getElementById: (id) => (id === "key-gate" ? gate : null),
+    getElementById: (id) => ({ "key-gate": gate, "admin-body": body })[id] || null,
     addEventListener() {},
   };
+  class MutationObserver {
+    constructor(cb) { this.cb = cb; this.done = false; observers.push(this); }
+    observe(target) { this.target = target; }
+    disconnect() { this.done = true; }
+  }
   const fetch = async (url, init) => {
     calls.push({ url, init });
     if (modeResponse instanceof Error) throw modeResponse;
     return { ok: modeResponse.status === 200, status: modeResponse.status, json: async () => modeResponse.body };
   };
-  vm.runInNewContext(fs.readFileSync(CLIENT_PATH, "utf8"), { document, fetch, window: {}, console });
+  vm.runInNewContext(fs.readFileSync(CLIENT_PATH, "utf8"), { document, fetch, MutationObserver, console });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
-  return { calls, clicks, hidden: classes.has("hidden") };
+  return { calls, clicks, hidden: gate.classList.contains("hidden") };
 }
 
 test("admin-auth.js hides the key field and unlocks when keyRequired is false", async () => {
   const out = await runClient({ status: 200, body: { access: true, keyRequired: false } });
   assert.equal(out.calls[0].url, "/api/auth/mode");
-  assert.equal(out.hidden, true, "key field hidden in Access mode");
   assert.equal(out.clicks, 1, "page loads without a key");
+  assert.equal(out.hidden, true, "key field hidden in Access mode");
+});
+
+test("admin-auth.js keeps the key field when the keyless unlock does not load", async () => {
+  const out = await runClient({ status: 200, body: { access: true, keyRequired: false } }, { unlockLoads: false });
+  assert.equal(out.clicks, 1);
+  assert.equal(out.hidden, false, "no blank page: the field and its error stay");
 });
 
 test("admin-auth.js leaves the key field alone when the key is required or the check fails", async () => {
