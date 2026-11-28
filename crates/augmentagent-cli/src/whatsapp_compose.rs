@@ -8,8 +8,10 @@
 //! exactly that path, so there is no new send code. It is a synthetic
 //! `emails` row (`platform = whatsapp`, `kind = compose`, `accountEntityId =
 //! whatsapp-history`, `thread_id = whatsapp-history:<jid>`) plus one pending
-//! action whose draft is the owner's text. Approve runs
-//! `whatsapp_history::approve`, which re-checks the outbound denial list.
+//! action whose draft is the owner's text. Approve goes through the single
+//! `whatsapp_history::WhatsappSender` seam (today `ManualPaste`, which
+//! re-checks the outbound denial list), so an automatic sender can replace
+//! it later without changing compose.
 //!
 //! Resolution fails closed:
 //!

@@ -15438,10 +15438,10 @@ impl ReplyApprover {
         if action.email.platform == imessage_send::PLATFORM {
             return self.approve_imessage(action_id, action).await;
         }
-        // #1765 — WhatsApp archive cards have no sender: Approve hands the
-        // owner the text to paste. Never the live sidecar, never Gmail.
+        // #1765 — WhatsApp archive and compose cards (#2829) go through the
+        // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
-            return whatsapp_history::approve(&self.store, action_id, &action);
+            return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
