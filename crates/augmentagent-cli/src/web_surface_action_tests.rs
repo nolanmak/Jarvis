@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::slack_approval_tests::{
     approver, pending_slack_reply, pending_slack_reply_numbered, send_mock, status, store,
 };
-use crate::web_surface::{resolve_action, web_outcome_json};
+use crate::web_surface::{resolve_action, web_outcome_json, web_send_at};
 
 /// Stands in for the Discord bot's card surface: records redraw requests.
 struct DiscordCards(Mutex<Vec<(String, String)>>);
@@ -121,7 +121,10 @@ async fn web_resolve_validates_verbs_and_notes() {
     );
     let unreadable = resolve_action(&approver, &id, "schedule", None, Some("whenever")).await;
     assert_eq!(unreadable.as_ref().unwrap_err().code, "bad_request");
-    assert!(!unreadable.unwrap_err().error.is_empty(), "the parser says why");
+    assert!(
+        !unreadable.unwrap_err().error.is_empty(),
+        "the parser says why"
+    );
     assert_eq!(
         code(resolve_action(&approver, &id, "schedule", None, Some("in 1m")).await),
         "bad_request",
@@ -231,17 +234,29 @@ async fn web_and_discord_send_now_racing_on_one_schedule_send_once() {
         discord.send_now(&id)
     );
     sends.assert_async().await;
-    let web_won = from_web.is_ok();
+    // The loser is refused without repeating anything: already resolved, or
+    // the handler's in-flight guard when it arrives mid-send.
+    let web_kind = match &from_web {
+        Ok(v) => v["outcome"]["kind"].as_str().unwrap().to_string(),
+        Err(e) => e.code.to_string(),
+    };
+    let web_won = web_kind == "approved";
     let discord_won = matches!(from_discord, ApprovalActionOutcome::Approved);
     assert!(web_won ^ discord_won, "{from_web:?} / {from_discord:?}");
     if web_won {
-        assert_eq!(from_web.unwrap()["outcome"]["kind"], "approved");
-        assert!(matches!(
-            from_discord,
-            ApprovalActionOutcome::AlreadyResolved { .. }
-        ));
+        assert!(
+            matches!(
+                &from_discord,
+                ApprovalActionOutcome::AlreadyResolved { .. }
+                    | ApprovalActionOutcome::Failed { .. }
+            ),
+            "{from_discord:?}"
+        );
     } else {
-        assert_eq!(from_web.unwrap_err().code, "already_resolved");
+        assert!(
+            ["already_resolved", "failed"].contains(&web_kind.as_str()),
+            "{from_web:?}"
+        );
     }
     assert_eq!(status(&store, &id), "sent");
     assert_eq!(
@@ -368,4 +383,28 @@ fn web_outcome_json_covers_every_outcome_variant() {
         web_outcome_json(&resolved).unwrap_err().code,
         "already_resolved"
     );
+}
+
+/// #2816 — `when` reads in the owner's zone: preset tokens like Discord's
+/// select, free text like Slack's custom time, and a bare hour asks which.
+#[test]
+fn web_send_at_reads_presets_and_free_text_in_the_owner_zone() {
+    use chrono::TimeZone;
+    use chrono_tz::America::New_York;
+    let now = New_York.with_ymd_and_hms(2026, 11, 28, 10, 0, 0).unwrap();
+    let at = |y, mo, d, h| {
+        New_York
+            .with_ymd_and_hms(y, mo, d, h, 0, 0)
+            .unwrap()
+            .timestamp_millis()
+    };
+    assert_eq!(web_send_at("next-0900", now), Ok(at(2026, 11, 29, 9)));
+    assert_eq!(web_send_at(" in1h ", now), Ok(at(2026, 11, 28, 11)));
+    assert_eq!(web_send_at("tomorrow 2pm", now), Ok(at(2026, 11, 29, 14)));
+    assert!(web_send_at("tomorrow 9", now)
+        .unwrap_err()
+        .contains("9am or 9pm"));
+    assert!(web_send_at("in 1m", now).unwrap_err().contains("too soon"));
+    assert!(web_send_at("in 90d", now).unwrap_err().contains("too far"));
+    assert!(web_send_at("whenever", now).is_err());
 }
