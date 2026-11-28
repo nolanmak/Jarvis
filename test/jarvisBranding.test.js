@@ -85,3 +85,20 @@ test('icon assets exist with the right formats and sizes', () => {
   const sizes = Array.from({ length: ico.readUInt16LE(4) }, (_, i) => ico[6 + i * 16] || 256).sort((a, b) => a - b);
   assert.deepEqual(sizes, [16, 32]);
 });
+
+test('legacy nav scrolls sideways on phones instead of widening the page', () => {
+  const html = ejs.render(read(path.join(views, 'partials', 'header.ejs')), { page: 'dashboard' });
+  const nav = html.match(/<div class="([^"]*)"[^>]*>\s*<a href="\/dashboard"/);
+  assert.ok(nav, 'nav link row found');
+  assert.match(nav[1], /\bj-navscroll\b/);
+  assert.match(nav[1], /\bmin-w-0\b/);
+  assert.match(html, /<a href="\/" class="[^"]*"[^>]*>\s*<img[^>]*src="\/logo\.svg"/, 'brand links to the app');
+  assert.match(html, /<div class="[^"]*\bhidden md:block\b[^"]*">\s*<span[^>]*>v[\d.]+<\/span>/, 'version hidden on phones');
+  const css = read(path.join(root, 'tailwind.input.css'));
+  const rule = css.match(/\.j-navscroll\s*\{([^}]*)\}/);
+  assert.ok(rule, '.j-navscroll rule exists');
+  assert.match(rule[1], /overflow-x:\s*auto/);
+  assert.match(rule[1], /scrollbar-width:\s*none/);
+  assert.match(css, /\.j-navscroll::-webkit-scrollbar\s*\{\s*display:\s*none/);
+  assert.match(css, /\.j-navscroll > a\s*\{[^}]*min-height:\s*44px/);
+});
