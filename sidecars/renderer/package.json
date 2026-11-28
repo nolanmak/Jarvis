@@ -11,7 +11,7 @@
     "ensure-browser": "remotion browser ensure"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.462",
+    "@remotion/bundler": "4.0.547",
     "@remotion/renderer": "4.0.462",
     "react": "19.1.0",
     "react-dom": "19.1.0",
