@@ -2090,12 +2090,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     continue;
                 }
                 let head = candidate_head.clone().unwrap_or_default();
-                let recorded = match serde_json::to_string(&record) { Ok(value) => value, Err(_) => continue };
+                // #2800: without strict protection GitHub reports a head that
+                // lacks main as CLEAN; ask whether a green one contains main.
+                let merge_state = match finalize::merge_state(row) {
+                    finalize::MergeState::Other if !heal && candidate.checks_green == Some(true) => {
+                        let contains = finalize::head_contains_main(repo_root, &repository, &head).await;
+                        let state = finalize::effective_merge_state(finalize::MergeState::Other, contains);
+                        if state == finalize::MergeState::Behind {
+                            info!(pr, "merge sweep: green head lacks current main; merging main in before merge");
+                        }
+                        state
+                    }
+                    state => state,
+                };
+                let Ok(recorded) = serde_json::to_string(&record) else {
+                    warn!(pr, "merge sweep skipped: opened-PR record not serializable"); continue;
+                };
                 // #2458: an uncarried update is authorized by the head it merged into.
                 let pending_carry = carry.as_ref().filter(|c| c.pending);
                 let authorized = pending_carry.map_or(head.as_str(), |c| c.reviewed_head.as_str());
                 let mut sweep_lease = match workflow::SweepGuard::acquire(&repository, issue, pr, branch, authorized, &recorded).await {
                     Ok(Some(lease)) => lease,
+                    // The lease logs which: busy, awaiting reverification, or a head/approval mismatch.
                     Ok(None) => { info!(pr, "merge sweep: workflow busy or approval evidence changed"); continue; }
                     Err(error) => { warn!(pr, "merge sweep lease unavailable: {error:#}"); continue; }
                 };
@@ -2107,7 +2123,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // #2458: green but BEHIND main under strict protection. Merge
                 // main in with a merge commit; checks rerun on it and a later
                 // tick merges it once green. No worker slot, no model call.
-                if heal || finalize::step(candidate.checks_green, finalize::merge_state(row)) == finalize::Step::UpdateBranch {
+                if heal || finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch {
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2133,6 +2149,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 }
                 let Some(readied) = ready_for_merge(repo_root, pr,
                     row.get("isDraft").and_then(serde_json::Value::as_bool),||sweep_lease.validate_note_dispatch()).await else {
+                    warn!(pr, "merge sweep skipped: draft state unknown or `gh pr ready` refused; retrying next sweep");
                     continue;
                 };
                 // Codex: a check can go green-to-red without a new commit —
@@ -2166,7 +2183,10 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     }
                     continue;
                 }
-                let merge_intent = match sweep_lease.merge_intent() { Ok(intent) => intent, Err(_) => continue };
+                let merge_intent = match sweep_lease.merge_intent() {
+                    Ok(intent) => intent,
+                    Err(error) => { warn!(pr, "merge sweep skipped: merge intent unavailable: {error:#}"); continue; }
+                };
                 if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
                     warn!(pr, "merge sweep ownership/head changed before merge: {error:#}"); continue;
                 }
@@ -18261,6 +18281,25 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         let run = src.find("async fn run_selected(").expect("run_once");
         let run_body = &src[run..run + src[run..].find("\n}\n").expect("end")];
         assert!(run_body.contains("independent.recorded_verdict()"), "the fresh lane records its verdict");
+    }
+
+    /// #2800: with strict protection off GitHub reports CLEAN for a head
+    /// that lacks main. The sweep must consult the head's main ancestry
+    /// before choosing merge over update-branch, or it either strands the
+    /// PR (merge refused forever) or merges a head never tested on main.
+    #[test]
+    fn sweep_takes_update_branch_for_a_green_head_lacking_main() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn merge_sweep_selected(").expect("the sweep");
+        let sweep = code_only(&src[start..start + src[start..].find("\n}\n").expect("end")]);
+        let ancestry = sweep.find("finalize::head_contains_main(").expect("the sweep reads main ancestry");
+        let effective = sweep.find("finalize::effective_merge_state(").expect("and folds it into the merge state");
+        let update = sweep.find("finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch")
+            .expect("update-branch is chosen from the effective state");
+        let lease = sweep.find("workflow::SweepGuard::acquire(").expect("the lease");
+        assert!(ancestry < effective && effective < lease && lease < update, "ancestry is read before the lease and the step");
+        assert!(!sweep.contains("finalize::step(candidate.checks_green, finalize::merge_state(row))"),
+            "GitHub's raw state alone cannot see a head behind main without strict protection");
     }
 
     /// TDD 3 / C3 (#1076) — a genuine Codex approval still unlocks the

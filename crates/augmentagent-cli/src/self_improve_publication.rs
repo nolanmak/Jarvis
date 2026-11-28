@@ -497,9 +497,26 @@ async fn require_direct_merge_protocol(github: &mut impl Github, repository: &st
     Ok(())
 }
 
-/// A head-only CAS cannot bind main. Require GitHub to atomically reject
-/// out-of-date branches, including administrator callers, during the mutation.
-async fn require_strict_integration(github: &mut impl Github, repository: &str) -> Result<()> {
+/// How main's protection keeps a merged head current with main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Integration {
+    /// GitHub atomically rejects an out-of-date head, admins included.
+    Strict,
+    /// #2800: required checks bind everyone (admins included), but the
+    /// up-to-date rule is off. Autoship enforces it: the exact head must
+    /// contain current main, read immediately before the mutation, and a
+    /// behind head takes the update-branch path first. Main can still move
+    /// in the moment between that read and GitHub's merge; strict
+    /// protection is the only thing that closes that window.
+    AppEnforced,
+}
+
+/// A head-only CAS cannot bind main. Prefer GitHub atomically rejecting
+/// out-of-date branches, admins included, during the mutation. When that
+/// rule is off but required checks still bind admins, autoship requires the
+/// head to contain current main itself (`require_head_contains_main`).
+/// Anything weaker refuses.
+async fn require_strict_integration(github: &mut impl Github, repository: &str) -> Result<Integration> {
     let rules = github
         .call(&["api", &format!("repos/{repository}/rules/branches/main")])
         .await;
@@ -537,7 +554,7 @@ async fn require_strict_integration(github: &mut impl Github, repository: &str) 
                         .as_array()
                         .is_some_and(|v| v.is_empty())
                 {
-                    return Ok(());
+                    return Ok(Integration::Strict);
                 }
             }
         }
@@ -569,12 +586,28 @@ async fn require_strict_integration(github: &mut impl Github, repository: &str) 
                     .and_then(|v| v.as_array())
                     .is_some_and(|v| !v.is_empty())
             });
-            if strict && admins && checks {
-                return Ok(());
+            if admins && checks {
+                return Ok(if strict { Integration::Strict } else { Integration::AppEnforced });
             }
         }
     }
     anyhow::bail!("merge-dependency:strict-integration-protection: main requires strict up-to-date required checks without actor bypass")
+}
+
+/// #2800: without strict protection, refuse unless the exact head already
+/// contains current main. GitHub's compare of `main...head` reports how many
+/// main commits the head lacks; anything but zero (or an unreadable answer)
+/// refuses, and the sweep merges main in before trying again.
+async fn require_head_contains_main(github: &mut impl Github, repository: &str, head: &str) -> Result<()> {
+    let raw = github
+        .call(&["api", &format!("repos/{repository}/compare/main...{head}")])
+        .await
+        .context("merge-dependency:behind-main: main ancestry unavailable")?;
+    anyhow::ensure!(
+        super::finalize::compare_contains_base(&raw) == Some(true),
+        "merge-dependency:behind-main: head {head} does not contain current main; update-branch first"
+    );
+    Ok(())
 }
 
 pub(super) fn accepted_merge_receipt(raw: &str, node: &str, pr: u64, head: &str, operation_id: &str) -> Result<MergeMutationReceipt> {
@@ -846,7 +879,7 @@ async fn merge_mutation(
         .filter(|s| !s.is_empty())
         .context("missing PR node identity")?;
     require_direct_merge_protocol(github, repository).await?;
-    require_strict_integration(github, repository).await?;
+    let integration = require_strict_integration(github, repository).await?;
     // Only a new dispatch needs current routing. Existing dispatched effects
     // above remain observation/recovery, even after an owner changes labels.
     if let Err(error)=github.authorize_new_merge(repository,pr).await {
@@ -854,6 +887,10 @@ async fn merge_mutation(
             store.cancel_unused_merge(lease,operation,chrono::Utc::now().timestamp_millis())?;
         }
         return Err(error);
+    }
+    // #2800: the last remote read before dispatch, to keep main's window short.
+    if integration == Integration::AppEnforced {
+        require_head_contains_main(github, repository, head).await?;
     }
     // The following synchronous transactions recheck owner controls and lease
     // after the last remote routing read, before reserving or dispatching.
@@ -1451,6 +1488,69 @@ mod tests {
                 .iter()
                 .any(|call| call.iter().any(|arg|arg.contains("mutation AutoshipMerge"))));
         }
+    }
+
+    /// #2800: Jarvis main at 2026-11-28 ~10Z: classic protection with
+    /// enforce_admins and four required checks, but `strict: false`, and a
+    /// ruleset holding only non_fast_forward/deletion. Every green, CLEAN
+    /// draft (#2701, #2741) was refused 61 times, and nothing merged.
+    fn non_strict_admin_protection(admins: bool) -> String {
+        serde_json::json!({"required_status_checks":{"strict":false,
+            "contexts":["privacy","node-release","targeted","gitleaks"]},
+            "enforce_admins":{"enabled":admins}}).to_string()
+    }
+    fn non_strict_fake(admins: bool, compare: Result<String>) -> MergeFake {
+        MergeFake {
+            replies: VecDeque::from([
+                Ok(merge_before("OPEN")),
+                Ok(r#"{"data":{"repository":{"mergeQueue":null}}}"#.into()),
+                Ok(r#"[{"type":"non_fast_forward","ruleset_id":25861241},{"type":"deletion","ruleset_id":25861241}]"#.into()),
+                Ok(non_strict_admin_protection(admins)),
+                compare,
+                Ok(mutation_response().to_string()),
+            ]),
+            calls: vec![],
+        }
+    }
+    fn mutated(github: &MergeFake) -> bool {
+        github.calls.iter().any(|call| call.iter().any(|arg| arg.contains("mutation AutoshipMerge")))
+    }
+
+    #[tokio::test]
+    async fn non_strict_protection_merges_a_green_head_that_contains_main() {
+        let current = r#"{"status":"ahead","ahead_by":3,"behind_by":0}"#;
+        let mut github = non_strict_fake(true, Ok(current.into()));
+        let receipt = merge_test(&mut github, "owner/repo", 12, "head", "op-1").await
+            .expect("required checks bind admins and the head contains main: merge")
+            .expect("receipt");
+        assert_eq!(receipt.client_mutation_id, "op-1");
+        let compare = github.calls.iter().position(|call| call[1] == "repos/owner/repo/compare/main...head")
+            .expect("the head's main ancestry is read");
+        let mutation = github.calls.iter().position(|call| call.iter().any(|arg| arg.contains("mutation AutoshipMerge"))).unwrap();
+        assert_eq!(compare + 1, mutation, "ancestry is the last read before the mutation");
+    }
+
+    #[tokio::test]
+    async fn non_strict_protection_never_merges_a_head_behind_main() {
+        for compare in [
+            Ok(r#"{"status":"diverged","ahead_by":3,"behind_by":2}"#.to_string()),
+            Ok(r#"{"status":"behind","ahead_by":0,"behind_by":1}"#.to_string()),
+            Ok(r#"{"message":"Not Found"}"#.to_string()),
+            Err(anyhow::anyhow!("HTTP 502")),
+        ] {
+            let mut github = non_strict_fake(true, compare);
+            let error = merge_test(&mut github, "owner/repo", 12, "head", "op-1").await.unwrap_err();
+            assert!(format!("{error:#}").starts_with("merge-dependency:behind-main"), "{error:#}");
+            assert!(!mutated(&github), "a head lacking main (or unknown ancestry) was merged");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_strict_protection_without_admin_enforcement_still_refuses() {
+        let mut github = non_strict_fake(false, Ok(r#"{"status":"ahead","behind_by":0}"#.into()));
+        let error = merge_test(&mut github, "owner/repo", 12, "head", "op-1").await.unwrap_err();
+        assert!(error.to_string().starts_with("merge-dependency:strict-integration-protection"));
+        assert!(!mutated(&github));
     }
 
     struct Fake {
