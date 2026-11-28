@@ -51,6 +51,7 @@ enum Op {
         action_id: String,
         verb: String,
         note: Option<String>,
+        when: Option<String>,
     },
 }
 
@@ -133,12 +134,20 @@ impl WebOps for WebSurface {
             action_id,
             verb,
             note,
+            when,
         } = op
         {
             let Some(actions) = &self.actions else {
                 return Err(OpError::new("internal", "approvals are not available"));
             };
-            return resolve_action(actions.as_ref(), &action_id, &verb, note.as_deref()).await;
+            return resolve_action(
+                actions.as_ref(),
+                &action_id,
+                &verb,
+                note.as_deref(),
+                when.as_deref(),
+            )
+            .await;
         }
         self.run(op).map_err(refusal)
     }
@@ -151,7 +160,9 @@ pub async fn resolve_action(
     action_id: &str,
     verb: &str,
     note: Option<&str>,
+    when: Option<&str>,
 ) -> Result<Value, OpError> {
+    let _ = when;
     if action_id.is_empty() {
         return Err(OpError::new("bad_request", "action_id is required"));
     }

@@ -12,7 +12,9 @@ use augmentagent_approval_discord::{
 };
 use serde_json::json;
 
-use crate::slack_approval_tests::{approver, pending_slack_reply, send_mock, status, store};
+use crate::slack_approval_tests::{
+    approver, pending_slack_reply, pending_slack_reply_numbered, send_mock, status, store,
+};
 use crate::web_surface::{resolve_action, web_outcome_json};
 
 /// Stands in for the Discord bot's card surface: records redraw requests.
@@ -47,7 +49,7 @@ async fn web_and_discord_racing_on_one_action_resolve_it_once_and_redraw_discord
     let discord = SyncingActionHandler::new("discord", Arc::clone(&approver), surfaces.clone());
 
     let (from_web, from_discord) = tokio::join!(
-        resolve_action(&web, &id, "approve", None),
+        resolve_action(&web, &id, "approve", None, None),
         discord.approve(&id)
     );
     sends.assert_async().await;
@@ -80,7 +82,7 @@ async fn web_and_discord_racing_on_one_action_resolve_it_once_and_redraw_discord
 
     // A later web resolve gets already_resolved and sends nothing.
     assert_eq!(
-        resolve_action(&web, &id, "skip", None)
+        resolve_action(&web, &id, "skip", None, None)
             .await
             .unwrap_err()
             .code,
@@ -97,26 +99,155 @@ async fn web_resolve_validates_verbs_and_notes() {
     let code =
         |r: Result<serde_json::Value, crate::web_surface_transport::OpError>| r.unwrap_err().code;
     assert_eq!(
-        code(resolve_action(&approver, &id, "revise", None).await),
+        code(resolve_action(&approver, &id, "revise", None, None).await),
         "bad_request"
     );
     assert_eq!(
-        code(resolve_action(&approver, &id, "revise", Some("  ")).await),
+        code(resolve_action(&approver, &id, "revise", Some("  "), None).await),
         "bad_request"
     );
     assert_eq!(
-        code(resolve_action(&approver, &id, "send_now", None).await),
+        code(resolve_action(&approver, &id, "explode", None, None).await),
+        "bad_request"
+    );
+    // #2816 — schedule needs a send time the owner's clock can read.
+    assert_eq!(
+        code(resolve_action(&approver, &id, "schedule", None, None).await),
         "bad_request"
     );
     assert_eq!(
-        code(resolve_action(&approver, "", "approve", None).await),
+        code(resolve_action(&approver, &id, "schedule", None, Some(" ")).await),
+        "bad_request"
+    );
+    let unreadable = resolve_action(&approver, &id, "schedule", None, Some("whenever")).await;
+    assert_eq!(unreadable.as_ref().unwrap_err().code, "bad_request");
+    assert!(!unreadable.unwrap_err().error.is_empty(), "the parser says why");
+    assert_eq!(
+        code(resolve_action(&approver, &id, "schedule", None, Some("in 1m")).await),
+        "bad_request",
+        "too soon is refused before the handler"
+    );
+    assert_eq!(
+        code(resolve_action(&approver, "", "approve", None, None).await),
         "bad_request"
     );
     assert_eq!(
-        code(resolve_action(&approver, "missing", "approve", None).await),
+        code(resolve_action(&approver, "missing", "approve", None, None).await),
         "action_not_found"
     );
     assert_eq!(status(&store, &id), "pending", "nothing was decided");
+}
+
+/// #2816 — every schedule verb from the web goes through the real approver
+/// and maps to its outcome JSON: a preset id and free text both arm the
+/// schedule, Back to queue disarms it, Cancel retires it and Send now sends
+/// once, from `scheduled` only.
+#[tokio::test]
+async fn web_schedule_verbs_arm_disarm_cancel_and_send_now() {
+    let (_d, store) = store();
+    let mut server = mockito::Server::new_async().await;
+    let sends = send_mock(&mut server, 1).await;
+    let approver: Arc<dyn ApprovalActionHandler> =
+        Arc::new(approver(Arc::clone(&store), &server.url()));
+    let web = SyncingActionHandler::new("web", Arc::clone(&approver), CardSurfaces::new());
+    let id = pending_slack_reply(&store);
+    let resolve = |verb: &'static str, when: Option<&'static str>| {
+        let (web, id) = (&web, id.clone());
+        async move { resolve_action(web, &id, verb, None, when).await }
+    };
+
+    let preset = resolve("schedule", Some("in1h")).await.unwrap();
+    assert_eq!(preset["outcome"]["kind"], "scheduled", "{preset}");
+    let local = preset["outcome"]["local"].as_str().unwrap().to_string();
+    assert!(!local.is_empty());
+    assert_eq!(
+        preset["outcome"]["summary"],
+        format!("Scheduled for {local}.")
+    );
+    assert_eq!(status(&store, &id), "scheduled");
+
+    assert_eq!(
+        resolve("back_to_queue", None).await.unwrap(),
+        json!({"outcome": {"kind": "unscheduled", "summary": "Back in the queue."}})
+    );
+    assert_eq!(status(&store, &id), "pending");
+    assert_eq!(
+        resolve("send_now", None).await.unwrap_err().code,
+        "already_resolved",
+        "send now only fires an armed schedule"
+    );
+    assert_eq!(status(&store, &id), "pending");
+
+    let free = resolve("schedule", Some("in 3h")).await.unwrap();
+    assert_eq!(free["outcome"]["kind"], "scheduled", "{free}");
+    assert_eq!(
+        resolve("send_now", None).await.unwrap(),
+        json!({"outcome": {"kind": "approved", "summary": "Approved and sent."}})
+    );
+    assert_eq!(status(&store, &id), "sent");
+    sends.assert_async().await;
+
+    let other = pending_slack_reply_numbered(&store, 2);
+    let armed = resolve_action(&web, &other, "schedule", None, Some("next-0900"))
+        .await
+        .unwrap();
+    assert_eq!(armed["outcome"]["kind"], "scheduled", "{armed}");
+    assert_eq!(
+        resolve_action(&web, &other, "cancel_schedule", None, None)
+            .await
+            .unwrap(),
+        json!({"outcome": {"kind": "cancelled_schedule", "summary": "Scheduled send cancelled."}})
+    );
+    assert_eq!(status(&store, &other), "rejected");
+    sends.assert_async().await;
+}
+
+/// #2816 — the owner taps Send now on the web while the same scheduled
+/// send's Discord notice gets its Send now click: one send, one winner, and
+/// the web-origin call redraws Discord.
+#[tokio::test]
+async fn web_and_discord_send_now_racing_on_one_schedule_send_once() {
+    let (_d, store) = store();
+    let id = pending_slack_reply(&store);
+    let mut server = mockito::Server::new_async().await;
+    let sends = send_mock(&mut server, 1).await;
+    let approver: Arc<dyn ApprovalActionHandler> =
+        Arc::new(approver(Arc::clone(&store), &server.url()));
+    let cards = Arc::new(DiscordCards(Mutex::default()));
+    let surfaces = CardSurfaces::new();
+    let card: Arc<dyn ApprovalCardSurface> = cards.clone();
+    surfaces.register(&card);
+    let web = SyncingActionHandler::new("web", Arc::clone(&approver), surfaces.clone());
+    let discord = SyncingActionHandler::new("discord", Arc::clone(&approver), surfaces.clone());
+
+    let armed = resolve_action(&web, &id, "schedule", None, Some("in2h"))
+        .await
+        .unwrap();
+    assert_eq!(armed["outcome"]["kind"], "scheduled", "{armed}");
+    cards.0.lock().unwrap().clear();
+
+    let (from_web, from_discord) = tokio::join!(
+        resolve_action(&web, &id, "send_now", None, None),
+        discord.send_now(&id)
+    );
+    sends.assert_async().await;
+    let web_won = from_web.is_ok();
+    let discord_won = matches!(from_discord, ApprovalActionOutcome::Approved);
+    assert!(web_won ^ discord_won, "{from_web:?} / {from_discord:?}");
+    if web_won {
+        assert_eq!(from_web.unwrap()["outcome"]["kind"], "approved");
+        assert!(matches!(
+            from_discord,
+            ApprovalActionOutcome::AlreadyResolved { .. }
+        ));
+    } else {
+        assert_eq!(from_web.unwrap_err().code, "already_resolved");
+    }
+    assert_eq!(status(&store, &id), "sent");
+    assert_eq!(
+        *cards.0.lock().unwrap(),
+        vec![(id.clone(), "web".to_string())]
+    );
 }
 
 #[test]
