@@ -522,3 +522,63 @@ async fn web_failures_are_classified_by_store_probe() {
     );
     assert!(reply(&store, "p1").is_none(), "failures are not messages");
 }
+
+struct PromptLog(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Reasoner for PromptLog {
+    async fn call(&self, _opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+        self.0.lock().unwrap().push(prompt.to_string());
+        Ok("ok".into())
+    }
+}
+
+/// #2825: a web turn tells the agent the owner is on the Jarvis Dashboard,
+/// so approvals are pointed at its Approvals panel, not at Discord. A
+/// Discord owner turn's prompt has no such note.
+#[tokio::test]
+async fn web_turn_prompt_carries_the_dashboard_surface_note() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turn_prompt_carries_the_dashboard_surface_note",
+        "WEB_TURN_SURFACE_NOTE_ROOT",
+    ) else {
+        return;
+    };
+    let prompts = Arc::new(Mutex::new(Vec::new()));
+    let mut handler = querier(
+        &root,
+        &Arc::new(RecordingNativeProvider::new(ProviderKind::Claude)),
+    );
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![(
+            ProviderKind::Claude,
+            Arc::new(PromptLog(Arc::clone(&prompts))) as Arc<dyn Reasoner>,
+        )],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(root.join("cooldowns-note.json")),
+    ));
+    let discord = augmentagent_approval_discord::AuditCtx {
+        session_id: "2:10".into(),
+        guild_id: Some(1),
+        http: None,
+        channel_id: Some(serenity::model::id::ChannelId::new(2)),
+        owner_authorized: true,
+    };
+    augmentagent_approval_discord::interaction::owner_history(true, handler.answer(&discord, "hi"))
+        .await
+        .unwrap();
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    runner.submit(&thread, "n1", "hi").unwrap();
+    assert_eq!(terminal(&store, "n1").await.status, WebTurnStatus::Done);
+
+    let prompts = prompts.lock().unwrap();
+    let (discord_prompt, web_prompt) = (&prompts[0], &prompts[1]);
+    assert!(web_prompt.contains(crate::web_turn_runner::WEB_SURFACE_NOTE), "{web_prompt}");
+    assert!(web_prompt.contains("Approvals panel"), "{web_prompt}");
+    assert!(!discord_prompt.contains("Jarvis Dashboard"), "{discord_prompt}");
+}
