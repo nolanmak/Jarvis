@@ -128,6 +128,7 @@ mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
 mod imessage_compose;
+mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
@@ -1552,6 +1553,10 @@ enum WhatsappOp {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// #2829 — start a new WhatsApp message to a person (`me`, a wiki name,
+    /// or a number) as an approval card. Nothing is sent automatically:
+    /// Approve hands you the text and a WhatsApp link to send it.
+    Compose(whatsapp_compose::ComposeArgs),
 }
 
 #[derive(Subcommand)]
@@ -5321,6 +5326,9 @@ async fn main() -> Result<()> {
             | WhatsappOp::DenyInbound { .. }
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
+            }
+            WhatsappOp::Compose(args) => {
+                whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
         },
         Cmd::Journal { op } => match op {
