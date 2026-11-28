@@ -22,8 +22,10 @@
 //!   candidates, falling back to their `phone:` numbers. Two or more people
 //!   or numbers ask, nobody refuses.
 //! * Groups and `@lid` chats are refused: they have no link to send from.
-//! * The chat must be allowed by the WhatsApp outbound policy. Nothing is
-//!   stored until every check passes.
+//! * A chat on the outbound denial list (`whatsapp-history deny-outbound`)
+//!   is refused, the same check Approve runs; as for archive cards, no
+//!   allowlist entry is needed because nothing is sent automatically.
+//!   Nothing is stored until every check passes.
 
 use std::path::{Path, PathBuf};
 
@@ -311,15 +313,15 @@ pub(crate) fn compose(
         }
         Resolution::Unknown { query, reason } => return ComposeOutcome::Unknown { query, reason },
     };
-    match store.is_whatsapp_outbound_allowed(&recipient.jid) {
-        Ok(true) => {}
-        Ok(false) => {
+    match store.list_whatsapp_policy(true) {
+        Ok((_, denied)) if denied.iter().any(|d| *d == recipient.jid) => {
             return refuse(format!(
-                "this chat is not allowed to receive messages; run \
-                 `augmentagent whatsapp-history allow-outbound {}` to allow it",
+                "messages to this chat are denied; run \
+                 `augmentagent whatsapp-history allow-outbound {}` to lift it",
                 recipient.jid
             ))
         }
+        Ok(_) => {}
         Err(e) => return refuse(format!("checking the outbound policy: {e}")),
     }
     if dry_run {
@@ -549,7 +551,7 @@ mod tests {
     #[test]
     fn compose_creates_a_pending_whatsapp_archive_card() {
         let f = fixture();
-        f.store.allow_whatsapp_outbound(JANE_JID).unwrap();
+        // No allowlist entry needed: only a denial refuses.
         let out = compose(&f.store, Some(&f.wiki), "Jane Doe", "on my way", false);
         let ComposeOutcome::Card { action_id, email, recipient, superseded } = out else {
             panic!("expected Card, got {out:?}");
@@ -587,12 +589,10 @@ mod tests {
     #[test]
     fn refusals_store_nothing_and_dry_run_previews() {
         let f = fixture();
-        let r = reason(compose(&f.store, Some(&f.wiki), "Jane Doe", "hi", false));
-        assert!(r.contains("whatsapp-history allow-outbound 15555550123@s.whatsapp.net"), "{r}"); // pii-ok synthetic
-        f.store.allow_whatsapp_outbound(JANE_JID).unwrap();
         assert!(reason(compose(&f.store, Some(&f.wiki), "Jane Doe", "  ", false)).contains("empty"));
         f.store.deny_whatsapp_outbound(JANE_JID).unwrap();
-        assert!(reason(compose(&f.store, Some(&f.wiki), "Jane Doe", "hi", false)).contains("allow-outbound"));
+        let r = reason(compose(&f.store, Some(&f.wiki), "Jane Doe", "hi", false));
+        assert!(r.contains("whatsapp-history allow-outbound 15555550123@s.whatsapp.net"), "{r}"); // pii-ok synthetic
         f.store.allow_whatsapp_outbound(JANE_JID).unwrap();
         let preview = compose(&f.store, Some(&f.wiki), "Jane Doe", "hi", true);
         assert!(matches!(&preview, ComposeOutcome::Preview { recipient } if recipient.jid == JANE_JID), "{preview:?}");
@@ -606,7 +606,6 @@ mod tests {
     async fn approve_hands_the_owner_the_text_and_link_through_the_existing_path() {
         let f = fixture();
         f.store.bind_imessage_owner("owner-chat", OWNER, true, 0).unwrap();
-        f.store.allow_whatsapp_outbound(OWNER_JID).unwrap();
         let ComposeOutcome::Card { action_id, .. } =
             compose(&f.store, Some(&f.wiki), "me", "buy milk\n\n<!--aa:assumes\nstore is open\n-->", false)
         else {

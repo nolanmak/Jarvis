@@ -615,8 +615,8 @@ later. Say exactly that; never say "I've sent it" or that Approve delivers it.
   number. A name resolves through the people pages' `whatsapp:` identities,
   falling back to their `phone:` numbers. Group chats are refused.
 - **Ambiguous name → ask**, exactly as for iMessage. Never pick.
-- **Refusals name their fix.** "not allowed to receive messages" means the
-  owner's WhatsApp outbound policy excludes that chat; tell the user the
+- **Refusals name their fix.** "messages to this chat are denied" means the
+  owner denied outbound messages to that chat; tell the user the
   `augmentagent whatsapp-history allow-outbound <jid>` line it printed — do
   not run it yourself (you cannot).
 - **Drop `--post` to preview.** There is no `--send-at` for WhatsApp.
