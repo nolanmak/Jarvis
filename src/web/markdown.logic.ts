@@ -113,3 +113,9 @@ function emphasis(text: string): string {
     .replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*([^*]+?)\*/g, '<em>$1</em>');
 }
+
+/** Remove Jarvis's internal draft markers (`<!--aa:needs-input …-->`, `<!--aa:assumes …-->`),
+ *  closed or cut off, so previews show only what would be sent. Other comments are left alone. */
+export function stripDraftAnnotations(text: string): string {
+  return text.replace(/<!--aa:[\s\S]*?(?:-->|$)/g, "").replace(/\n{3,}/g, "\n\n").trimEnd();
+}

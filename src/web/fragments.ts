@@ -6,9 +6,22 @@
 import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
+import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
-import { createThread, listThreads, updateThread, webReadDb } from "./routes";
+import { clockTime, logRows } from "./logView";
+import {
+  cancelTurn,
+  createThread,
+  listApprovals,
+  listThreads,
+  resolveApproval,
+  resetSession,
+  submitTurn,
+  threadLog,
+  updateThread,
+  webReadDb,
+} from "./routes";
 
 /** Legacy pages, kept at their URLs and reached from "More" and the palette. */
 export const LEGACY_PAGES: readonly PaletteAction[] = [
@@ -65,6 +78,26 @@ export function shortTime(ms: number, now: number = Date.now()): string {
   return d.getFullYear() === new Date(now).getFullYear() ? day : `${day}, ${d.getFullYear()}`;
 }
 
+const PLATFORMS: Readonly<Record<string, string>> = {
+  gmail: "Gmail", email: "Email", discord: "Discord", slack: "Slack", imessage: "iMessage", sms: "SMS",
+  whatsapp: "WhatsApp", telegram: "Telegram", linkedin: "LinkedIn", instagram: "Instagram", twitter: "X",
+  reddit: "Reddit", gcal: "Calendar", calendar: "Calendar", calendly: "Calendly", luma: "Luma",
+  partiful: "Partiful", meetup: "Meetup", notion: "Notion", linear: "Linear", github: "GitHub",
+};
+
+/** Product name for an action's platform id; unknown ids are capitalized, never shown raw. */
+export function platformLabel(p?: string): string {
+  const id = p || "gmail";
+  return PLATFORMS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+// Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
+const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
+
+function approvalsLocals() {
+  const { actions } = listApprovals();
+  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+}
+
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
 function formBool(value: unknown): boolean | undefined {
   if (value === undefined) return undefined;
@@ -78,11 +111,19 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
   return { threads, archived, active, shortTime, now: Date.now() };
 }
 
-function renderError(res: Response, err: unknown): void {
+function logLocals(db: ReadDb, threadId: string) {
+  const thread = db.getThread(threadId);
+  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+}
+
+/**
+ * Errors land in the toast (or the composer) so a failed refetch never
+ * replaces its container. X-Jarvis-Error carries the code for web.js (D12).
+ */
+function renderError(res: Response, err: unknown, target = "#j-toast"): void {
   const e = err instanceof DaemonError ? err : new DaemonError("internal");
   if (!(err instanceof DaemonError)) console.error("[web] fragment failed:", err);
-  // Errors land in the toast so a failed refetch never replaces its container.
-  res.status(e.status).set({ "HX-Retarget": "#j-toast", "HX-Reswap": "innerHTML" });
+  res.status(e.status).set({ "HX-Retarget": target, "HX-Reswap": "innerHTML", "X-Jarvis-Error": e.code });
   res.render("web/error", { message: humanError(e) });
 }
 
@@ -109,6 +150,8 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const pane = query(req, "pane") === "approvals" ? "approvals" : requested ? "chat" : "threads";
     res.render("web/app", {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
+      ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
+      ...approvalsLocals(),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -137,6 +180,43 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     pinned: formBool(req.body?.pinned),
     archived: formBool(req.body?.archived),
   })));
+
+  router.get("/web/threads/:id/log", handle((req, res) => {
+    res.render("web/log", logLocals(db(), String(req.params.id)));
+  }));
+
+  router.post("/web/threads/:id/turns", async (req, res) => {
+    const threadId = String(req.params.id);
+    try {
+      await submitTurn(threadId, req.body);
+    } catch (err) {
+      renderError(res, err, "#composer-error");
+      return;
+    }
+    handle((_req, r) => r.render("web/log", logLocals(db(), threadId)))(req, res);
+  });
+
+  router.post("/web/turns/:id/cancel", handle(async (req, res) => {
+    await cancelTurn(String(req.params.id));
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
+  router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
+    const { thread } = await resetSession(String(req.params.id));
+    res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.get("/web/approvals", handle((_req, res) => {
+    res.render("web/approvals", { ...approvalsLocals(), oob: true });
+  }));
+
+  router.post("/web/approvals/:id", handle(async (req, res) => {
+    // An empty revise note box rides along with every verb; drop it.
+    const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note : undefined;
+    const { outcome } = await resolveApproval(String(req.params.id), { verb: req.body?.verb, note });
+    const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
+    res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome: { ...outcome, link } });
+  }));
 
   router.get("/web/palette", handle((req, res) => {
     const threads = db().listThreads(false).map((t: WebThread) => ({ id: t.id, title: t.title, updatedAt: t.updated_at }));

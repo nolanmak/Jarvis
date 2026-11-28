@@ -27,7 +27,15 @@ use chrono::{DateTime, NaiveDate, Utc};
 pub(super) const STALE_DAYS_ENV: &str = "AUTOSHIP_STALE_PR_DAYS";
 pub(super) const RELEASE_MANUAL_ENV: &str = "AUTOSHIP_STALE_PR_RELEASE_MANUAL";
 const DEFAULT_STALE_DAYS: i64 = 2;
-const MAX_PRS: usize = 10;
+/// Each verdict is one call against the daily observation cap the nightly
+/// review shares, so a pass takes at most half of the default cap.
+const MAX_PRS: usize = 6;
+/// A due pass that was deferred retries this often, until the next hourly tick.
+pub(super) const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const RETRIES_PER_HOUR: u32 = 11;
+/// A pass that could not get a reviewer for this long runs without one.
+const FALLBACK_AFTER_MS: i64 = 6 * 3_600_000;
+const FALLBACK_VERDICT: &str = "VERDICT: CONTINUE | No reviewer was available, so this is the default for work that has not landed.";
 const MAX_DIFF_BYTES: usize = 60 * 1024;
 const MAX_ATTEMPTS_PER_DAY: u32 = 4;
 const MARKER: &str = "<!-- autoship:stale-pr-sweep -->";
@@ -98,6 +106,8 @@ pub(super) struct State {
     pub last_success_ms: Option<i64>,
     pub attempt_day: Option<NaiveDate>,
     pub attempts: u32,
+    /// When the current due pass was first refused a reviewer.
+    pub deferred_since_ms: Option<i64>,
 }
 
 impl State {
@@ -110,6 +120,7 @@ impl State {
             last_success_ms: v["last_success_ms"].as_i64(),
             attempt_day: v["attempt_day"].as_str().and_then(|d| d.parse().ok()),
             attempts: v["attempts"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+            deferred_since_ms: v["deferred_since_ms"].as_i64(),
         }
     }
 
@@ -118,6 +129,7 @@ impl State {
             "last_success_ms": self.last_success_ms,
             "attempt_day": self.attempt_day.map(|d| d.to_string()),
             "attempts": self.attempts,
+            "deferred_since_ms": self.deferred_since_ms,
         }).to_string())?;
         Ok(())
     }
@@ -385,6 +397,7 @@ where
     let report = pass.await?;
     if completed(&report) {
         state.last_success_ms = Some(now.timestamp_millis());
+        state.deferred_since_ms = None;
         state.save(path)?;
     } else {
         warn!(selected = report.selected, attempt = state.attempts, "stale PR sweep: nothing completed; will retry on a later tick");
@@ -394,6 +407,51 @@ where
 
 fn state_path() -> Result<PathBuf> {
     Ok(crate::build_storage::state_dir()?.join("autoship-stale-pr-sweep.json"))
+}
+
+/// A pass is due and has not completed: it was deferred or has yet to run.
+pub(super) fn pending() -> bool {
+    state_path().is_ok_and(|path| due(Utc::now(), &State::load(&path), stale_days()))
+}
+
+/// Record that the due pass was refused a reviewer. True once it has been
+/// refused for [`FALLBACK_AFTER_MS`], when the pass runs without one.
+pub(super) fn deferred_too_long(path: &Path, now: DateTime<Utc>) -> Result<bool> {
+    let mut state = State::load(path);
+    let since = *state.deferred_since_ms.get_or_insert(now.timestamp_millis());
+    state.save(path)?;
+    Ok(now.timestamp_millis() - since >= FALLBACK_AFTER_MS)
+}
+
+/// The reviewer lease is refused while any shipping workflow holds a lease,
+/// which on a busy worker can be all day. Rather than never run, a pass that
+/// has waited [`FALLBACK_AFTER_MS`] hands held work over on the default
+/// verdict; it still closes only work that has already landed.
+async fn defer_or_fall_back(repo_root: &Path, path: &Path, now: DateTime<Utc>, days: i64, why: &str) -> Result<Option<Report>> {
+    if !deferred_too_long(path, now)? {
+        info!("stale PR sweep deferred: {why}");
+        return Ok(None);
+    }
+    info!("stale PR sweep: {why} for {} hours; running without a reviewer", FALLBACK_AFTER_MS / 3_600_000);
+    let (repository, allowlist) = scope(repo_root).await?;
+    let report = attempt(path, now, run_pass(repo_root, &gh_bin(), &repository, &allowlist, now, days, MAX_PRS,
+        release_manual(), |_prompt| async { Ok(FALLBACK_VERDICT.to_string()) })).await?;
+    log_report(&report);
+    Ok(Some(report))
+}
+
+async fn scope(repo_root: &Path) -> Result<(String, Vec<String>)> {
+    let repository = workflow::canonical_repository(repo_root).await?;
+    let mut allowlist = trusted_authors(repo_root).await;
+    if let Some(owner) = repository.split('/').next().map(str::to_ascii_lowercase) {
+        if !allowlist.contains(&owner) { allowlist.push(owner); }
+    }
+    Ok((repository, allowlist))
+}
+
+fn log_report(report: &Report) {
+    info!(selected = report.selected, closed = ?report.closed, released = ?report.released,
+        left = ?report.left, failed = report.failed, "stale PR sweep pass finished");
 }
 
 /// Scheduler entry: safe on every tick. Runs one pass every [`stale_days`]
@@ -408,21 +466,15 @@ pub(super) async fn run_if_due(repo_root: &Path) -> Result<Option<Report>> {
     let budget = crate::autoship_workflow::WorkflowStore::open(&workflow::path())?
         .global_model_budget(now.timestamp_millis())?;
     if budget.exhausted() {
-        info!("stale PR sweep deferred: global model budget exhausted");
-        return Ok(None);
+        return defer_or_fall_back(repo_root, &path, now, days, "global model budget exhausted").await;
     }
     let Some(guard) = workflow::WorkflowGuard::acquire_observation(
         &format!("stale-pr-sweep:{}", now.date_naive())).await? else {
-        info!("stale PR sweep deferred: observation lease or budget unavailable");
-        return Ok(None);
+        return defer_or_fall_back(repo_root, &path, now, days, "observation lease or budget unavailable").await;
     };
     let provider = augmentagent_channel_core::ProviderKind::Codex;
     let result = async {
-        let repository = workflow::canonical_repository(repo_root).await?;
-        let mut allowlist = trusted_authors(repo_root).await;
-        if let Some(owner) = repository.split('/').next().map(str::to_ascii_lowercase) {
-            if !allowlist.contains(&owner) { allowlist.push(owner); }
-        }
+        let (repository, allowlist) = scope(repo_root).await?;
         let reviewer = augmentagent_channel_core::build_workflow_pinned(provider)
             .context("stale PR reviewer construction failed")?;
         guard.bind_reasoner(reviewer.as_ref())?;
@@ -445,8 +497,7 @@ pub(super) async fn run_if_due(repo_root: &Path) -> Result<Option<Report>> {
     }.await;
     guard.finish()?;
     let report = result?;
-    info!(selected = report.selected, closed = ?report.closed, released = ?report.released,
-        left = ?report.left, failed = report.failed, "stale PR sweep pass finished");
+    log_report(&report);
     Ok(Some(report))
 }
 
@@ -550,6 +601,16 @@ mod tests {
         assert!(matches!(plan(&routed, 3, &Base::Main, says(Verdict::Merge), true), Action::Leave { .. }));
     }
 
+    #[test]
+    fn a_pass_refused_a_reviewer_falls_back_after_six_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        assert!(!deferred_too_long(&state, now()).unwrap());
+        assert!(!deferred_too_long(&state, now() + chrono::Duration::minutes(359)).unwrap());
+        assert!(deferred_too_long(&state, now() + chrono::Duration::hours(6)).unwrap());
+        assert_eq!(parse_verdict(FALLBACK_VERDICT).map(|(verdict, _)| verdict), Some(Verdict::Continue));
+    }
+
     /// A fake `gh`: PR 1 is fully on main, PR 2 is manual and stacked on a
     /// landed branch, PR 3 is stacked on open PR 2, PR 4 is fresh.
     fn fake_gh(dir: &Path) -> String {
@@ -612,6 +673,8 @@ mod tests {
         assert!(due(now(), &after, 2));
         let ok = |_prompt: String| async move { Ok("VERDICT: MERGE | done".to_string()) };
         attempt(&state, now(), run_pass(dir.path(), &gh, "o/r", &allow, now(), 2, 10, true, ok)).await.unwrap();
-        assert!(!due(now(), &State::load(&state), 2));
+        let done = State::load(&state);
+        assert!(!due(now(), &done, 2));
+        assert_eq!(done.deferred_since_ms, None, "a completed pass clears the deferral clock");
     }
 }
