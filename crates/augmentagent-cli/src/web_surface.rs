@@ -143,8 +143,13 @@ impl WebOps for WebSurface {
             };
             if verb == "fill_ask" {
                 let answers = answers.unwrap_or_default();
-                return crate::web_fill_ask::fill_ask(&self.store, actions.as_ref(), &action_id, &answers)
-                    .await;
+                return crate::web_fill_ask::fill_ask(
+                    &self.store,
+                    actions.as_ref(),
+                    &action_id,
+                    &answers,
+                )
+                .await;
             }
             return resolve_action(actions.as_ref(), &action_id, &verb, note.as_deref()).await;
         }

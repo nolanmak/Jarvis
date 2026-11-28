@@ -25,7 +25,10 @@ pub async fn fill_ask(
         Ok(None) => return Err(OpError::new("action_not_found", "no such action")),
         Err(error) => {
             tracing::error!(%error, "fill_ask could not read the action");
-            return Err(OpError::new("internal", "Jarvis could not complete the request"));
+            return Err(OpError::new(
+                "internal",
+                "Jarvis could not complete the request",
+            ));
         }
     };
     let asks = split_needs_input(&draft).1;
@@ -160,6 +163,9 @@ mod tests {
         assert_eq!(code(missing), "action_not_found");
         let empty_id = fill_ask(&store, &handler, "", &["x".into()]).await;
         assert_eq!(code(empty_id), "bad_request");
-        assert!(handler.0.lock().unwrap().is_empty(), "nothing was redrafted");
+        assert!(
+            handler.0.lock().unwrap().is_empty(),
+            "nothing was redrafted"
+        );
     }
 }
