@@ -29,6 +29,10 @@ mod phone_attention;
 mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
+// Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_surface;
+mod web_surface_transport;
+mod web_turn_runner;
 mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
@@ -45,6 +49,10 @@ mod discord_phone_session_tests;
 mod whatsapp_phone_session_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
+#[cfg(test)]
+mod web_turn_runner_tests;
+#[cfg(test)]
+mod web_surface_action_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -797,7 +805,7 @@ enum Cmd {
     #[command(hide = true)]
     ModelTool {
         #[arg(long)]
-        channel: u64,
+        channel: String,
         #[arg(long)]
         readiness: String,
     },
@@ -3253,7 +3261,7 @@ async fn main() -> Result<()> {
         let pacing = linkedin_archive::pacing(page_delay_secs, hourly_requests, daily_requests);
         return linkedin_archive::dry_run(category.as_deref(), max_pages, refresh, pacing).await;
     }
-    if let Cmd::ModelTool { channel, ref readiness } = cli.cmd {
+    if let Cmd::ModelTool { ref channel, ref readiness } = cli.cmd {
         return model_tool::serve(channel, readiness);
     }
     if let Cmd::WebTool { ref conversation, ref tools, ref unfiltered } = cli.cmd {
@@ -4087,6 +4095,20 @@ async fn main() -> Result<()> {
             if phone.is_none() {
                 if let Some(cleanup) = phone_runtime::cleanup_when_unavailable(store.clone(), dry_run) {
                     tasks.push(cleanup);
+                }
+            }
+
+            // Jarvis Dashboard socket: restart sweep, then listen.
+            if !dry_run {
+                let web_store = store.clone();
+                if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
+                    Arc::new(wiki_querier(build_reasoner(), wiki,
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), web_store, false))
+                        as Arc<dyn QueryHandler>
+                }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
+                    "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
+                    as Arc<dyn ApprovalActionHandler>), shutdown.clone()) {
+                    tasks.push(worker);
                 }
             }
 
@@ -6004,7 +6026,7 @@ async fn main() -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Env { ref op, json } => env_cfg::run_env(op, json),
-        Cmd::ModelTool { channel, ref readiness } => model_tool::serve(channel, readiness),
+        Cmd::ModelTool { ref channel, ref readiness } => model_tool::serve(channel, readiness),
         Cmd::WebTool { ref conversation, ref tools, ref unfiltered } => web::tool::serve(conversation, tools, unfiltered == "1").await,
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
@@ -12445,6 +12467,8 @@ fn configure_newsletter_tools(
     let Some(url) = url else { return; };
     if newsletter::validated_url_for_agent(url).is_err() { return; }
     if !newsletter::trusted_request_id(&ctx.session_id) { return; }
+    // #2777 — a web request id is trusted only inside the web turn it names.
+    if ctx.session_id.starts_with("web:") && web_turn_runner::web_thread_scope().is_none() { return; }
     opts.env.push(("NEWSLETTERBUDDY_URL".into(), url.to_string()));
     opts.env.push(("NEWSLETTERBUDDY_REQUEST_ID".into(), ctx.session_id.clone()));
     let bin = std::env::current_exe().ok();

@@ -139,6 +139,10 @@ impl OpenIssues {
     pub(super) fn get(&self, issue: u64) -> Option<&serde_json::Value> {
         self.0.get(&issue)
     }
+    /// Every issue number in the listing.
+    pub(super) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.keys().copied()
+    }
     /// The issue's request hash as an own-PR rescope stop records it (#2512).
     /// `None` when the listing lacks the issue or its text.
     pub(super) fn request(&self, issue: u64) -> Option<String> {
