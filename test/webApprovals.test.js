@@ -287,3 +287,14 @@ test("an unreadable send time shows the daemon's reason in the toast", async (t)
   assert.equal(empty.status, 400);
   assert.match(empty.html, /schedule needs a send time/);
 });
+
+test("a double click's loser renders as nothing repeated, not as a failure", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, outcome: { kind: "already_in_progress", summary: "Already being handled elsewhere — no duplicate was sent." } }));
+  const call = await startApp(t);
+  const html = (await call("POST", "/web/approvals/s-soon", { verb: "send_now" })).html;
+  const oob = html.slice(html.indexOf('hx-swap-oob="afterbegin:#approval-outcomes"'));
+  assert.match(oob, /j-outcome-already_in_progress/);
+  assert.match(oob, /<strong>Nothing repeated<\/strong>/);
+  assert.match(oob, /no duplicate was sent/);
+  assert.ok(!oob.includes("j-outcome-bad") && !oob.includes(">Failed<"), "not shown as a failure");
+});

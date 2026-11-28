@@ -254,7 +254,7 @@ async fn web_and_discord_send_now_racing_on_one_schedule_send_once() {
         );
     } else {
         assert!(
-            ["already_resolved", "failed"].contains(&web_kind.as_str()),
+            ["already_resolved", "already_in_progress"].contains(&web_kind.as_str()),
             "{from_web:?}"
         );
     }
@@ -366,6 +366,15 @@ fn web_outcome_json_covers_every_outcome_variant() {
                 message: "boom".into(),
             },
             json!({"kind": "failed", "summary": "Failed: the action is still pending.", "message": "boom"}),
+        ),
+        // #2816 — the loser of a double click hit the in-flight guard: the
+        // other click is sending it, so this is not a failure.
+        (
+            O::Failed {
+                message: crate::approval_context::IN_FLIGHT_GUARD_MESSAGE.into(),
+            },
+            json!({"kind": "already_in_progress",
+                "summary": "Already being handled elsewhere — no duplicate was sent."}),
         ),
     ];
     for (outcome, expected) in cases {
