@@ -409,6 +409,9 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     });
   }));
 
+  // /relationships is the owner's bookmark for the stats page.
+  router.get("/relationships", (_req, res) => res.redirect(302, "/people/stats"));
+
   router.get("/people/stats", html((_req, res) => {
     const { t, people, activity } = load();
     const stats = computeStats(people, activity, t);

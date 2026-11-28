@@ -443,6 +443,7 @@ async function startApp(t, opts = {}) {
 const ROUTES = [
   ["GET", "/people"],
   ["GET", "/people/stats"],
+  ["GET", "/relationships"],
   ["GET", "/people/avery-stone"],
   ["POST", "/people/avery-stone"],
   ["GET", "/api/people"],
