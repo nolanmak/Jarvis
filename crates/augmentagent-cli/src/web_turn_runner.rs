@@ -28,6 +28,12 @@ use tokio_util::sync::CancellationToken;
 pub const WEB_TURN_PERMITS: usize = 3;
 const MAX_ERROR_CHARS: usize = 500;
 
+/// #2825 — what a web turn tells the agent about the owner's surface, so
+/// approvals are pointed at the dashboard rather than at Discord.
+pub const WEB_SURFACE_NOTE: &str = "[Surface: the owner is using the Jarvis Dashboard (web), \
+not Discord. Approval cards appear in the dashboard's Approvals panel (and in Discord); \
+when an approval is needed, tell the owner to use Approvals, not Discord.]";
+
 /// The audit context of a web turn (spec D1, T1): owner-authenticated, no
 /// Discord guild, channel or http, so Discord-posting and channel-scoped
 /// tools are not attached.
@@ -149,6 +155,7 @@ impl WebTurnRunner {
                     anyhow::bail!("web turn was cancelled before it started");
                 }
                 let ctx = web_audit_ctx(thread_id, turn_id);
+                let prompt = format!("{WEB_SURFACE_NOTE}\n\n{prompt}");
                 let answer = in_web_turn(
                     thread_id,
                     augmentagent_approval_discord::interaction::owner_history(
