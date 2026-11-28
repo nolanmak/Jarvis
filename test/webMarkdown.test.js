@@ -120,3 +120,13 @@ test('XSS corpus specifics: fences, entities and attach payloads stay inert', ()
   assert.equal(renderMarkdown('ATTACH: <script>alert(1)</script>'), ATTACHMENT);
   assert.equal(renderMarkdown('[x](javascript:alert(1))'), '<p>[x](javascript:alert(1))</p>');
 });
+
+// Live E2E found approval previews showing Jarvis's internal draft markers
+// (<!--aa:needs-input ...-->, <!--aa:assumes ...-->) as raw text.
+test('stripDraftAnnotations removes aa markers, closed or unterminated', () => {
+  const { stripDraftAnnotations } = require('../dist/web/markdown.logic');
+  assert.equal(stripDraftAnnotations('Hi Jeffrey,\n\nBest,\nNolan\n<!--aa:needs-input\ncontext|terms unknown\n-->'), 'Hi Jeffrey,\n\nBest,\nNolan');
+  assert.equal(stripDraftAnnotations('Skip.\n<!--aa:assumes sender is a bot-->\nMore'), 'Skip.\n\nMore');
+  assert.equal(stripDraftAnnotations('Body\n<!--aa:needs-input\ncut off'), 'Body');
+  assert.equal(stripDraftAnnotations('Keep <!-- normal comment --> text'), 'Keep <!-- normal comment --> text');
+});
