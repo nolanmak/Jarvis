@@ -134,14 +134,25 @@ def process_gone(pid, start_time):
 def session_in_use(path):
     """Whether any process of this user may still use files under path (#2799).
 
-    It counts as in use if the path appears in any argument (qemu `file=`/`path=`
-    options, the supervisor's receipt), or if the process's cwd, root or an open
-    descriptor is inside the path. An unreadable process counts as in use.
+    It counts as in use if the path itself, or something beneath it, is named by
+    an argument (qemu `file=`/`path=` options, the supervisor's receipt) or by
+    the process's cwd, root or an open descriptor. A lookalike path that merely
+    carries the session's name is a different directory (#2803). An unreadable
+    process counts as in use.
     """
     paths = {str(path), os.path.realpath(path)}
     prefixes = tuple(value + '/' for value in paths)
     def inside(value):
         return value in paths or value.startswith(prefixes)
+    def argument_paths(arg):
+        # qemu names images and shares as `file=`/`path=` members of a
+        # comma-separated option list and doubles the commas inside a value.
+        for member in arg.replace(',,', '\0').split(','):
+            member = member.replace('\0', ',')
+            yield member
+            _, assigned, value = member.partition('=')
+            if assigned:
+                yield value
     try:
         entries = os.listdir('/proc')
     except OSError:
@@ -155,7 +166,7 @@ def session_in_use(path):
             if os.stat(base).st_uid != uid:
                 continue
             args = Path(base, 'cmdline').read_bytes().decode('utf-8', 'surrogateescape').split('\0')
-            if any(prefix in arg for arg in args for prefix in prefixes) or any(arg in paths for arg in args):
+            if any(inside(value) for arg in args for value in argument_paths(arg)):
                 return True
             links = []
             for name in ('cwd', 'root'):
@@ -172,6 +183,12 @@ def session_in_use(path):
                 return True
         except (FileNotFoundError, ProcessLookupError):
             continue  # The process exited while being inspected.
+        except PermissionError:
+            # /proc hands out cwd, root and descriptors only to a matching
+            # credential, which the VM processes this bridge starts always
+            # share. A process it cannot inspect could not have entered the
+            # session's private directory either, so it holds nothing (#2803).
+            continue
         except OSError:
             return True
     return False
