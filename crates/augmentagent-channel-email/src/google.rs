@@ -32,9 +32,7 @@ use serde::{Deserialize, Serialize};
 use augmentagent_auth::{default_store, CredentialStore};
 use augmentagent_store::Email;
 
-use crate::gmail::{
-    split_recipient_entries, AttachmentMeta, ComposeIdentity, DraftCandidate, GmailError,
-};
+use crate::gmail::{split_recipient_entries, AttachmentMeta, ComposeIdentity, DraftCandidate, GmailError};
 
 /// Entity-id prefix that marks a Google-connected mailbox. Everything after
 /// it is the mailbox address, lower-cased.
@@ -230,8 +228,8 @@ pub struct DraftSpec<'a> {
     pub thread_id: Option<&'a str>,
     pub attachments: &'a [LocalAttachment],
     /// #2388 — the queued compose this draft is an attempt at, stamped into
-    /// [`crate::gmail::COMPOSE_KEY_HEADER`]. `None` for an ordinary draft,
-    /// which stays header-free.
+    /// [`crate::gmail::COMPOSE_KEY_HEADER`]. `None` leaves the draft
+    /// header-free.
     pub compose_key: Option<&'a str>,
 }
 
@@ -902,30 +900,16 @@ impl GoogleGmail {
             query.push(("q", q));
         }
         let listed = self.get_required(email, "users/me/drafts", &query).await?;
-        let ids: Vec<String> = listed
-            .get("drafts")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|d| {
-                d.get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
-            .collect();
+        let drafts = listed.get("drafts").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+        let ids = drafts.iter().filter_map(|d| d.get("id").and_then(serde_json::Value::as_str).map(str::to_string));
         let mut candidates = Vec::new();
         for id in ids {
             if candidates.len() >= crate::gmail::MAX_DRAFT_CANDIDATES {
                 break;
             }
             let path = format!("users/me/drafts/{id}");
-            let Some(v) = self
-                .get(email, &path, &[("format", "metadata".to_string())])
-                .await?
-            else {
-                continue;
-            };
-            match crate::gmail::draft_candidate(&v) {
+            let fetched = self.get(email, &path, &[("format", "metadata".to_string())]).await?;
+            match fetched.as_ref().and_then(crate::gmail::draft_candidate) {
                 Some(c) if c.could_be(identity) => candidates.push(c),
                 _ => {}
             }
@@ -2073,41 +2057,24 @@ mod tests {
         ])
         .await;
         let g = client_with_token(&fake, Some(stored(MAILBOX)));
-        let spec = DraftSpec {
-            to: "dana@example.com",
-            subject: "Ground floor",
-            body: "Body text",
-            ..Default::default()
-        };
+        let spec = DraftSpec { to: "dana@example.com", subject: "Ground floor", body: "Body text", ..Default::default() };
 
         g.create_draft(MAILBOX, DraftSpec { compose_key: Some("key-abc"), ..spec }).await.unwrap();
         g.create_draft(MAILBOX, spec).await.unwrap();
 
-        let posts: Vec<String> = fake
-            .seen()
-            .into_iter()
-            .filter(|s| s.line.starts_with("POST") && s.line.contains("/drafts"))
-            .map(|s| decode_raw(&s.body))
-            .collect();
-        let header = format!("{}: key-abc\r\n", crate::gmail::COMPOSE_KEY_HEADER);
-        assert!(posts[0].contains(&header), "{}", posts[0]);
-        assert!(
-            !posts[1].contains(crate::gmail::COMPOSE_KEY_HEADER),
-            "an ordinary draft stays header-free: {}",
-            posts[1]
-        );
+        let posts: Vec<String> = fake.seen().into_iter().filter(|s| s.line.starts_with("POST") && s.line.contains("/drafts")).map(|s| decode_raw(&s.body)).collect();
+        assert!(posts[0].contains(&format!("{}: key-abc\r\n", crate::gmail::COMPOSE_KEY_HEADER)), "{}", posts[0]);
+        assert!(!posts[1].contains(crate::gmail::COMPOSE_KEY_HEADER), "an ordinary draft stays header-free: {}", posts[1]);
     }
 
     #[tokio::test]
     async fn compose_candidates_keep_the_target_thread_and_read_the_key_header() {
-        let key = "key-abc";
         let drafts_get = |id: &str, thread: &str| {
-            serde_json::json!({"id": id, "message": {"id": format!("m-{id}"), "threadId": thread, "payload": {
-                "headers": [
-                    {"name": "To", "value": "dana@example.com"},
-                    {"name": "Subject", "value": "Ground floor"},
-                    {"name": crate::gmail::COMPOSE_KEY_HEADER, "value": key},
-                ]}}})
+            serde_json::json!({"id": id, "message": {"id": format!("m-{id}"), "threadId": thread, "payload": {"headers": [
+                {"name": "To", "value": "dana@example.com"},
+                {"name": "Subject", "value": "Ground floor"},
+                {"name": crate::gmail::COMPOSE_KEY_HEADER, "value": "key-abc"},
+            ]}}})
             .to_string()
         };
         let fake = FakeGoogle::start(vec![
@@ -2119,19 +2086,13 @@ mod tests {
         .await;
         let g = client_with_token(&fake, Some(stored(MAILBOX)));
         let entity = entity_id_for(MAILBOX);
-        let identity = ComposeIdentity {
-            entity_id: &entity,
-            thread_id: Some("t-1"),
-            to: "dana@example.com",
-            subject: "Ground floor",
-            body: "Body text",
-        };
+        let identity = ComposeIdentity { entity_id: &entity, thread_id: Some("t-1"), to: "dana@example.com", subject: "Ground floor", body: "Body text" };
 
         let found = g.compose_draft_candidates(MAILBOX, &identity).await.unwrap();
         assert_eq!(found.len(), 1, "only the target thread's draft is a candidate: {found:?}");
         assert_eq!(found[0].draft_id, "d-here");
         assert_eq!(found[0].thread_id.as_deref(), Some("t-1"));
-        assert_eq!(found[0].compose_key.as_deref(), Some(key));
+        assert_eq!(found[0].compose_key.as_deref(), Some("key-abc"));
     }
 
     #[tokio::test]
