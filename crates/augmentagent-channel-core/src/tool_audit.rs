@@ -957,7 +957,7 @@ pub fn build_audit_record(
     });
     AuditRecord {
         provider: Some(provider.name().to_string()),
-        native_step: if private_compose { None } else { native_progress::completed(provider, &tool, &args, result_content, is_error) },
+        native_step: if private_compose.is_some() { None } else { native_progress::completed(provider, &tool, &args, result_content, is_error) },
         model: None,
         ts,
         session_id,
