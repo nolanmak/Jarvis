@@ -274,6 +274,10 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   (`web_outcome_json`) to `{"kind":"<variant snake_case>","summary":"<one human line>"}` plus
   **only** these extra fields: `manual_send_ready` → `text`, `link`; `scheduled` → `local`;
   `failed` → `message`. Every other variant carries just `kind` and `summary` (`revised` included).
+  One exception to "kind = variant": a `Failed` carrying the approval in-flight guard's message
+  (`approval_context::IN_FLIGHT_GUARD_MESSAGE`, another click is already running or recorded, and
+  nothing ran) maps to `already_in_progress` ("Already being handled elsewhere — no duplicate was
+  sent."), rendered as "Nothing repeated", never as a failure (#2816).
   `AlreadyResolved` → `{"ok":false,"code":"already_resolved"}`. `NotFound` →
   `{"ok":false,"code":"action_not_found"}`. The UI renders `summary` for every kind. It also
   special-cases `failed` (red), and `manual_send_ready`, which shows **"Not sent: send this

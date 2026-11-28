@@ -278,6 +278,14 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Unscheduled => plain("unscheduled", "Back in the queue.".into()),
         O::CancelledSchedule => plain("cancelled_schedule", "Scheduled send cancelled.".into()),
         O::Recomposed => plain("recomposed", "Draft restored for approval.".into()),
+        // #2816 — another click's operation is in flight (or already
+        // recorded); nothing ran here, so this is not a failure.
+        O::Failed { message } if message == crate::approval_context::IN_FLIGHT_GUARD_MESSAGE => {
+            plain(
+                "already_in_progress",
+                "Already being handled elsewhere — no duplicate was sent.".into(),
+            )
+        }
         O::Failed { message } => Ok(json!({
             "kind": "failed",
             "summary": "Failed: the action is still pending.",
