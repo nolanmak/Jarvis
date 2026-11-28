@@ -359,7 +359,11 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   rendered as escaped plain text, not markdown.
 - Approval card (rail only, §9): the action kind, recipient/target, an escaped preview, and Approve /
   Skip / Revise (Revise opens a note field). After resolving it shows the outcome `summary` and
-  refetches.
+  refetches. #2816: a **Schedule** button opens one-tap presets (a subset of
+  `SCHEDULE_PRESETS`, `src/web/sendTime.logic.ts`) and a custom time box; a pending action with a
+  proposed time shows "Sends <time>". Below the queue, a **Scheduled** section lists armed sends
+  soonest first with the send time, Send now, Back to queue and Cancel. Times render in the
+  owner's zone from the daemon's sources (`AUGMENTAGENT_TIMEZONE`, an IANA `TZ`, the host).
 - ⌘K palette: a server-side fragment `/web/palette?q=` ranks actions (new thread, open approvals,
   legacy pages) and thread titles. The ranking is in `src/web/palette.logic.ts`.
 - Theme: dark by default, and the system light theme is respected. Dense, keyboard-first, Jarvis

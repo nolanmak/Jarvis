@@ -138,10 +138,10 @@
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
   });
   body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+    if (!e.detail.successful && e.detail.elt.closest(".j-card")) refresh("#approvals");
   });
   body.addEventListener("htmx:oobAfterSwap", function () {
     document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
@@ -237,8 +237,16 @@
       case "expand": el.classList.add("is-open"); return;
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
+        el.closest("form").querySelector(".j-schedule").hidden = true;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "schedule": {
+        // No autofocus: on a phone the presets are the point, not the keyboard.
+        var picker = el.closest("form").querySelector(".j-schedule");
+        el.closest("form").querySelector(".j-revise").hidden = true;
+        picker.hidden = !picker.hidden;
         return;
       }
       case "copy": {
@@ -252,6 +260,12 @@
   });
 
   document.addEventListener("keydown", function (e) {
+    // Enter in the custom send time schedules; the form's default button is Approve.
+    if (e.key === "Enter" && e.target.name === "when_text") {
+      e.preventDefault();
+      e.target.closest(".j-schedule").querySelector('button[value="schedule"]').click();
+      return;
+    }
     var mod = e.metaKey || e.ctrlKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
     else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); newThread(); }
