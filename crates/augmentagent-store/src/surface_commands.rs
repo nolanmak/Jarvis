@@ -13,7 +13,7 @@
 //!   loop controls next to the existing `stop_user_loop`.
 //!
 //! Discord text channels keep their original tables (the compatibility API
-//! in `store.rs`); resetting one through this surface API is refused.
+//! in `store.rs`); resetting one goes through those tables (#2802).
 
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -60,10 +60,10 @@ impl Store {
         &self,
         chat: &SurfaceConversationRef,
     ) -> StoreResult<SurfaceConversationReset> {
-        if chat.account().platform().as_str() == "discord" {
-            return Err(StoreError::InvalidInput(
-                "Discord conversations are not reset through the surface API".into(),
-            ));
+        // #2802 — a top-level Discord channel keeps its original tables;
+        // reset it there (the triggers only mirror inserts and updates).
+        if chat.account().platform().as_str() == "discord" && chat.thread_id().is_none() {
+            return self.reset_discord_channel(chat);
         }
         let (platform, account, conversation, thread) = key(chat);
         let now = now_millis();
@@ -128,6 +128,65 @@ impl Store {
                 previous,
                 resolved_turns: unfinished.len(),
             })
+        })
+    }
+
+    /// #2802 — [`Self::reset_surface_conversation`] for a top-level Discord
+    /// channel: the same reset through `discord_conversations` and
+    /// `discord_native_turns`, removing the mirrored surface rows too. Refused
+    /// while a turn is still pending (running), like the owner reset.
+    fn reset_discord_channel(&self, chat: &SurfaceConversationRef) -> StoreResult<SurfaceConversationReset> {
+        let (guild, channel) = (chat.account().account_id(), chat.conversation_id());
+        let now = now_millis();
+        write_tx(self, |tx| {
+            let previous = tx
+                .query_row(
+                    "SELECT provider, native_session_id, cwd, uncertain FROM discord_conversations
+                     WHERE guild_id = ?1 AND channel_id = ?2",
+                    params![guild, channel],
+                    |row| {
+                        Ok(NativeConversation {
+                            conversation: chat.clone(),
+                            provider: row.get(0)?,
+                            native_session_id: row.get(1)?,
+                            cwd: row.get(2)?,
+                            uncertain: row.get::<_, i64>(3)? != 0,
+                        })
+                    },
+                )
+                .optional()?;
+            let unresolved = "FROM discord_native_turns t
+                 WHERE t.guild_id = ?1 AND t.channel_id = ?2 AND t.status != 'complete'
+                   AND NOT EXISTS (SELECT 1 FROM surface_turn_resolutions r
+                       WHERE r.platform = 'discord' AND r.account_id = t.guild_id
+                         AND r.conversation_id = t.channel_id AND r.thread_id = ''
+                         AND r.turn_id = t.turn_id)";
+            let running: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 {unresolved} AND t.status = 'pending')"),
+                params![guild, channel],
+                |row| row.get(0),
+            )?;
+            if running {
+                return Err(StoreError::InvalidInput(
+                    "a request is still running in this conversation; cancel it first".into(),
+                ));
+            }
+            let resolved_turns = tx.execute(
+                &format!("INSERT INTO surface_turn_resolutions
+                     (platform, account_id, conversation_id, thread_id, turn_id, resolution, resolved_at_ms)
+                     SELECT 'discord', t.guild_id, t.channel_id, '', t.turn_id, 'interrupted', ?3 {unresolved}"),
+                params![guild, channel, now],
+            )?;
+            tx.execute(
+                "DELETE FROM discord_conversations WHERE guild_id = ?1 AND channel_id = ?2",
+                params![guild, channel],
+            )?;
+            tx.execute(
+                "DELETE FROM surface_conversations WHERE platform = 'discord' AND account_id = ?1
+                   AND conversation_id = ?2 AND thread_id = ''",
+                params![guild, channel],
+            )?;
+            Ok(SurfaceConversationReset { previous, resolved_turns })
         })
     }
 

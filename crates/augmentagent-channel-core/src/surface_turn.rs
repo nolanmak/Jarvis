@@ -93,6 +93,38 @@ fn now_ms() -> u128 {
         .as_millis()
 }
 
+/// #2802 — the reply for a conversation blocked by an uncertain turn.
+pub const UNCERTAIN_TURN_HELP: &str = "Native conversation has an uncertain turn: a tool may have \
+     acted before the last request stopped. Check what it did, then send `reset` to start a fresh \
+     session here (nothing is replayed).";
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Test seam: the cooldown latch [`cooldown_failover`] reads.
+    static TEST_LATCH: crate::cooldown::CooldownLatch;
+}
+
+fn in_cooldown(provider: ProviderKind) -> bool {
+    #[cfg(test)]
+    if let Ok(latched) = TEST_LATCH.try_with(|latch| latch.latched_until(provider.name()).is_some()) {
+        return latched;
+    }
+    crate::cooldown::CooldownLatch::system().latched_until(provider.name()).is_some()
+}
+
+/// #2802 — the native provider to run a turn on instead of `provider`: the
+/// other one of Claude and Codex, when `provider` is latched in the shared
+/// cooldown (a quota wall, an outage) and the other is not. The cooldown is
+/// the one the fallback chain writes, so this follows its verdict exactly.
+fn cooldown_failover(provider: ProviderKind) -> Option<ProviderKind> {
+    let other = match provider {
+        ProviderKind::Claude => ProviderKind::Codex,
+        ProviderKind::Codex => ProviderKind::Claude,
+        _ => return None,
+    };
+    (in_cooldown(provider) && !in_cooldown(other)).then_some(other)
+}
+
 /// The per-conversation queue that text turns and native phone turns share
 /// (#1548 exposes it so callers can see who is waiting on it).
 #[derive(Default)]
@@ -261,10 +293,35 @@ where
     let discord = chat.account().platform().as_str() == "discord";
     let binding = store.surface_conversation(chat)?;
     if binding.as_ref().is_some_and(|item| item.uncertain) {
-        anyhow::bail!("Native conversation has an uncertain turn; inspect it before continuing");
+        // #2802 — only a turn that may have acted is left uncertain (a
+        // provider refusal or crash before any tool closes cleanly). Tell
+        // the owner the way out instead of just failing.
+        anyhow::bail!("{UNCERTAIN_TURN_HELP}");
     }
     let selection = select()?;
-    let history = if binding.is_none() {
+    let provider = if let Some(item) = &binding {
+        let bound = match item.provider.as_str() {
+            "claude" => ProviderKind::Claude,
+            "codex" => ProviderKind::Codex,
+            _ => anyhow::bail!("Unsupported bound native provider"),
+        };
+        if selection.is_some_and(|selected| selected != bound) {
+            anyhow::bail!("Model selection conflicts with bound native session; explicitly end or migrate the conversation");
+        }
+        Some(bound)
+    } else {
+        let selected = selection.unwrap_or(ProviderKind::Claude);
+        // Profiles without a native session keep their existing text
+        // route until the owner explicitly selects Claude or Codex.
+        matches!(selected, ProviderKind::Claude | ProviderKind::Codex).then_some(selected)
+    };
+    // #2802 — the conversation's provider is in cooldown (Claude out of
+    // usage until its stated reset) and the other native provider is not:
+    // this turn runs on a fresh session of the other provider, bootstrapped
+    // with the transcript like any new session. The binding is left alone,
+    // so the conversation resumes its own session once the cooldown ends.
+    let failover = provider.and_then(cooldown_failover);
+    let history = if binding.is_none() || failover.is_some() {
         match cancel {
             Some(token) => tokio::select! {
                 biased;
@@ -276,33 +333,27 @@ where
     } else {
         String::new()
     };
-
-    let provider = if let Some(item) = &binding {
-        let bound = match item.provider.as_str() {
-            "claude" => ProviderKind::Claude,
-            "codex" => ProviderKind::Codex,
-            _ => anyhow::bail!("Unsupported bound native provider"),
-        };
-        if selection.is_some_and(|selected| selected != bound) {
-            anyhow::bail!("Model selection conflicts with bound native session; explicitly end or migrate the conversation");
-        }
-        bound
-    } else {
-        let selected = selection.unwrap_or(ProviderKind::Claude);
-        if !matches!(selected, ProviderKind::Claude | ProviderKind::Codex) {
-            // Profiles without a native session keep their existing text
-            // route until the owner explicitly selects Claude or Codex.
-            return Ok(SurfaceTurnOutcome::Answered(
-                answer(legacy_prompt(&history, request.current)).await?,
-            ));
-        }
-        selected
+    let Some(preferred) = provider else {
+        return Ok(SurfaceTurnOutcome::Answered(
+            answer(legacy_prompt(&history, request.current)).await?,
+        ));
     };
+    let provider = failover.unwrap_or(preferred);
+    if let Some(fallback) = failover {
+        tracing::warn!(turn_id = %turn.turn_id(), preferred = preferred.name(), fallback = fallback.name(),
+            bound = binding.is_some(),
+            "native provider in cooldown; running this turn on a fresh session of the other provider");
+    }
+    // Only a turn on the conversation's own provider creates its binding.
+    let bind_new = binding.is_none() && failover.is_none();
     let session = NativeSession::from_id(
         provider,
-        binding.as_ref().map(|item| item.native_session_id.clone()),
+        binding
+            .as_ref()
+            .filter(|_| failover.is_none())
+            .map(|item| item.native_session_id.clone()),
     )?;
-    let mut prompt = if binding.is_some() {
+    let mut prompt = if binding.is_some() && failover.is_none() {
         request.current.to_string()
     } else {
         legacy_prompt(&history, request.current)
@@ -356,7 +407,7 @@ where
         // Cancelled: the provider future is gone and its process tree with
         // it. Keep the session so the thread continues it, and resolve the
         // claim so it is never re-run but no longer blocks the thread.
-        if let (Some(id), None) = (session.id(), &binding) {
+        if let (Some(id), true) = (session.id(), bind_new) {
             store.bind_surface_conversation(&NativeConversation {
                 conversation: chat.clone(),
                 provider: provider.name().to_string(),
@@ -378,7 +429,7 @@ where
         {
             tracing::warn!(turn_id = %turn_id, provider = %stopped, signal,
                 "native turn interrupted by a host signal: closed, not re-run");
-            if let (Some(id), None) = (session.id(), &binding) {
+            if let (Some(id), true) = (session.id(), bind_new) {
                 store.bind_surface_conversation(&NativeConversation {
                     conversation: chat.clone(),
                     provider: provider.name().to_string(),
@@ -392,7 +443,7 @@ where
         }
     }
     if let Some(id) = session.id() {
-        if binding.is_none() {
+        if bind_new {
             store.bind_surface_conversation(&NativeConversation {
                 conversation: chat.clone(),
                 provider: provider.name().to_string(),
@@ -400,7 +451,9 @@ where
                 cwd: request.cwd.to_string(),
                 uncertain: session.is_uncertain(),
             })?;
-        } else if session.is_uncertain() {
+        } else if session.is_uncertain() && binding.is_some() {
+            // A failover turn that may have acted still blocks the
+            // conversation until inspected, whichever session it ran in.
             store.mark_surface_conversation_uncertain(chat)?;
         }
     }
@@ -411,4 +464,151 @@ where
     // marks the session uncertain and blocks replay until inspected.
     store.finish_surface_turn(turn, !session.is_uncertain())?;
     answer.map(SurfaceTurnOutcome::Answered)
+}
+
+#[cfg(test)]
+mod cooldown_failover_tests {
+    //! #2802 — Claude ran out of usage mid-conversation. The owner's next
+    //! turn must not fail on an "uncertain turn", and it must be answered by
+    //! Codex while Claude is latched, with the transcript carried over.
+    use super::*;
+    use crate::cooldown::CooldownLatch;
+    use crate::reasoner::{Reasoner, ReasonerError};
+    use crate::surface_conformance::RecordingNativeProvider;
+    use augmentagent_store::{SurfaceAccountRef, SurfaceConversationRef, SurfacePlatform};
+
+    fn discord_channel() -> SurfaceConversationRef {
+        SurfaceConversationRef::new(
+            SurfaceAccountRef::new(SurfacePlatform::new("discord").unwrap(), "100000000000000001").unwrap(),
+            "200000000000000002",
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Answers like the Claude CLI on its weekly wall: joins the native
+    /// session, sees the CLI report it, then the refusal; the adapter
+    /// releases the lease as refused (no tool ran) and the chain latches.
+    async fn claude_out_of_usage(latch: &CooldownLatch) -> anyhow::Result<String> {
+        let session = CURRENT.try_with(Arc::clone).expect("native turn");
+        let mut lease = session.begin(ProviderKind::Claude)?;
+        let id = match lease.launch() {
+            crate::native_session::Launch::Resume { id } => id,
+            crate::native_session::Launch::Create { requested_id } => requested_id.unwrap(),
+        };
+        lease.mark_submitting();
+        lease.observe(&id)?;
+        lease.release_refused();
+        let message = "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits";
+        latch.latch("claude", chrono::Utc::now() + chrono::Duration::hours(40), message);
+        Err(ReasonerError::RateLimited { provider: "claude".into(), message: message.into(), reset_at: None }.into())
+    }
+
+    #[tokio::test]
+    async fn a_limit_failure_mid_turn_does_not_block_the_next_owner_turn_which_goes_to_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        let claude = RecordingNativeProvider::new(ProviderKind::Claude);
+        let codex = RecordingNativeProvider::new(ProviderKind::Codex);
+        let (claude, codex) = (&claude, &codex);
+        let chat = discord_channel();
+        let opts = &crate::reasoner::triage_opts(None);
+        let turn = |id: &str| SurfaceTurnRef::new(chat.clone(), id).unwrap();
+        // The owner's channel selects claude explicitly, as on the Legion.
+        let selected = || Ok(Some(ProviderKind::Claude));
+        let request = |turn: &'static SurfaceTurnRef, history: &'static str, current: &'static str| SurfaceTurnRequest {
+            turn, history, current, cwd: "/wiki",
+        };
+        let t1: &'static SurfaceTurnRef = Box::leak(Box::new(turn("t1")));
+        let t2: &'static SurfaceTurnRef = Box::leak(Box::new(turn("t2")));
+        let t3: &'static SurfaceTurnRef = Box::leak(Box::new(turn("t3")));
+        let t4: &'static SurfaceTurnRef = Box::leak(Box::new(turn("t4")));
+
+        let latch_ref = &latch;
+        TEST_LATCH.scope(latch.clone(), async {
+            // A healthy Claude turn binds the conversation.
+            run_surface_turn(&store, request(t1, "user: earlier", "first"), selected, None,
+                |prompt| async move { claude.call(opts, &prompt).await }).await.unwrap();
+            let bound = store.surface_conversation(&chat).unwrap().unwrap();
+            assert_eq!(bound.provider, "claude");
+
+            // Claude hits its weekly wall mid-turn.
+            let refused = run_surface_turn(&store, request(t2, "user: earlier\nassistant: one", "hey"),
+                selected, None, |_| claude_out_of_usage(latch_ref)).await.unwrap_err();
+            assert!(matches!(ReasonerError::find_in(&refused), Some(ReasonerError::RateLimited { .. })), "{refused:#}");
+            let after = store.surface_conversation(&chat).unwrap().unwrap();
+            assert!(!after.uncertain, "a refused turn must not wedge the conversation");
+
+            // The next owner turn is answered by Codex in a fresh session
+            // that carries the transcript; Claude is never asked.
+            let answer = run_surface_turn(&store, request(t3, "user: earlier\nassistant: one\nuser: hey", "hey again"),
+                selected, None, |prompt| async move {
+                    match CURRENT.try_with(|session| session.provider()).unwrap() {
+                        ProviderKind::Codex => codex.call(opts, &prompt).await,
+                        _ => claude.call(opts, &prompt).await,
+                    }
+                }).await.unwrap();
+            assert!(matches!(answer, SurfaceTurnOutcome::Answered(_)), "{answer:?}");
+            assert_eq!(claude.calls().len(), 1, "Claude is not spawned while latched");
+            let codex_calls = codex.calls();
+            assert_eq!(codex_calls.len(), 1);
+            assert!(!codex_calls[0].resumed, "a fresh Codex session");
+            assert!(codex_calls[0].prompt.contains("user: hey"), "transcript carried over: {}", codex_calls[0].prompt);
+            assert!(codex_calls[0].prompt.contains("hey again"));
+            // The binding is untouched: the conversation keeps its Claude session.
+            assert_eq!(store.surface_conversation(&chat).unwrap().unwrap(), after);
+
+            // Once the cooldown ends the conversation resumes Claude.
+            latch.clear("claude");
+            run_surface_turn(&store, request(t4, "", "back"), selected, None,
+                |prompt| async move { claude.call(opts, &prompt).await }).await.unwrap();
+            let calls = claude.calls();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[1].resumed && calls[1].native_session_id == bound.native_session_id);
+        }).await;
+    }
+
+    /// #2802 — a new (unbound) conversation does not start on a latched
+    /// Claude: it runs on Codex, and stays unbound so it is not tied to the
+    /// fallback once Claude is back.
+    #[tokio::test]
+    async fn a_new_conversation_skips_a_latched_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", chrono::Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        let codex = &RecordingNativeProvider::new(ProviderKind::Codex);
+        let opts = &crate::reasoner::triage_opts(None);
+        let chat = discord_channel();
+        let turn = SurfaceTurnRef::new(chat.clone(), "fresh").unwrap();
+        TEST_LATCH.scope(latch, async {
+            let outcome = run_surface_turn(&store,
+                SurfaceTurnRequest { turn: &turn, history: "user: before", current: "hi", cwd: "/wiki" },
+                || Ok(None), None,
+                |prompt| async move {
+                    assert_eq!(CURRENT.try_with(|s| s.provider()).unwrap(), ProviderKind::Codex);
+                    codex.call(opts, &prompt).await
+                }).await.unwrap();
+            assert!(matches!(outcome, SurfaceTurnOutcome::Answered(_)));
+        }).await;
+        assert_eq!(codex.calls().len(), 1);
+        assert!(codex.calls()[0].prompt.contains("user: before"));
+        assert_eq!(store.surface_conversation(&chat).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn no_failover_when_both_native_providers_are_latched_or_for_other_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        TEST_LATCH.scope(latch.clone(), async {
+            assert_eq!(cooldown_failover(ProviderKind::Claude), None);
+            latch.latch("claude", chrono::Utc::now() + chrono::Duration::hours(1), "quota");
+            assert_eq!(cooldown_failover(ProviderKind::Claude), Some(ProviderKind::Codex));
+            assert_eq!(cooldown_failover(ProviderKind::Codex), None);
+            latch.latch("codex", chrono::Utc::now() + chrono::Duration::hours(1), "quota");
+            assert_eq!(cooldown_failover(ProviderKind::Claude), None, "nothing better to run on");
+            assert_eq!(cooldown_failover(ProviderKind::Qwen), None);
+        }).await;
+    }
 }

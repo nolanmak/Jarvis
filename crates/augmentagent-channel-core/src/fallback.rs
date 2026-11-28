@@ -68,6 +68,23 @@ fn default_ratelimit_cooldown() -> chrono::Duration {
     chrono::Duration::seconds(secs)
 }
 
+/// #2802 — default cooldown for a long-window quota refusal (weekly, daily
+/// or monthly limit, exhausted credits) whose reset cannot be read. Such a
+/// wall lasts days, so the 30-minute session default re-probed it ~48 times
+/// a day; 6 h still notices an early reset (a credit top-up) the same day.
+fn default_long_limit_cooldown() -> chrono::Duration {
+    let secs = std::env::var("AUGMENTAGENT_COOLDOWN_LONG_LIMIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(6 * 3600);
+    chrono::Duration::seconds(secs)
+}
+
+/// #2802 — added to a parsed reset so the first probe after the latch lands
+/// after the provider's own window has rolled over, not seconds before it.
+const LIMIT_RESET_MARGIN: chrono::Duration = chrono::Duration::minutes(2);
+
 /// Cooldown for outage-shaped failures (timeout / unavailable). Deliberately
 /// SHORT (#655 review): with the default claude-only chain a latch is a
 /// hard no-service window, so one transient non-zero exit must cost ~a
@@ -104,17 +121,16 @@ fn unrecognised_strike_window() -> chrono::Duration {
 }
 
 /// Hard ceiling on any latch derived from a PARSED reset hint (#655 review).
-/// Claude session windows are 5-hourly; anything longer means the hint came
-/// from quoted/stale text and must not black the provider out for a day.
 ///
-/// Codex is different: its weekly limit names a reset days out, with an
-/// explicit date ([`crate::reasoner::parse_reset_hint`]), and clamping that
-/// to 6 h made the chain re-spawn codex into the same wall every cooldown
-/// while reporting a reset that had passed. Providers other than Claude get
-/// the parser's own 8-day horizon.
+/// The parser ([`crate::reasoner::parse_reset_hint`]) already bounds what it
+/// returns: a bare clock ("resets 9:30am", Claude's 5-hourly session) at
+/// most 6 h out, and an explicit date (Codex's and, since #2802, Claude's
+/// weekly wall) at most 8 days out. Clamping a dated reset to 6 h made the
+/// chain re-spawn the provider into the same wall every cooldown while
+/// reporting a reset that had passed, so both native providers get the
+/// parser's 8-day horizon (plus the reset margin).
 fn max_ratelimit_latch(kind: ProviderKind) -> chrono::Duration {
     match kind {
-        ProviderKind::Claude => chrono::Duration::hours(6),
         // Nothing else can answer a yolo turn, so a long latch would leave
         // the thread dead; the vendor's limits reset well within the hour.
         ProviderKind::Yolo => chrono::Duration::hours(1),
@@ -751,7 +767,25 @@ impl FallbackReasoner {
             dispatch_entries.retain(|e| !self.gateway_only.contains(&e.kind));
         }
         if let Some(profile) = selected {
-            dispatch_entries.retain(|entry| entry.kind == profile);
+            // #2802 — an explicit Claude or Codex selection (the owner's
+            // Discord channel has `claude`) prefers that provider but keeps
+            // the other native one as its fallback, so a quota wall does not
+            // strand the turn. Strict when the turn runs inside a native
+            // session (it belongs to one provider; surface_turn picks it),
+            // for workflow builders and reviews, and under a model route.
+            let alternative = match profile {
+                ProviderKind::Claude => Some(ProviderKind::Codex),
+                ProviderKind::Codex => Some(ProviderKind::Claude),
+                _ => None,
+            }.filter(|_| self.builder_pin.is_none()
+                && !self.workflow_native_only
+                && revision_authors.is_none()
+                && !routing.as_ref().is_some_and(|r| r.enabled())
+                && crate::native_session::CURRENT.try_with(|_| ()).is_err()
+                && !crate::native_session::is_fresh_review());
+            dispatch_entries.retain(|entry| entry.kind == profile
+                || (Some(entry.kind) == alternative && !self.gateway_only.contains(&entry.kind)));
+            dispatch_entries.sort_by_key(|entry| entry.kind != profile);
         }
         // No other turn ever reaches Yolo, in any routing mode.
         dispatch_entries.retain(|entry| entry.kind != ProviderKind::Yolo || selected == Some(ProviderKind::Yolo));
@@ -793,7 +827,9 @@ impl FallbackReasoner {
                 diagnostics.push(format!("{name}: skipped ({class:?} unsupported)"));
                 continue;
             }
-            if let Some(until) = if routed { None } else { self.latch.latched_until(name) } {
+            if let Some(until) = if routed { None } else { self.latch.latched_until(name) }
+                .filter(|_| !self.latch.claim_probe(name))
+            {
                 skipped_latched += 1;
                 soonest_reset = Some(soonest_reset.map_or(until, |s| s.min(until)));
                 diagnostics.push(format!("{name}: skipped (cooldown)"));
@@ -875,7 +911,13 @@ impl FallbackReasoner {
                                 } => {
                                     // Clamp even a parsed reset (#655 review
                                     // — belt to parse_reset_hint's suspenders).
-                                    (*at).min(Utc::now() + max_ratelimit_latch(entry.kind))
+                                    (*at + LIMIT_RESET_MARGIN).min(
+                                        Utc::now() + max_ratelimit_latch(entry.kind) + LIMIT_RESET_MARGIN)
+                                }
+                                ReasonerError::RateLimited { message, .. }
+                                    if crate::reasoner::is_long_window_limit(message) =>
+                                {
+                                    Utc::now() + default_long_limit_cooldown()
                                 }
                                 ReasonerError::RateLimited { .. } => {
                                     Utc::now() + default_ratelimit_cooldown()
@@ -1955,6 +1997,114 @@ mod tests {
         }
     }
 
+    fn claude_refusal(message: &'static str, reset_at: Option<chrono::DateTime<Utc>>) -> Arc<Scripted> {
+        Scripted::err(move || anyhow::Error::new(ReasonerError::RateLimited {
+            provider: "claude".into(),
+            message: message.into(),
+            reset_at,
+        }))
+    }
+
+    /// #2802 — Claude's weekly wall names a reset two days out. The latch
+    /// holds until that reset plus a small margin (it was clamped to 6 h,
+    /// and an unparsed wall to 30 min), and the turn is served by Codex.
+    #[tokio::test]
+    async fn a_dated_limit_reset_latches_until_that_reset_plus_margin() {
+        let dir = tempfile::tempdir().unwrap();
+        let reset = Utc::now() + chrono::Duration::hours(42);
+        let claude = claude_refusal("You've hit your weekly limit · resets Nov 30, 10am (America/New_York)", Some(reset));
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let answer = crate::model_router::without_router(chain.call(&text_only_opts(), "hey")).await;
+        assert_eq!(answer.unwrap(), "codex answer");
+        let until = chain.latch.latched_until("claude").expect("claude latched");
+        assert_eq!(until, reset + LIMIT_RESET_MARGIN, "latched until the stated reset plus the margin");
+    }
+
+    /// #2802 — Claude's usage came back before the stated reset. A due probe
+    /// runs it, and the first success clears the latch, so it is used again
+    /// at once instead of being held until the reset two days out.
+    #[tokio::test]
+    async fn a_due_probe_clears_a_long_latch_on_the_first_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        latch.latch("claude", Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        let claude = Scripted::ok("claude is back");
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch.clone());
+        // Before the probe is due, Claude is skipped.
+        assert_eq!(crate::model_router::without_router(chain.call(&text_only_opts(), "a")).await.unwrap(),
+            "codex answer");
+        assert_eq!(claude.count(), 0);
+        // The probe interval passes.
+        let path = latch.path().to_path_buf();
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["claude"]["probe_after"] = serde_json::json!(Utc::now() - chrono::Duration::seconds(1));
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(crate::model_router::without_router(chain.call(&text_only_opts(), "b")).await.unwrap(),
+            "claude is back");
+        assert!(chain.latch.latched_until("claude").is_none(), "the first success clears the latch");
+        assert_eq!((claude.count(), codex.count()), (1, 1));
+    }
+
+    /// #2802 — a long-window wall whose reset cannot be read latches for the
+    /// long default (6 h), not the 30-minute session default.
+    #[tokio::test]
+    async fn an_unparseable_long_window_limit_latches_for_the_long_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = claude_refusal("You've hit your weekly limit · out of usage credits", None);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let before = Utc::now();
+        assert_eq!(crate::model_router::without_router(chain.call(&text_only_opts(), "hey")).await.unwrap(),
+            "codex answer");
+        let until = chain.latch.latched_until("claude").expect("claude latched");
+        let expected = before + chrono::Duration::hours(6);
+        assert!(until >= expected && until <= Utc::now() + chrono::Duration::hours(6), "{until} vs {expected}");
+        // A session-limit refusal without a reset keeps the short default.
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude_refusal("You've hit your session limit", None)),
+            (ProviderKind::Codex, Scripted::ok("codex answer")),
+        ], latch_in(&dir));
+        crate::model_router::without_router(chain.call(&text_only_opts(), "hey")).await.unwrap();
+        let until = chain.latch.latched_until("claude").unwrap();
+        assert!(until <= Utc::now() + chrono::Duration::minutes(31), "{until}");
+    }
+
+    /// #2802 — the owner's Discord channel has an explicit `claude` model
+    /// selection. Without a native session that selection must not strand
+    /// the turn when Claude is out of usage: the other native provider is
+    /// its fallback. Claude still answers first when it can.
+    #[tokio::test]
+    async fn an_explicit_native_selection_falls_back_to_the_other_native_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = claude_refusal("You've hit your weekly limit · out of usage credits", None);
+        let codex = Scripted::ok("codex answer");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch_in(&dir));
+        let opts = crate::reasoner::ask_opts(dir.path().into(), dir.path().into());
+        let answer = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Claude),
+            crate::model_router::without_router(chain.call_transcript(&opts, "hey"))).await;
+        assert_eq!(answer.unwrap(), "codex answer");
+        assert_eq!((claude.count(), codex.count()), (1, 1));
+        // Inside a native session the selection stays pinned: the session
+        // belongs to one provider, and surface_turn picks it (#2802).
+        let session = crate::native_session::NativeSession::new(ProviderKind::Claude).unwrap();
+        let pinned = crate::native_session::CURRENT.scope(session,
+            crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Claude),
+                crate::model_router::without_router(chain.call_transcript(&opts, "hey")))).await;
+        assert!(pinned.is_err(), "a native Claude turn must not run on Codex");
+        assert_eq!(codex.count(), 1);
+    }
+
     /// #2539 — only when every backend is unavailable does the turn fail, and
     /// then it says so and names the soonest cooldown reset.
     #[tokio::test]
@@ -2126,7 +2276,8 @@ mod tests {
             latch.clone(),
         );
         fb.call(&text_only_opts(), "hi").await.unwrap();
-        assert_eq!(latch.latched_until("claude"), Some(reset));
+        // #2802 — plus the margin, so the first probe lands after the reset.
+        assert_eq!(latch.latched_until("claude"), Some(reset + LIMIT_RESET_MARGIN));
     }
 
     #[tokio::test]

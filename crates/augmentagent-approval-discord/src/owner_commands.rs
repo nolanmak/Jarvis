@@ -177,7 +177,7 @@ pub static OWNER_COMMANDS: &[OwnerCommand] = &[
         usage: "reset",
         description: "Start a new native session in this conversation (also the way out after \
              a request stopped part-way). The model choice is kept.",
-        discord: &[],
+        discord: &["reset"],
         slack: SlackMapping::Command,
         plain: PlainText::Exact,
     },
@@ -246,7 +246,7 @@ pub fn find(word: &str) -> Option<&'static OwnerCommand> {
 /// Recognizer functions the Discord dispatcher calls, and the trigger each
 /// stands for. A new recognizer must be added here (see the pinned
 /// limitation test).
-const DISCORD_RECOGNIZERS: [(&str, &str); 9] = [
+const DISCORD_RECOGNIZERS: [(&str, &str); 10] = [
     ("autoship::dispatch(", "!autoship"),
     ("model_command_in_guild(", "model"),
     ("match_loop_prefix(", "loop"),
@@ -256,6 +256,8 @@ const DISCORD_RECOGNIZERS: [(&str, &str); 9] = [
     ("model_command(", "model"),
     ("owner_text_command(", "/search"),
     ("OwnerCommandOutcome::OpenYoloThread", "/yolo"),
+    // #2802 — `reset` / `new`, decided by the owner text command hook.
+    ("owner_text_command(", "reset"),
 ];
 
 /// Every owner-command trigger in Discord's dispatcher source: `"!word"`

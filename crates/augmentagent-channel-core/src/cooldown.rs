@@ -35,6 +35,23 @@ pub struct CooldownEntry {
     /// strikes has an `until` in the past. Older binaries ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strikes: Option<Strikes>,
+    /// #2802 — a long latch (a quota wall days out) may still end early: a
+    /// usage reset, a credit top-up. From this instant one caller may probe
+    /// the provider ([`CooldownLatch::claim_probe`]); a success clears the
+    /// latch, a failure leaves it and the next probe is one interval later.
+    /// Older binaries ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_after: Option<DateTime<Utc>>,
+}
+
+/// #2802 — how often a long latch is re-probed. Env-tunable.
+pub fn probe_interval() -> chrono::Duration {
+    let secs = std::env::var("AUGMENTAGENT_COOLDOWN_PROBE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(1800);
+    chrono::Duration::seconds(secs)
 }
 
 /// A run of consecutive unrecognised failures for one provider.
@@ -163,9 +180,28 @@ impl CooldownLatch {
             .chars()
             .take(160)
             .collect();
+        // A latch longer than one probe interval is re-probed (#2802).
+        let now = Utc::now();
+        let probe_after = (until - now > probe_interval()).then(|| now + probe_interval());
         // A latch starts a new run: earlier strikes are spent.
-        map.insert(provider.to_string(), CooldownEntry { until, reason, strikes: None });
+        map.insert(provider.to_string(), CooldownEntry { until, reason, strikes: None, probe_after });
         self.write_all(&map);
+    }
+
+    /// #2802 — may this caller probe latched `provider` now? True at most
+    /// once per probe interval: the claim moves the next probe one interval
+    /// on before returning, so concurrent callers do not all spawn it. A
+    /// short latch (no probe instant) is never probed early.
+    pub fn claim_probe(&self, provider: &str) -> bool {
+        let now = Utc::now();
+        let mut map = self.read_all();
+        let Some(entry) = map.get_mut(provider) else { return false };
+        if entry.until <= now || !entry.probe_after.is_some_and(|at| at <= now) {
+            return false;
+        }
+        entry.probe_after = Some(now + probe_interval());
+        self.write_all(&map);
+        true
     }
 
     /// #1040 — count one more consecutive unrecognised failure for `provider`
@@ -180,6 +216,7 @@ impl CooldownLatch {
             until: now,
             reason: "unrecognised failures (not latched)".into(),
             strikes: None,
+            probe_after: None,
         });
         let count = match entry.strikes {
             Some(run) if now - run.last <= window => run.count.saturating_add(1),
@@ -284,5 +321,25 @@ mod tests {
         let until = Utc::now() + chrono::Duration::minutes(1);
         latch.latch("claude", until, "x");
         assert_eq!(latch.latched_until("claude"), Some(until));
+    }
+
+    /// #2802 — a weekly wall latches for days, but Claude may come back
+    /// early. One caller per interval may probe; the claim is exclusive.
+    #[test]
+    fn a_long_latch_is_probed_once_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        assert!(!latch.claim_probe("claude"), "not before the first interval");
+        // A short latch is never probed early.
+        latch.latch("codex", Utc::now() + chrono::Duration::minutes(1), "outage");
+        assert!(latch.read_all()["codex"].probe_after.is_none());
+        // The interval passes.
+        let mut map = latch.read_all();
+        map.get_mut("claude").unwrap().probe_after = Some(Utc::now() - chrono::Duration::seconds(1));
+        latch.write_all(&map);
+        assert!(latch.claim_probe("claude"), "the probe is due");
+        assert!(!latch.claim_probe("claude"), "and claimed once");
+        assert!(latch.latched_until("claude").is_some(), "probing does not clear the latch");
     }
 }

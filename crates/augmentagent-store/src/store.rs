@@ -374,7 +374,7 @@ impl Store {
             |row| row.get(0),
         ).optional()?;
         if let Some(prior) = unfinished {
-            return Err(StoreError::InvalidInput(format!("surface native turn {prior} is uncertain; inspect it before continuing")));
+            return Err(StoreError::InvalidInput(format!("surface native turn {prior} is uncertain; inspect it before continuing, or send `reset` to start a fresh session")));
         }
         let inserted = tx.execute(
             "INSERT INTO surface_native_turns
@@ -575,7 +575,7 @@ impl Store {
         ).optional()?;
         if let Some(prior) = unfinished {
             return Err(StoreError::InvalidInput(format!(
-                "Discord native turn {prior} is uncertain; inspect it before continuing"
+                "Discord native turn {prior} is uncertain; inspect it before continuing, or send `reset` to start a fresh session"
             )));
         }
         let inserted = tx.execute(

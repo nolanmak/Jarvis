@@ -57,8 +57,33 @@ pub fn tag_chunks(tag: &str, chunks: Vec<String>, limit: usize) -> Vec<String> {
     tagged
 }
 
+/// #2802 — `reset` / `new` (alone, or as `/reset`, `/new`): start a fresh
+/// native session in this conversation. Only the whole message counts, so a
+/// sentence that starts with "new" still goes to the agent.
+pub const RESET_WORDS: [&str; 4] = ["reset", "new", "/reset", "/new"];
+
+pub fn is_reset_command(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    RESET_WORDS.contains(&text.as_str())
+}
+
 pub fn is_owner_text_command(text: &str) -> bool {
-    text.split_whitespace()
-        .next()
-        .is_some_and(|first| TRIGGERS.contains(&first))
+    is_reset_command(text)
+        || text
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| TRIGGERS.contains(&first))
+}
+
+#[cfg(test)]
+mod reset_tests {
+    #[test]
+    fn reset_is_the_whole_message_only() {
+        for text in ["reset", "new", " Reset ", "/new", "/reset"] {
+            assert!(super::is_owner_text_command(text), "{text}");
+        }
+        for text in ["new idea for the site", "reset the router please", "renew"] {
+            assert!(!super::is_reset_command(text), "{text}");
+        }
+    }
 }

@@ -465,7 +465,6 @@ fn parse_claude_reset(
     now_utc: chrono::DateTime<chrono::Utc>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
     let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let (hour24, m, _) = parse_clock(&tokens)?;
     // Timezone suffix: "(America/New_York)". Absent → UTC is assumed, which
     // can be hours wrong — tolerable ONLY because of the plausibility cap
     // below, which bounds any tz mistake at a short latch or a None.
@@ -476,6 +475,10 @@ fn parse_claude_reset(
             rest[open + 1..close].trim().parse().ok()
         })
         .unwrap_or(chrono_tz::UTC);
+    if month_number(tokens.first()?).is_some() {
+        return parse_claude_dated_reset(&tokens, tz, now_utc);
+    }
+    let (hour24, m, _) = parse_clock(&tokens)?;
     let now = now_utc.with_timezone(&tz);
     let today = now.date_naive().and_hms_opt(hour24, m, 0)?;
     let candidate_utc = reset_clock_candidate(&tz, today, now_utc, true)?;
@@ -489,6 +492,42 @@ fn parse_claude_reset(
         return None;
     }
     Some(candidate_utc)
+}
+
+/// #2802 — Claude's weekly wall: `Nov 30, 10am (America/New_York)`, with an
+/// optional year (`Nov 30, 2026 10:00 AM`). Without a year it is the next
+/// such date. The date is explicit, so it may be up to 8 days out, like the
+/// Codex weekly reset; anything past or further is refused.
+fn parse_claude_dated_reset(
+    tokens: &[&str],
+    tz: chrono_tz::Tz,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let month = month_number(tokens.first()?)?;
+    let day: u32 = tokens
+        .get(1)?
+        .trim_end_matches(',')
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .parse()
+        .ok()?;
+    let explicit_year = tokens
+        .get(2)
+        .map(|t| t.trim_end_matches(','))
+        .filter(|t| t.len() == 4)
+        .and_then(|t| t.parse::<i32>().ok());
+    let clock = if explicit_year.is_some() { tokens.get(3..)? } else { tokens.get(2..)? };
+    let (hour24, m, _) = parse_clock(clock)?;
+    let this_year = chrono::Datelike::year(&now_utc.with_timezone(&tz));
+    let years = match explicit_year {
+        Some(year) => vec![year],
+        None => vec![this_year, this_year + 1],
+    };
+    let horizon = now_utc + chrono::Duration::days(8);
+    years.into_iter().find_map(|year| {
+        let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour24, m, 0)?;
+        let at = reset_clock_candidate(&tz, naive, now_utc, false)?;
+        (at > now_utc).then_some(at)
+    }).filter(|at| *at <= horizon)
 }
 
 /// The Codex wording, in the machine's local zone: `3:00 PM` (next such
@@ -1138,6 +1177,18 @@ impl ClaudeCliReasoner {
     }
 }
 
+/// #2802 — the CLI refused the turn on quota. When no tool ran, nothing
+/// happened on the native side, so the conversation stays certain and the
+/// next turn may resume it (or fail over while the provider is latched).
+/// When a tool ran, the lease drops unfinished and the conversation is
+/// marked uncertain: its side effects must be inspected first.
+pub(crate) fn release_refused_lease(lease: Option<crate::native_session::Lease>, tools_ran: bool) {
+    match lease {
+        Some(lease) if !tools_ran => lease.release_refused(),
+        other => drop(other),
+    }
+}
+
 /// Build the typed rate-limit error, parsing the reset hint once so both the
 /// first-attempt and post-recovery paths stamp the same shape.
 fn rate_limited_error(provider: &str, message: String) -> anyhow::Error {
@@ -1753,6 +1804,14 @@ impl ClaudeCliReasoner {
             logger.drain_checked().await?;
         }
         if !status.success() {
+            // #2802 — the CLI failed and its whole stream has been read. With
+            // no tool use in it, nothing happened on the native side (a quota
+            // or auth refusal, a crash before acting), so release the lease
+            // cleanly: the conversation stays certain and its next turn
+            // continues. After a tool, the lease drops and inspect-first holds.
+            if !tools_ran {
+                release_refused_lease(native_lease.take(), false);
+            }
             let mut stderr_buf = String::new();
             if let Some(mut err) = child.stderr.take() {
                 use tokio::io::AsyncReadExt;
@@ -1779,6 +1838,12 @@ impl ClaudeCliReasoner {
                 // wrote.
                 if is_claude_config_corrupted(&stderr_buf) {
                     return Err(CallError::ConfigCorrupted { stderr: stderr_buf });
+                }
+                // #2802 — the quota wall printed on stderr instead of as
+                // the result: still a quota refusal, not an outage.
+                if let Some(line) = stderr_buf.lines().map(str::trim).find(|line| is_rate_limited(line)) {
+                    release_refused_lease(native_lease, tools_ran);
+                    return Err(CallError::RateLimited { message: line.to_string() });
                 }
                 return Err(CallError::Other(anyhow::anyhow!(
                     "claude exited non-zero: {status:?}: {stderr_buf}"
@@ -1817,6 +1882,7 @@ impl ClaudeCliReasoner {
         // before it reaches a JSON parser that would mislabel it a parse error
         // and trigger a retry storm against a wall we're already up against.
         if is_rate_limited(&final_text) {
+            release_refused_lease(native_lease, tools_ran);
             return Err(CallError::RateLimited {
                 message: final_text.trim().to_string(),
             });
@@ -1997,17 +2063,39 @@ pub(crate) fn is_rate_limited(text: &str) -> bool {
     if t.len() > 300 {
         return false;
     }
-    let t = t.to_ascii_lowercase();
+    let t = t.to_ascii_lowercase().replace('\u{2019}', "'");
     let anchored = t.starts_with("you've hit your")
         || t.starts_with("you've reached your")
         || t.starts_with("you have hit your")
         || t.starts_with("you have reached your")
+        || t.starts_with("you're out of")
+        || t.starts_with("you are out of")
         || t.starts_with("rate limit")
         || t.starts_with("usage limit")
-        || t.starts_with("session limit");
+        || t.starts_with("session limit")
+        || t.starts_with("credit balance is too low");
+    // #2802 — the weekly wall ("You've hit your weekly limit · resets Nov
+    // 30, 10am (America/New_York) · out of usage credits"), daily/monthly
+    // limits and credit exhaustion are quota refusals too.
+    let limit = ["session limit", "usage limit", "rate limit", "weekly limit", "daily limit",
+        "monthly limit", "out of usage", "out of extra usage", "credit balance"]
+        .iter()
+        .any(|phrase| t.contains(phrase));
     anchored
-        && (t.contains("session limit") || t.contains("usage limit") || t.contains("rate limit"))
-        && (t.contains("hit your") || t.contains("reached your") || t.contains("resets"))
+        && limit
+        && (t.contains("hit your") || t.contains("reached your") || t.contains("resets")
+            || t.contains("out of") || t.contains("too low"))
+}
+
+/// #2802 — a quota refusal whose window is longer than Claude's 5-hourly
+/// session: a weekly, daily or monthly limit, or exhausted usage credits.
+/// Without a readable reset it latches for the long default, not 30 min.
+pub(crate) fn is_long_window_limit(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["weekly limit", "daily limit", "monthly limit", "out of usage", "out of extra usage",
+        "usage credits", "credit balance"]
+        .iter()
+        .any(|phrase| t.contains(phrase))
 }
 
 /// #1499 — whether a turn's result text is the CLI refusing on its own login
@@ -5317,6 +5405,59 @@ mod failover_error_tests {
         assert!(parse("resets 13:00pm (Mars/Olympus)").is_none());
     }
 
+    /// #2802 — Claude's weekly wall names a dated reset in a named zone.
+    /// Reading only the bare clock form made it `None`, so the provider was
+    /// re-probed every minute against a wall two days away.
+    #[test]
+    fn parse_reset_hint_reads_claudes_dated_weekly_reset() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-28T20:54:42Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let parse = |message: &str| parse_reset_hint_in(message, now, &chrono_tz::UTC);
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-11-30T15:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let live = "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits";
+        assert_eq!(parse(live), Some(expected), "{live}");
+        // Year, minutes, a split meridiem and a full month name all parse.
+        assert_eq!(parse("You've hit your weekly limit · resets Nov 30, 2026 10:00 AM (America/New_York)"),
+            Some(expected));
+        assert_eq!(parse("You've hit your weekly limit · resets November 30, 10am (America/New_York)"),
+            Some(expected));
+        // A date that already passed this year means next year, which is past
+        // the 8-day horizon: refused, never a year-long latch.
+        assert_eq!(parse("You've hit your weekly limit · resets Nov 27, 10am (America/New_York)"), None);
+        assert_eq!(parse("You've hit your weekly limit · resets Dec 25, 10am (UTC)"), None);
+        assert_eq!(parse("You've hit your weekly limit · resets Nov 31, 10am (UTC)"), None);
+        // The bare clock form keeps its 6 h plausibility cap.
+        assert_eq!(parse("You've hit your session limit · resets 9:30am (UTC)"), None);
+    }
+
+    /// #2802 — the weekly wall, daily/monthly limits and credit exhaustion
+    /// are quota refusals; prose that merely mentions them is not.
+    #[test]
+    fn long_window_limits_and_credit_exhaustion_are_quota_refusals() {
+        for refusal in [
+            "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits",
+            "You've hit your daily limit · resets 4pm (UTC)",
+            "You've reached your monthly limit",
+            "You're out of extra usage · resets Dec 1 (UTC)",
+            "Credit balance is too low",
+        ] {
+            assert!(is_rate_limited(refusal), "{refusal}");
+            assert!(is_long_window_limit(refusal), "{refusal}");
+        }
+        assert!(is_rate_limited("You've hit your session limit · resets 9:30am"));
+        assert!(!is_long_window_limit("You've hit your session limit · resets 9:30am"));
+        for prose in [
+            "Your weekly limit summary: nothing to report",
+            r#"{"decision":"flag","reason":"weekly limit reached on the vendor account"}"#,
+            "The credit balance is too low on the shared card, per the email.",
+        ] {
+            assert!(!is_rate_limited(prose), "{prose}");
+        }
+    }
+
     /// The Codex CLI's wall wording, in local time, with a date when the
     /// reset is not today. Mis-reading it as `None` latched Codex for the
     /// 30-minute default against a multi-day wall (2026-09-20..24).
@@ -6404,6 +6545,90 @@ echo '{"type":"result","result":"You'\''ve hit your session limit · resets 9:30
             }
             other => panic!("expected RateLimited, got {other:?} (err: {err:#})"),
         }
+    }
+
+    /// #2802 — the live weekly wall: the CLI reports its session, then the
+    /// refusal as its result, and exits 1. It must be a typed quota refusal
+    /// (not `Unavailable`), and the native conversation must stay certain:
+    /// the CLI refused the request, so nothing ran.
+    #[tokio::test]
+    async fn weekly_limit_on_a_failed_exit_is_rate_limited_and_leaves_the_session_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let refusal = "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits";
+        let result = serde_json::json!({"type": "result", "session_id": "SESSION", "is_error": true, "result": refusal})
+            .to_string();
+        let bin = stub_cli(&dir, "fake-claude-weekly", &format!(r#"
+cat >/dev/null
+session=''
+previous=''
+for argument in "$@"; do
+  case "$previous" in --session-id|--resume) session="$argument";; esac
+  previous="$argument"
+done
+echo "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\"}}"
+cat <<'EOF' | sed "s/SESSION/$session/"
+{result}
+EOF
+exit 1
+"#));
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = crate::native_session::CURRENT
+            .scope(Arc::clone(&session), reasoner.call(&dummy_opts(), "hey"))
+            .await
+            .expect_err("a quota refusal is never an answer");
+        match ReasonerError::find_in(&err) {
+            Some(ReasonerError::RateLimited { provider, message, .. }) => {
+                assert_eq!(provider, "claude");
+                assert!(message.contains("weekly limit"), "{message}");
+            }
+            other => panic!("expected RateLimited, got {other:?} (err: {err:#})"),
+        }
+        assert!(!session.is_uncertain(), "a refused request must not wedge the conversation");
+        assert!(session.id().is_some(), "the session the CLI reported stays resumable");
+    }
+
+    /// #2802 — the same wall printed on stderr with no result text.
+    #[tokio::test]
+    async fn weekly_limit_on_stderr_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-weekly-stderr", r#"
+cat >/dev/null
+echo "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits" >&2
+exit 1
+"#);
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = reasoner.call(&dummy_opts(), "hey").await.expect_err("refusal");
+        assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::RateLimited { .. })), "{err:#}");
+    }
+
+    /// #2802 — a refusal after a tool already ran keeps the inspect-first
+    /// rule: the turn may have acted, so the conversation stays uncertain.
+    #[tokio::test]
+    async fn quota_refusal_after_a_tool_ran_still_marks_the_session_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-weekly-after-tool", r#"
+cat >/dev/null
+session=''
+previous=''
+for argument in "$@"; do
+  case "$previous" in --session-id|--resume) session="$argument";; esac
+  previous="$argument"
+done
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\"}"
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"send"}}]}}'
+echo "{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"You've hit your weekly limit · resets Nov 30, 10am (America/New_York)\"}"
+exit 1
+"#);
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let _ = crate::native_session::CURRENT
+            .scope(Arc::clone(&session), reasoner.call(&dummy_opts(), "hey"))
+            .await
+            .expect_err("refusal");
+        assert!(session.is_uncertain(), "a tool may have acted before the refusal");
     }
 
     /// #1499 — a fake `claude` that reports `result` and exits `code`.

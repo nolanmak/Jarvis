@@ -11667,6 +11667,38 @@ fn tool_probe_accepts_formatting_but_rejects_incorrect_file_contents() {
 /// start, voice bridge, phone, iMessage owner). An unreadable registry closes
 /// guild channels and leaves DMs alone. No inference is started.
 pub(crate) const YOLO_THREAD_REFUSAL: &str = "Not available in a yolo thread.";
+/// #2802 — Discord's `reset` / `new`: forget the channel's native session and
+/// close its unfinished turns as interrupted (consumed, never re-run), so the
+/// next message starts a fresh session. The model choice is kept.
+fn discord_reset_reply(query: &WikiQuerier, cx: &augmentagent_approval_discord::owner_text::OwnerCommandCtx) -> String {
+    let key = format!("{:?}:{}", cx.guild_id, cx.channel_id);
+    if query.running_text_turns.iter().any(|turn| turn.conversation == key) {
+        return "A request is running here. Send `cancel`, wait for it to stop, then `reset`.".into();
+    }
+    let (Some(guild), Some(store)) = (cx.guild_id, query.conversation_store.as_ref()) else {
+        return "This conversation has no native session to reset; your next message starts one.".into();
+    };
+    let chat = augmentagent_store::SurfacePlatform::new("discord")
+        .and_then(|platform| augmentagent_store::SurfaceAccountRef::new(platform, guild.to_string()))
+        .and_then(|account| augmentagent_store::SurfaceConversationRef::new(account, cx.channel_id.to_string(), None));
+    let reset = match chat {
+        Ok(chat) => store.reset_surface_conversation(&chat).map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    match reset {
+        Ok(reset) => match reset.previous {
+            Some(previous) => format!(
+                "Started a new session here: the previous {} session will not be resumed{}. \
+                 Earlier actions stay consumed and nothing is replayed; the model choice is kept.",
+                previous.provider,
+                if previous.uncertain { " (it had stopped part-way)" } else { "" }),
+            None if reset.resolved_turns > 0 => "Cleared the request that stopped part-way. Your next message starts a fresh session.".into(),
+            None => "This conversation has no native session yet; your next message starts one.".into(),
+        },
+        Err(error) => format!("Could not reset this conversation: {error}"),
+    }
+}
+
 fn yolo_thread_refusal(ctx: &augmentagent_approval_discord::AuditCtx) -> Option<String> {
     use augmentagent_store::yolo_threads::{closed_to_normal_turns, mark};
     let channel = ctx.channel_id?;
@@ -12340,6 +12372,12 @@ impl QueryHandler for WikiQuerier {
         cx: augmentagent_approval_discord::owner_text::OwnerCommandCtx,
         text: &str,
     ) -> Option<augmentagent_approval_discord::owner_text::OwnerCommandOutcome> {
+        // #2802 — `reset` / `new`: the supported way out of a wedged
+        // conversation, so nobody has to edit the database by hand.
+        if augmentagent_approval_discord::owner_text::is_reset_command(text) {
+            return Some(augmentagent_approval_discord::owner_text::OwnerCommandOutcome::Reply(
+                discord_reset_reply(self, &cx)));
+        }
         // #2208 — `/search`: configuration only, never a vendor call.
         let (availability, _) = web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
         if let Some(reply) = web::command::run(
