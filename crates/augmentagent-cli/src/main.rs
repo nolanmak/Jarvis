@@ -1557,6 +1557,12 @@ enum WhatsappOp {
     /// or a number) as an approval card. Nothing is sent automatically:
     /// Approve hands you the text and a WhatsApp link to send it.
     Compose(whatsapp_compose::ComposeArgs),
+    /// #2838 — the Mac sender's queue for WhatsApp Desktop sends
+    /// (`scripts/whatsapp/send.py`). Sender-only.
+    Outbox {
+        #[command(subcommand)]
+        op: whatsapp_history::OutboxOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5330,6 +5336,7 @@ async fn main() -> Result<()> {
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
+            WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
