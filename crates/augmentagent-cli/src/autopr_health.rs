@@ -156,6 +156,11 @@ pub struct HealthInputs {
     /// #2468 — the controller release the worker runs. `None` when no pin is
     /// recorded (not yet bootstrapped, or a host that does not pin).
     pub autoship_pin: Option<AutoshipPin>,
+    /// #1658 — the optional model gateway's own health. `None` while routing
+    /// is `direct`, and whenever the router configuration is absent or
+    /// unreadable: a gateway that is not in the request path is not this
+    /// box's health, and must not be reported as an outage.
+    pub gateway_health: Option<GatewayHealth>,
 }
 
 /// #2468 — the pinned auto-ship controller against `origin/main`.
@@ -190,6 +195,155 @@ impl AutoshipPin {
         }
         line
     }
+}
+
+/// #1658 — what the monitoring probe found at a gateway that routing has
+/// put in the request path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayHealth {
+    /// The routing mode that put it there; never `direct`, by construction.
+    pub mode: String,
+    pub probe: GatewayProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayProbe {
+    /// The endpoint could not be reached, or answered something that is not
+    /// a monitoring payload. A classified reason, never a raw error or URL.
+    Unreachable(String),
+    /// An answer that was not a success status.
+    Status(u16),
+    Monitoring(GatewayMonitoring),
+}
+
+/// The fields of `GET /api/monitoring/health` the rule judges. The gateway
+/// also knows which account owns each connection; only the configured name
+/// or the provider is ever read, so no identity reaches a finding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatewayMonitoring {
+    pub open_breakers: Vec<String>,
+    pub unavailable: Vec<String>,
+    pub healthy: u64,
+    pub error: u64,
+    pub exhausted: u64,
+}
+
+impl GatewayMonitoring {
+    /// Every reason this payload is not a working gateway, in report order.
+    fn faults(&self) -> Vec<String> {
+        let shown = |names: &[String]| names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let mut out = Vec::new();
+        if !self.open_breakers.is_empty() {
+            out.push(format!(
+                "{} connection(s) have an open circuit breaker: {}",
+                self.open_breakers.len(),
+                shown(&self.open_breakers)
+            ));
+        }
+        if !self.unavailable.is_empty() {
+            out.push(format!(
+                "{} connection(s) are reported unavailable: {}",
+                self.unavailable.len(),
+                shown(&self.unavailable)
+            ));
+        }
+        // All-zero counts say nothing; a gateway with no healthy connection
+        // left, or as many broken as working, has no routed capacity.
+        let failing = self.error + self.exhausted;
+        if failing > 0 && failing >= self.healthy {
+            out.push(format!(
+                "{} failing and {} exhausted connection(s) against {} healthy",
+                self.error, self.exhausted, self.healthy
+            ));
+        }
+        out
+    }
+}
+
+/// A connection label that is safe to publish. The gateway names connections
+/// freely and an owner's are often named after the account that owns them, so
+/// anything shaped like an address falls back to the provider.
+fn connection_label(entry: &serde_json::Value, key: Option<&str>) -> String {
+    let field = |name: &str| entry.get(name).and_then(serde_json::Value::as_str);
+    [field("name"), key, field("provider")]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|label| !label.is_empty() && !label.contains('@'))
+        .unwrap_or("an unnamed connection")
+        .to_string()
+}
+
+/// #1658 — classify one monitoring payload. A body that reports no connection
+/// status at all is not a healthy gateway: it is an answer we cannot read, and
+/// reading it as green is how #1652 stayed invisible for a day.
+fn classify_monitoring(body: &serde_json::Value) -> GatewayProbe {
+    if !body["statusCounts"].is_object() {
+        return GatewayProbe::Unreachable(
+            "the monitoring response did not report connection status".into(),
+        );
+    }
+    let open = |entry: &serde_json::Value| match entry.as_str() {
+        Some(state) => state.eq_ignore_ascii_case("open"),
+        None => {
+            entry.get("state").and_then(|v| v.as_str())
+                .is_some_and(|state| state.eq_ignore_ascii_case("open"))
+                || entry.get("open").and_then(|v| v.as_bool()) == Some(true)
+        }
+    };
+    let mut monitoring = GatewayMonitoring::default();
+    match &body["circuitBreakers"] {
+        serde_json::Value::Object(map) => {
+            for (key, entry) in map.iter().filter(|(_, entry)| open(entry)) {
+                monitoring.open_breakers.push(connection_label(entry, Some(key)));
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for entry in entries.iter().filter(|entry| open(entry)) {
+                monitoring.open_breakers.push(connection_label(entry, None));
+            }
+        }
+        _ => {}
+    }
+    for entry in body["connections"].as_array().into_iter().flatten() {
+        let unavailable = entry.get("available").and_then(|v| v.as_bool()) == Some(false)
+            || entry.get("status").and_then(|v| v.as_str())
+                .is_some_and(|status| status.eq_ignore_ascii_case("unavailable"));
+        if unavailable {
+            monitoring.unavailable.push(connection_label(entry, None));
+        }
+    }
+    let count = |name: &str| body["statusCounts"][name].as_u64().unwrap_or(0);
+    monitoring.healthy = count("healthy");
+    monitoring.error = count("error");
+    monitoring.exhausted = count("exhausted");
+    GatewayProbe::Monitoring(monitoring)
+}
+
+/// #1658 — the gateway is in the request path and not serving. The daemon's
+/// own breaker falls back to the direct CLI, so this says what it is: routed
+/// capacity is gone until the gateway's connections are fixed.
+fn gateway_finding(health: &GatewayHealth) -> Option<Finding> {
+    let reason = match &health.probe {
+        GatewayProbe::Unreachable(why) => why.clone(),
+        GatewayProbe::Status(code) => format!("the monitoring endpoint answered HTTP {code}"),
+        GatewayProbe::Monitoring(monitoring) => match monitoring.faults() {
+            faults if faults.is_empty() => return None,
+            faults => faults.join("; "),
+        },
+    };
+    Some(Finding {
+        severity: Severity::Alert,
+        code: "gateway-unhealthy",
+        detail: format!(
+            "routing is `{}`, so model calls go through the gateway, but {reason}",
+            health.mode
+        ),
+        fix: "Reconnect or re-authorize the connections the gateway reports down \
+              (`GET /api/providers` names them). Setting `mode` to `direct` in \
+              model-router.json takes the gateway out of the request path meanwhile."
+            .into(),
+    })
 }
 
 /// #1708 — S runtime events as the watchdog reads them.
@@ -353,6 +507,10 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     }
 
     if let Some(finding)=capacity_finding(i) {out.push(finding);}
+
+    if let Some(finding) = i.gateway_health.as_ref().and_then(gateway_finding) {
+        out.push(finding);
+    }
 
     if let Some(last) = i.last_reasoner_poll {
         let age = mins_since(now, last);
@@ -1380,6 +1538,47 @@ fn capacity_finding(i:&HealthInputs)->Option<Finding> {
     }
 }
 
+/// #1658 — the monitoring probe is a loopback GET; a gateway that cannot
+/// answer it in seconds is already the finding.
+const GATEWAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// #1658 — probe `GET /api/monitoring/health` while routing is not direct.
+/// The access token travels in the header and nothing from the response or
+/// the transport error is echoed verbatim: a finding carries no secret.
+async fn probe_gateway_health(
+    config: &augmentagent_channel_core::model_router::RouterConfig,
+) -> Option<GatewayHealth> {
+    if !config.enabled() {
+        return None;
+    }
+    let url = format!("{}/api/monitoring/health", config.base_url.trim_end_matches("/v1"));
+    let probe = match reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(&config.api_key)
+        .timeout(GATEWAY_PROBE_TIMEOUT)
+        .send()
+        .await
+    {
+        Err(e) if e.is_timeout() => {
+            GatewayProbe::Unreachable("the monitoring endpoint did not answer in time".into())
+        }
+        Err(e) if e.is_connect() => {
+            GatewayProbe::Unreachable("the gateway refused the monitoring connection".into())
+        }
+        Err(_) => GatewayProbe::Unreachable("the monitoring endpoint could not be reached".into()),
+        Ok(response) if response.status() != reqwest::StatusCode::OK => {
+            GatewayProbe::Status(response.status().as_u16())
+        }
+        Ok(response) => match response.json::<serde_json::Value>().await {
+            Ok(body) => classify_monitoring(&body),
+            Err(_) => {
+                GatewayProbe::Unreachable("the monitoring response was not readable JSON".into())
+            }
+        },
+    };
+    Some(GatewayHealth { mode: config.mode.clone(), probe })
+}
+
 /// Both metrics come from one verified worker-selected store; no initialization.
 struct WorkflowMetrics {
     allowance:Option<crate::autoship_workflow::MergeAllowance>,
@@ -1433,6 +1632,12 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
         DISK_DROP_WINDOW_HOURS,
     );
     crate::disk::save_readings(&filesystems, now);
+    // #1658 — a missing or unreadable router configuration is direct routing
+    // as far as this rule is concerned: quiet, never an outage.
+    let gateway_health = match augmentagent_channel_core::model_router::load() {
+        Ok(Some(config)) => probe_gateway_health(&config).await,
+        _ => None,
+    };
     let mut merge_store_path=None;
     let mut workflow_progress=None;
     let mut workflow_progress_error=None;
@@ -1498,6 +1703,7 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
         workflow_progress,
         workflow_progress_error,
         autoship_pin: autoship_pin_state(repo_root, &config_dir(), &dir),
+        gateway_health,
     }
 }
 
@@ -1918,6 +2124,7 @@ mod tests {
             workflow_progress: Some(WorkflowProgress::default_complete()),
             workflow_progress_error: None,
             autoship_pin: None,
+            gateway_health: None,
         }
     }
 
@@ -1950,6 +2157,113 @@ mod tests {
         let findings=analyze(&i,&Thresholds::default());
         assert!(findings.iter().any(|f|f.code=="capacity-state-unavailable" && f.severity==Severity::Alert));
         assert!(!codes(&findings).contains(&"native-capacity-unobserved"));
+    }
+
+    /// #1658 — a routed gateway with its own breaker open: the #1652 shape,
+    /// where every routed call fails and the loop only looks slow.
+    #[test]
+    fn catches_a_gateway_whose_circuit_breaker_is_open() {
+        let body = serde_json::json!({
+            "circuitBreakers": {"claude-primary": {"state": "open"},
+                                "codex-primary": {"state": "closed"}},
+            "statusCounts": {"healthy": 1, "error": 0, "exhausted": 0}});
+        let i = HealthInputs {
+            gateway_health: Some(GatewayHealth {
+                mode: "auto".into(),
+                probe: classify_monitoring(&body),
+            }),
+            ..healthy()
+        };
+        let f = analyze(&i, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["gateway-unhealthy"]);
+        assert_eq!(f[0].severity, Severity::Alert);
+        assert!(f[0].detail.contains("claude-primary"), "{:?}", f[0]);
+        assert!(!f[0].detail.contains("codex-primary"), "a closed breaker is not a fault: {:?}", f[0]);
+        assert!(f[0].fix.contains("direct"), "{:?}", f[0]);
+    }
+
+    /// #1658 — every other way a gateway in the request path is not serving.
+    /// None of them may name the account behind a connection.
+    #[test]
+    fn a_refused_probe_a_non_200_and_an_unavailable_connection_are_all_unhealthy() {
+        let monitoring = |body: serde_json::Value| classify_monitoring(&body);
+        let cases = [
+            (GatewayProbe::Status(201), "HTTP 201"),
+            (GatewayProbe::Status(503), "HTTP 503"),
+            (GatewayProbe::Unreachable("the gateway refused the monitoring connection".into()), "refused"),
+            // A payload we cannot read is never green.
+            (monitoring(serde_json::json!({"ok": true})), "did not report connection status"),
+            (monitoring(serde_json::json!({
+                "connections": [{"provider": "claude", "name": "owner@example.invalid", "available": false}],
+                "statusCounts": {"healthy": 1, "error": 0, "exhausted": 0}})), "unavailable: claude"),
+            (monitoring(serde_json::json!({
+                "statusCounts": {"healthy": 1, "error": 1, "exhausted": 1}})), "1 failing and 1 exhausted"),
+        ];
+        for (probe, expected) in cases {
+            let i = HealthInputs {
+                gateway_health: Some(GatewayHealth { mode: "claude".into(), probe: probe.clone() }),
+                ..healthy()
+            };
+            let f = analyze(&i, &Thresholds::default());
+            assert_eq!(codes(&f), vec!["gateway-unhealthy"], "{probe:?}");
+            assert!(f[0].detail.contains(expected), "{:?}", f[0]);
+            assert!(!f[0].detail.contains('@'), "an account address must never reach a finding: {:?}", f[0]);
+        }
+    }
+
+    /// #1658 — monitoring has a specific success response: an unexpected 2xx
+    /// must remain visible rather than being treated as a healthy probe.
+    #[tokio::test]
+    async fn a_non_200_monitoring_response_is_unhealthy() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n{\"statusCounts\":{\"healthy\":1,\"error\":0,\"exhausted\":0}}")
+                .unwrap();
+        });
+        let raw = serde_json::json!({"version": 1, "gateway": "omniroute", "mode": "auto",
+            "base_url": format!("http://127.0.0.1:{port}/v1"), "api_key": "probe-token",
+            "models": {"claude": {"quality": "cc/quality", "fast": "cc/fast"},
+                       "codex": {"quality": "cx/quality", "fast": "cx/fast"}}});
+        let config = augmentagent_channel_core::model_router::parse(&raw.to_string()).unwrap();
+        assert_eq!(probe_gateway_health(&config).await.unwrap().probe, GatewayProbe::Status(201));
+    }
+
+    /// #1658 — recovery clears the alert, and a direct-mode box is never
+    /// probed in the first place, so it has nothing to clear.
+    #[tokio::test]
+    async fn a_recovered_gateway_is_silent_and_direct_routing_is_never_probed() {
+        let body = serde_json::json!({
+            "circuitBreakers": {"claude-primary": {"state": "closed"}},
+            "connections": [{"name": "claude-primary", "available": true}],
+            "statusCounts": {"healthy": 2, "error": 0, "exhausted": 0}});
+        let i = HealthInputs {
+            gateway_health: Some(GatewayHealth { mode: "auto".into(), probe: classify_monitoring(&body) }),
+            ..healthy()
+        };
+        assert!(analyze(&i, &Thresholds::default()).is_empty(), "a healthy gateway must clear the alert");
+
+        let config = |mode: &str, port: u16| {
+            let raw = serde_json::json!({"version": 1, "gateway": "omniroute", "mode": mode,
+                "base_url": format!("http://127.0.0.1:{port}/v1"), "api_key": "probe-token",
+                "models": {"claude": {"quality": "cc/quality", "fast": "cc/fast"},
+                           "codex": {"quality": "cx/quality", "fast": "cx/fast"}}});
+            augmentagent_channel_core::model_router::parse(&raw.to_string()).unwrap()
+        };
+        // A port nothing is listening on: the probe must report that, not hang.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(probe_gateway_health(&config("direct", closed)).await.is_none(),
+            "direct routing has no gateway in the request path to judge");
+        let health = probe_gateway_health(&config("auto", closed)).await
+            .expect("non-direct routing is always probed");
+        let f = analyze(&HealthInputs { gateway_health: Some(health), ..healthy() }, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["gateway-unhealthy"]);
+        assert!(!f[0].detail.contains("probe-token"), "{:?}", f[0]);
     }
 
     /// 2026-09-04: the CLI-gate permit leak. The process stayed active and
