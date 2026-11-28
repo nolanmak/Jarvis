@@ -936,11 +936,10 @@ async fn fast_decisions_keep_searching_until_the_last_step() {
     assert_eq!(prompts[7]["budget"]["final_decision"], true);
 }
 
-/// #2793: an owner-only tag (`romantic`) and its evidence ids are never part of
-/// a draft prompt, whether the page arrives in the seed, through `read_wiki`,
-/// or is discoverable by searching for the tag.
+/// #2834: CRM tags (romantic included) reach the drafter as private context so
+/// relationship type can steer tone, and the prompt forbids mentioning them.
 #[tokio::test]
-async fn owner_only_tags_never_reach_draft_context() {
+async fn crm_tags_reach_draft_context_with_no_mention_guidance() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).unwrap();
@@ -954,13 +953,11 @@ async fn owner_only_tags_never_reach_draft_context() {
     let seed = load_seed(&store, &message(1), Some(&wiki)).unwrap();
     assert_eq!(seed.person_slug.as_deref(), Some("peer"));
     let prompt = seed.prompt();
-    assert!(prompt.contains("Climbing partner"), "the page itself still reaches the draft");
-    assert!(prompt.contains("friend"));
-    assert!(!prompt.contains("romantic"), "{prompt}");
-    assert!(!prompt.contains("batch:77"), "{prompt}");
+    assert!(prompt.contains("Climbing partner"));
+    assert!(prompt.contains("tags: [friend, romantic]"), "{prompt}");
+    assert!(prompt.contains(augmentagent_channel_core::draft_context::CRM_TAG_GUIDANCE));
 
     let agent = script(vec![
-        json!({"action":"search_wiki","query":"romantic","reason":"probe"}),
         json!({"action":"read_wiki","path":"people/peer.md","reason":"read"}),
         json!({"action":"ready","facts":[],"gaps":[]}),
     ]);
@@ -972,13 +969,6 @@ async fn owner_only_tags_never_reach_draft_context() {
         Some(&wiki),
     )
     .await;
-    let reads = serde_json::to_string(&result.reads.iter().map(|r| &r.result).collect::<Vec<_>>()).unwrap();
-    assert!(
-        result.reads[0].result["paths"].as_array().unwrap().is_empty(),
-        "searching for the tag must not reveal who carries it: {reads}"
-    );
-    // reads[0] echoes the model's own query; only page content matters here.
-    let page = result.reads[1].result.to_string();
-    assert!(page.contains("Climbing partner"), "{page}");
-    assert!(!page.contains("romantic") && !page.contains("batch:77"), "{page}");
+    let page = result.reads[0].result.to_string();
+    assert!(page.contains("Climbing partner") && page.contains("romantic"), "{page}");
 }

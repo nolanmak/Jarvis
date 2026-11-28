@@ -474,9 +474,7 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
     match std::fs::read_to_string(source) {
         Ok(raw) => {
             use sha2::{Digest, Sha256};
-            // Owner-only tags (#2793) never enter a draft prompt. The digest
-            // stays over the file bytes so change detection matches the seed.
-            let visible = augmentagent_wiki::tags::redact_owner_only(&raw);
+            let visible = raw.as_str();
             let len = visible.chars().count();
             if offset > 0 && offset >= len {
                 return json!({"error":"Read offset beyond source length"});

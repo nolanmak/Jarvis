@@ -74,8 +74,7 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                         .expect("scoped path")
                         .to_string_lossy()
                         .into_owned();
-                    // Owner-only tags must not make a page discoverable (#2793).
-                    let text = crate::tags::redact_owner_only(&String::from_utf8_lossy(&raw));
+                    let text = String::from_utf8_lossy(&raw);
                     let haystack = format!("{relative}\n{text}").to_lowercase();
                     if terms.iter().all(|term| haystack.contains(term)) {
                         result.paths.push(relative);
@@ -116,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_only_tags_are_not_searchable() {
+    fn crm_tags_are_searchable() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("people")).unwrap();
         std::fs::write(
@@ -124,8 +123,7 @@ mod tests {
             "---\ntags: [friend, romantic]\ntag_evidence:\n  romantic: [\"m-77\"]\n---\n# Sam\n",
         )
         .unwrap();
-        assert!(search(root.path(), "romantic").unwrap().paths.is_empty());
-        assert!(search(root.path(), "m-77").unwrap().paths.is_empty());
+        assert_eq!(search(root.path(), "romantic").unwrap().paths, ["people/sam.md"]);
         assert_eq!(search(root.path(), "friend").unwrap().paths, ["people/sam.md"]);
     }
 }

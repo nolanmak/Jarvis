@@ -251,16 +251,18 @@ strength:
   messages, or owner confirmation). Never infer gender from a first name.
   In-person plus flirtation is the strong pair.
 
-### Privacy: owner-only tags
+### Privacy: tags steer tone, never content
 
-`romantic` is owner-only. It may appear only on the owner's Jarvis Dashboard
-(Access-auth) and the owner's private Jarvis Discord channel/DM. It and its
-`tag_evidence` entry never appear in the Ship Systems server, approval cards
-for other people, drafts, shared prompts or logs. In code, every other surface
-filters with `augmentagent_wiki::tags::public_tags` (or
-`PageTags::effective_public`), and any page text placed in a prompt goes
-through `augmentagent_wiki::tags::redact_owner_only`. Ingest must not copy
-tags into page bodies.
+Agents (drafting, triage, search) may read every tag, `romantic` included:
+relationship type should shape tone, warmth and register. Tags are private
+labels, so an outgoing message never mentions, quotes or alludes to a tag or
+category; the draft prompt says so (`draft_context::CRM_TAG_GUIDANCE`).
+
+`romantic` stays off shared human surfaces: the Ship Systems server, approval
+cards seen by other people, exports and share links, plus logs. Those surfaces
+filter with `augmentagent_wiki::tags::public_tags` (or
+`PageTags::effective_public`). The owner's Jarvis Dashboard and private Jarvis
+Discord channel/DM show it. Ingest must not copy tags into page bodies.
 
 When you ingest an email and the body explicitly states a v2-eligible fact,
 write the corresponding field on the person page. When in doubt, omit. The
