@@ -196,8 +196,10 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
 
 - Path: `AUGMENTAGENT_WEB_SOCKET`, **required, absolute, at most 100 bytes**. If it is unset, the web
   surface is disabled and the daemon logs that once. The Legion sets it in `.env` to
-  `/home/nolan-makatche/.local/state/augmentagent/web.sock`, and the daemon and the dashboard both
-  read that same variable.
+  `/home/nolan-makatche/.local/state/augmentagent/web/web.sock`, and the daemon and the dashboard both
+  read that same variable. **The socket's directory must be private (`0700`, owned by the daemon user)**, or
+  the daemon logs "web surface disabled" and never listens; the shared state directory is `0755`,
+  so the socket lives in its own `web/` subdirectory.
 - Request: `{"v":1,"op":"<name>", ...}`. Response: `{"ok":true, ...}` or
   `{"ok":false,"code":"<code>","error":"<text>"}`.
 - Ops:

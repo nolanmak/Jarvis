@@ -46,7 +46,7 @@
       <%- include('thread-header', { thread, missing, oob: false }) %>
       <div class="j-scroll j-chat-body">
         <% if (thread) { %>
-          <%- include('log', locals) %>
+          <%- include('log', Object.assign({}, locals, { inPage: true })) %>
         <% } else { %>
         <div class="j-empty">
           <span class="j-mark j-mark-lg" aria-hidden="true">J</span>
