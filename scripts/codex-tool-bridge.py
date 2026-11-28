@@ -136,7 +136,9 @@ def session_in_use(path):
 
     It counts as in use if the path appears in any argument (qemu `file=`/`path=`
     options, the supervisor's receipt), or if the process's cwd, root or an open
-    descriptor is inside the path. An unreadable process counts as in use.
+    descriptor is inside the path. An unreadable process counts as in use. A
+    zombie holds no cwd, root or descriptor, and its descriptor table cannot be
+    listed, so it is skipped instead of being read as unreadable.
     """
     paths = {str(path), os.path.realpath(path)}
     prefixes = tuple(value + '/' for value in paths)
@@ -153,6 +155,8 @@ def session_in_use(path):
         base = f'/proc/{entry}'
         try:
             if os.stat(base).st_uid != uid:
+                continue
+            if Path(base, 'stat').read_text().rsplit(')', 1)[1].split()[0] in ('Z', 'X'):
                 continue
             args = Path(base, 'cmdline').read_bytes().decode('utf-8', 'surrogateescape').split('\0')
             if any(prefix in arg for arg in args for prefix in prefixes) or any(arg in paths for arg in args):

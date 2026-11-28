@@ -3294,12 +3294,33 @@ class AbandonedCleanupProcTests(unittest.TestCase):
         self.assertTrue(bridge.process_gone(child.pid, start))
         self.assertTrue(bridge.proc_is_own_namespace())
 
+    def require_readable_peers(self, session):
+        """session_in_use fails closed on any same-user process it cannot read
+        (a session leader such as sshd or sd-pam). On such a host every path
+        reads as in use, so these observations cannot be made."""
+        if bridge.session_in_use(session):
+            self.skipTest('this host has same-user processes whose /proc entries are unreadable')
+
+    def test_unreaped_child_does_not_make_a_session_in_use(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            self.require_readable_peers(session)
+            child = subprocess.Popen([sys.executable, '-c', 'pass'])
+            try:
+                deadline = __import__('time').monotonic() + 5
+                while Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+                    self.assertLess(__import__('time').monotonic(), deadline, 'child did not exit')
+                    __import__('time').sleep(0.02)
+                self.assertFalse(bridge.session_in_use(session), 'a zombie holds no files')
+            finally:
+                child.wait()
+
     def test_process_with_cwd_args_or_fd_in_session_is_in_use(self):
         import os
         with tempfile.TemporaryDirectory() as temporary:
             session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
             image = session / 'build-cache.img'; image.write_bytes(b'')
-            self.assertFalse(bridge.session_in_use(session))
+            self.require_readable_peers(session)
             for kwargs in [{'args': [sys.executable, '-c', 'import time; time.sleep(30)'], 'cwd': session},
                            {'args': [sys.executable, '-c', 'import time,sys; time.sleep(30)', f'file={image}']},
                            {'args': [sys.executable, '-c', f'import time; f=open({str(image)!r}); time.sleep(30)']}]:
