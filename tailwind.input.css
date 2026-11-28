@@ -91,6 +91,11 @@
   .j-logo { flex: none; width: 28px; height: 28px; }
   .j-logo-lg { width: 48px; height: 48px; }
 
+  /* Legacy nav: one sideways-scrolling row so phones never get a wide page. */
+  .j-navscroll { overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; }
+  .j-navscroll::-webkit-scrollbar { display: none; }
+  .j-navscroll > a { flex: none; display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; scroll-snap-align: start; }
+
   .j-btn { display: inline-grid; place-items: center; min-width: 44px; height: 44px; padding: 0 10px; border-radius: 10px;
     color: rgb(var(--j-muted)); cursor: pointer; list-style: none; transition: background .12s, color .12s, transform .08s; }
   .j-btn::-webkit-details-marker { display: none; }
