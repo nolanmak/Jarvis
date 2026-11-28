@@ -287,23 +287,19 @@ impl Agent for ReasonerAgent {
     }
 
     async fn build(&self, worktree: &Path, task: &str) -> Result<String> {
-        let opts = augmentagent_channel_core::ReasonerOpts {
-            system_prompt: BUILDER_SYSTEM.to_string(),
-            model: None,
-            allowed_tools: ["Read", "Grep", "Glob", "Write", "Edit"].map(String::from).to_vec(),
-            add_dirs: vec![worktree.to_path_buf()],
-            permission_mode: "acceptEdits".into(),
-            cwd: Some(worktree.to_path_buf()),
-            env: Vec::new(),
-            settings_json: None,
-            restrict_env: false,
-            audit_logger: None,
-            audit_notifier: None,
-            session_id: None,
-            handoff_path: None,
-        };
-        self.builder.call(&opts, task).await
+        self.builder.call(&builder_opts(worktree.to_path_buf()), task).await
     }
+}
+
+/// The issue lane's builder options (same pinned build model), narrowed for
+/// this sweep: file tools only, no commands and no shared build environment.
+/// The sweep runs every git and GitHub command itself.
+fn builder_opts(worktree: PathBuf) -> augmentagent_channel_core::ReasonerOpts {
+    let mut opts = fix_opts(worktree);
+    opts.system_prompt = BUILDER_SYSTEM.to_string();
+    opts.allowed_tools = ["Read", "Grep", "Glob", "Write", "Edit"].map(String::from).to_vec();
+    opts.env = Vec::new();
+    opts
 }
 
 /// Everything one run needs to act.
@@ -748,6 +744,17 @@ mod tests {
         ]));
         assert_eq!(picked.iter().map(|pr| pr.number).collect::<Vec<_>>(), vec![2]);
         assert_eq!((picked[0].idle_days, picked[0].checks), (2, Checks::Green));
+    }
+
+    #[test]
+    fn builder_opts_allow_only_file_tools_and_keep_the_build_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = builder_opts(dir.path().to_path_buf());
+        assert_eq!(opts.allowed_tools, ["Read", "Grep", "Glob", "Write", "Edit"]);
+        assert!(opts.env.is_empty(), "no shared build environment");
+        assert_eq!(opts.model, fix_opts(dir.path().to_path_buf()).model, "the pinned build model is preserved");
+        assert_eq!(opts.cwd.as_deref(), Some(dir.path()));
+        assert!(opts.system_prompt.contains("do not run commands"));
     }
 
     #[test]
