@@ -9,6 +9,7 @@ import type { ActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
+import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
 
 export const MAX_TEXT_BYTES = 32 * 1024;
@@ -207,6 +208,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   );
   router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
+  router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
   router.get("/api/web/events", (req, res) => {

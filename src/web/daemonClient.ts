@@ -204,3 +204,12 @@ export async function actionResolve(
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
 }
+
+/** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
+export async function actionFillAsk(
+  args: { action_id: string; answers: string[] },
+  opts?: RequestOptions,
+): Promise<ActionResult> {
+  const res = await request("action.resolve", { ...args, verb: "fill_ask" }, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return { outcome: res.outcome as ApprovalOutcome };
+}

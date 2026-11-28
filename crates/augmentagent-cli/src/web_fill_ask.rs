@@ -17,8 +17,35 @@ pub async fn fill_ask(
     action_id: &str,
     answers: &[String],
 ) -> Result<Value, OpError> {
-    let _ = (store, actions, action_id, answers, fill_feedback, split_needs_input);
-    Err(OpError::new("internal", "not implemented"))
+    if action_id.is_empty() {
+        return Err(OpError::new("bad_request", "action_id is required"));
+    }
+    let draft = match store.get_action_with_email(action_id) {
+        Ok(Some(found)) => found.action.draft_body.unwrap_or_default(),
+        Ok(None) => return Err(OpError::new("action_not_found", "no such action")),
+        Err(error) => {
+            tracing::error!(%error, "fill_ask could not read the action");
+            return Err(OpError::new("internal", "Jarvis could not complete the request"));
+        }
+    };
+    let asks = split_needs_input(&draft).1;
+    if asks.len() != answers.len() {
+        return Err(OpError::new(
+            "bad_request",
+            "The draft's questions changed. Reload and try again.",
+        ));
+    }
+    let filled: Vec<_> = asks
+        .into_iter()
+        .zip(answers)
+        .filter(|(_, answer)| !answer.trim().is_empty())
+        .map(|(ask, answer)| (ask, answer.clone()))
+        .collect();
+    if filled.is_empty() {
+        return Err(OpError::new("bad_request", "Answer at least one question"));
+    }
+    let outcome = actions.revise(action_id, &fill_feedback(&filled)).await;
+    web_outcome_json(&outcome).map(|outcome| json!({ "outcome": outcome }))
 }
 
 #[cfg(test)]

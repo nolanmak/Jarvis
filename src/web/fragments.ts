@@ -7,6 +7,8 @@ import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { fillApproval } from "./fillAsk";
+import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
@@ -95,7 +97,7 @@ const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
 function approvalsLocals() {
   const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel, parseNeedsInput, askLabel };
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
@@ -204,6 +206,11 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
     const { thread } = await resetSession(String(req.params.id));
     res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.post("/web/approvals/:id/fill", handle(async (req, res) => {
+    const { outcome } = await fillApproval(String(req.params.id), { answers: answersFromForm(req.body) });
+    res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {
