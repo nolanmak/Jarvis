@@ -25,14 +25,18 @@
     unlock.click();
   }
 
-  function init() {
-    fetch("/api/auth/mode", { credentials: "same-origin", headers: { accept: "application/json" } })
-      .then(function (res) { return res.ok ? res.json() : null; })
-      .then(apply, function () {});
+  // This tag is deferred near the top of the page, so the page's own deferred
+  // scripts (which wire Unlock) run after it. They have all run by
+  // DOMContentLoaded, so the fetch starts now but the click waits for it.
+  function domReady() {
+    return new Promise(function (resolve) {
+      if (document.readyState === "complete") return resolve();
+      document.addEventListener("DOMContentLoaded", resolve, { once: true });
+      window.addEventListener("load", resolve, { once: true });
+    });
   }
 
-  // Deferred page scripts have run by DOMContentLoaded, so the unlock
-  // handler exists before the click.
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
-  else init();
+  var mode = fetch("/api/auth/mode", { credentials: "same-origin", headers: { accept: "application/json" } })
+    .then(function (res) { return res.ok ? res.json() : null; });
+  Promise.all([mode, domReady()]).then(function (r) { apply(r[0]); }, function () {});
 })();

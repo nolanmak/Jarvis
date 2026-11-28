@@ -136,7 +136,7 @@ function classList(initial) {
   return { add: (c) => set.add(c), remove: (c) => set.delete(c), contains: (c) => set.has(c) };
 }
 
-async function runClient(modeResponse, { unlockLoads = true } = {}) {
+async function runClient(modeResponse, { unlockLoads = true, readyState = "complete", beforeReady } = {}) {
   const calls = [];
   const observers = [];
   let clicks = 0;
@@ -150,10 +150,12 @@ async function runClient(modeResponse, { unlockLoads = true } = {}) {
     },
   };
   const gate = { classList: classList([]), querySelector: (sel) => (sel === "button" ? unlock : null) };
+  const listeners = [];
+  const on = (type, fn) => listeners.push({ type, fn });
   const document = {
-    readyState: "complete",
+    readyState,
     getElementById: (id) => ({ "key-gate": gate, "admin-body": body })[id] || null,
-    addEventListener() {},
+    addEventListener: on,
   };
   class MutationObserver {
     constructor(cb) { this.cb = cb; this.done = false; observers.push(this); }
@@ -165,9 +167,14 @@ async function runClient(modeResponse, { unlockLoads = true } = {}) {
     if (modeResponse instanceof Error) throw modeResponse;
     return { ok: modeResponse.status === 200, status: modeResponse.status, json: async () => modeResponse.body };
   };
-  vm.runInNewContext(fs.readFileSync(CLIENT_PATH, "utf8"), { document, fetch, MutationObserver, console });
+  vm.runInNewContext(fs.readFileSync(CLIENT_PATH, "utf8"), { document, window: { addEventListener: on }, fetch, MutationObserver, console, Promise });
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
+  if (beforeReady) {
+    beforeReady({ clicks });
+    for (const l of listeners) if (l.type === "DOMContentLoaded") l.fn();
+    await new Promise((r) => setImmediate(r));
+  }
   return { calls, clicks, hidden: gate.classList.contains("hidden") };
 }
 
@@ -176,6 +183,17 @@ test("admin-auth.js hides the key field and unlocks when keyRequired is false", 
   assert.equal(out.calls[0].url, "/api/auth/mode");
   assert.equal(out.clicks, 1, "page loads without a key");
   assert.equal(out.hidden, true, "key field hidden in Access mode");
+});
+
+test("admin-auth.js waits for DOMContentLoaded so later deferred scripts can wire Unlock", async () => {
+  let clicksBeforeReady;
+  const out = await runClient(
+    { status: 200, body: { access: true, keyRequired: false } },
+    { readyState: "interactive", beforeReady: (s) => { clicksBeforeReady = s.clicks; } },
+  );
+  assert.equal(clicksBeforeReady, 0, "no click while deferred scripts may still be pending");
+  assert.equal(out.clicks, 1, "clicked after DOMContentLoaded");
+  assert.equal(out.hidden, true);
 });
 
 test("admin-auth.js keeps the key field when the keyless unlock does not load", async () => {
