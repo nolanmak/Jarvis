@@ -11,6 +11,13 @@ Same-repository PRs by a trusted author whose `updatedAt` is at least
 `AUTOSHIP_STALE_PR_DAYS` old, oldest number first, at most 6 per pass. Forks
 and untrusted authors are ignored, as for adoption.
 
+The CI agent's PRs are never swept. A PR that carries the `ci-agent` label or
+sits on a `ci-agent/` head branch is not selected at all, and a selected PR
+that closes an issue labelled `ci-agent` is left before any verdict: no
+comment, retarget, label change or close. If such a source issue cannot be
+read, the PR is left for a later pass. `AUTOSHIP_STALE_PR_RELEASE_MANUAL` has
+no effect on these PRs, and the sweep never removes the `ci-agent` label.
+
 ## Outcomes
 
 | Outcome | When | What the sweep does |
