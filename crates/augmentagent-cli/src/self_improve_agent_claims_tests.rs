@@ -293,7 +293,7 @@ fn working_follows_the_workflow_stage() {
         );
     }
     assert!(
-        !working(&checkpoint(Stage::Held, "owner-triage", "await_owner")),
+        !working(&checkpoint(Stage::Held, "owner-triage", "await_owner_reply")),
         "held for a person"
     );
     assert!(
@@ -356,7 +356,7 @@ fn issue_workflows_reads_this_repositorys_issue_workflows() {
     );
     workflow(&path, 1, Stage::Build, "building", "build");
     workflow(&path, 2, Stage::Merged, "merged", "complete");
-    workflow(&path, 3, Stage::Held, "owner-triage", "await_owner");
+    workflow(&path, 3, Stage::Held, "owner-triage", "await_owner_reply");
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
         "UPDATE workflow SET checkpoint='{broken' WHERE id='owner/repo#3'",
@@ -490,7 +490,7 @@ async fn the_label_is_added_while_working_and_removed_when_the_workflow_ends() {
     for (stage, reason, action) in [
         (Stage::Merged, "merged", "complete"),
         (Stage::Retired, "target_closed", "complete"),
-        (Stage::Held, "owner-triage", "await_owner"),
+        (Stage::Held, "owner-triage", "await_owner_reply"),
     ] {
         workflow(&path, 7, Stage::Build, "building", "build");
         pass_with(&path, "owner/repo", &fake).await.unwrap();
