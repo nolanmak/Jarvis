@@ -46,7 +46,10 @@ PR; the sweep never edits issue labels.
 The sweep shares the hourly scheduler with the nightly review. A pass is due
 when the interval has passed since the last completed pass. The reviewer lease
 is refused while a shipping workflow is active, so a due pass that was deferred
-retries every 5 minutes until it runs. A pass is skipped while
+retries every 5 minutes until it runs. If no reviewer has been available for
+6 hours the pass runs without one: PRs with nothing left to land are closed, and
+every other PR gets the default verdict, continue build. Nothing else is closed
+without a reviewer. A pass is skipped while
 the global model budget is exhausted, and makes one reviewer call per PR that
 still has commits to land. State is in `autoship-stale-pr-sweep.json` in the
 state directory. A pass in which every PR failed is not recorded as done and
