@@ -531,7 +531,13 @@ impl Sweep<'_> {
         let state = self.gh(&["pr", "view", &pr.number.to_string(), "--json", "state", "--jq", ".state"]).await?;
         anyhow::ensure!(state.trim() == "OPEN", "the PR is {} now; the builder's edit was not pushed", state.trim().to_lowercase());
         self.git(checkout, &["commit", "--quiet", "--no-verify", "-m", message]).await?;
-        self.git(checkout, &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{}", pr.branch)]).await?;
+        // The open check above can go stale before the push lands. The lease
+        // makes the push itself conditional: it is refused unless the branch
+        // is still at the commit this checkout was made from, so a branch
+        // that was deleted on merge, or moved, is never written.
+        let expected = self.git(checkout, &["rev-parse", &format!("refs/remotes/origin/{}", pr.branch)]).await?;
+        let lease = format!("--force-with-lease=refs/heads/{}:{}", pr.branch, expected.trim());
+        self.git(checkout, &["push", "--quiet", &lease, "origin", &format!("HEAD:refs/heads/{}", pr.branch)]).await?;
         Ok(true)
     }
 
