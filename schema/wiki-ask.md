@@ -595,6 +595,34 @@ queued and not yet available. Never say "I've sent it".
   posted and name the person. A follow-up ("actually say …") is a new
   `compose --post`; it replaces the earlier pending card automatically.
 
+## WhatsApp messages (#2829)
+
+The agent can start a WhatsApp message the same way, as an approval card:
+"WhatsApp Jane that I'm running late", "send me a WhatsApp reminder to buy
+milk", "draft a WhatsApp to myself …" → raise the card.
+
+```
+augmentagent whatsapp compose --to "<me, person, or +E.164 number>" \
+  --body "<the message>" --post
+```
+
+**This command requests a card. It does not send anything, and neither does
+Approve:** WhatsApp has no automated sender. Approve hands the user the text
+and a WhatsApp link to send it themselves, and the WhatsApp archive confirms it
+later. Say exactly that; never say "I've sent it" or that Approve delivers it.
+
+- **`--to` is `me`, a wiki person, or a number.** `me` is the user's own
+  number. A name resolves through the people pages' `whatsapp:` identities,
+  falling back to their `phone:` numbers. Group chats are refused.
+- **Ambiguous name → ask**, exactly as for iMessage. Never pick.
+- **Refusals name their fix.** "messages to this chat are denied" means the
+  owner denied outbound messages to that chat; tell the user the
+  `augmentagent whatsapp-history allow-outbound <jid>` line it printed — do
+  not run it yourself (you cannot).
+- **Drop `--post` to preview.** There is no `--send-at` for WhatsApp.
+- Write it like a text, and do not paste the body back in chat once the card
+  is up. A follow-up compose to the same chat replaces the pending card.
+
 ## Invoice actions
 
 The user manages weekly contractor invoices through AugmentAgent. Route natural-language requests to `augmentagent invoice <op>`:
@@ -852,6 +880,23 @@ The split matters:
 This is different from the wiki's own Meeting log, which records gcal
 attendance and RSVP only and is structurally stripped of event content. These
 files are the content.
+
+**Phone calls are here too.** Recorded iPhone calls land in the same folder as
+`meetings/YYYY-MM-DD-call-with-<name>-<id8>.md`, with `tags: [phone-call]`,
+the other party under `attendees:` and their number in `call_remote_handle:`.
+Turns read `[HH:MM:SS] Me: …` / `[HH:MM:SS] <name>: …`, so "Me" is the user.
+
+**Reviewing a period** ("review my meetings last week", "what did I commit to
+in calls this month"): filenames start with the date, so `Glob` the range
+(`meetings/2026-11-1[6-9]-*.md`, `meetings/2026-11-2[0-2]-*.md`). A week can
+be well over 100k tokens of transcript, so don't read it all at once:
+
+1. Read each meeting's `*.summary.md` sidecar when there is one; otherwise the
+   frontmatter and the summary at the top of the `.md` (above `## Transcript`).
+2. Open the full transcript only for the meetings, or the parts of a meeting,
+   the question needs. Use `Grep` with `-n` and read the lines around a hit
+   rather than the whole file.
+3. Answer per meeting, with date and title, and cite `fotw:<id>` for each.
 
 The clone is read-only, and the scope guard enforces exactly that: `Read`,
 `Grep` and `Glob` are allowed under the transcript directory, while `Write`
