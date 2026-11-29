@@ -19,6 +19,30 @@
     if (e.detail.xhr && e.detail.xhr.status === 401) location.reload();
   });
 
+  // The toast clears itself after a while, whoever filled it.
+  var toastTimer = null;
+  function toastLater() {
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { document.getElementById("j-toast").innerHTML = ""; }, 6000);
+  }
+  var NO_ANSWER = '<div class="j-toast-msg" role="alert"><span>Jarvis didn\u2019t answer. Try again.</span>' +
+    '<button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">\u00d7</button></div>';
+  function noAnswer() {
+    document.getElementById("j-toast").innerHTML = NO_ANSWER;
+    toastLater();
+  }
+  // Only error fragments Jarvis rendered (X-Jarvis-Error) may swap. A gateway
+  // or proxy error page would replace the region and break its next request.
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    var xhr = e.detail.xhr;
+    if (xhr.status >= 400 && xhr.status !== 401 && !xhr.getResponseHeader("X-Jarvis-Error")) {
+      e.detail.shouldSwap = false;
+      noAnswer();
+    }
+  });
+  body.addEventListener("htmx:sendError", noAnswer);
+  body.addEventListener("htmx:timeout", noAnswer);
+
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
     var b = new Uint8Array(16);
@@ -45,6 +69,19 @@
   if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
   fit();
 
+  // Message times: the server renders its own zone as a fallback; show the
+  // viewer's local time instead, with the full date and time on hover.
+  function localTimes() {
+    document.querySelectorAll("time.j-msg-time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      t.setAttribute("title", d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    });
+  }
+  localTimes();
+  body.addEventListener("htmx:afterSwap", localTimes);
+
   // Panes (phones): one at a time; hidden panes are inert but stay mounted.
   function showPane(name) {
     body.dataset.pane = name;
@@ -59,11 +96,40 @@
   phone.addEventListener("change", function () { showPane(body.dataset.pane); });
   showPane(body.dataset.pane);
 
+  // Approvals rail. From 1200 px it sits inline and its open/closed state is
+  // saved. Between 768 and 1199 px it is an overlay drawer that starts closed
+  // (a rail left open on a wide screen must not cover the chat), and Esc or
+  // the backdrop closes it.
+  var wide = window.matchMedia("(min-width: 1200px)");
+  var drawer = window.matchMedia("(min-width: 768px) and (max-width: 1199px)");
+  var railDefault = body.dataset.rail;
+  function savedRail() { try { return localStorage.getItem("jarvis.rail"); } catch (e) { return null; } }
   function railVisible() {
     var rail = document.querySelector(".j-rail");
     return rail && getComputedStyle(rail).display !== "none";
   }
-  try { if (body.dataset.rail === "auto" && localStorage.getItem("jarvis.rail")) body.dataset.rail = localStorage.getItem("jarvis.rail"); } catch (e) {}
+  function headerToggle() { return document.querySelector("#thread-header .j-rail-toggle"); }
+  // Mirror the open state and the approvals count onto the header toggle.
+  function syncToggle() {
+    var t = headerToggle();
+    if (!t) return;
+    t.setAttribute("aria-expanded", railVisible() ? "true" : "false");
+    var count = document.getElementById("approvals-count");
+    var badge = t.querySelector(".j-toggle-badge");
+    if (badge && count) badge.textContent = count.textContent;
+  }
+  function setRail(state) {
+    body.dataset.rail = state;
+    if (wide.matches) { try { localStorage.setItem("jarvis.rail", state); } catch (e) {} }
+    syncToggle();
+  }
+  function applyRail() {
+    body.dataset.rail = wide.matches && railDefault === "auto" && savedRail() ? savedRail() : railDefault;
+    syncToggle();
+  }
+  wide.addEventListener("change", applyRail);
+  drawer.addEventListener("change", syncToggle);
+  applyRail();
 
   // Live updates: refetch the sidebar and the open thread on every SSE (re)open,
   // the open thread on a matching `changed`, and reload after 3 errors in a row.
@@ -177,15 +243,57 @@
     if (dialog && e.detail.successful) dialog.close();
   });
 
+  // The header (refreshed out of band after an auto-title or rename) carries
+  // the current title; the tab title and the rename box follow it.
+  function syncTitle() {
+    var header = document.getElementById("thread-header");
+    var title = header && header.dataset.title;
+    if (!title) return;
+    document.title = title + " \u00b7 Jarvis";
+    var dialog = document.getElementById("rename-dialog");
+    var input = document.getElementById("rename-title");
+    if (input && !(dialog && dialog.open)) input.value = title;
+  }
+  body.addEventListener("htmx:afterSwap", syncTitle);
+  body.addEventListener("htmx:oobAfterSwap", syncTitle);
+
   // Approvals: the 20 s refetch waits while a card is being worked on, a failed
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
+  });
+  // A revise redraft takes several seconds: show which button is working so
+  // the card does not look frozen, and restore it if the request fails.
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    var card = e.detail.elt;
+    if (!card.classList || !card.classList.contains("j-card")) return;
+    var ev = e.detail.requestConfig && e.detail.requestConfig.triggeringEvent;
+    var btn = ev && ev.submitter;
+    card.classList.add("is-busy");
+    if (btn && btn.dataset.busyLabel) {
+      btn.dataset.idleLabel = btn.textContent;
+      btn.textContent = btn.dataset.busyLabel;
+    }
   });
   body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+    // Schedule chips sit inside the card, so find the card from the element.
+    var card = e.detail.elt.closest && e.detail.elt.closest(".j-card");
+    if (!card) return;
+    card.classList.remove("is-busy");
+    card.querySelectorAll("[data-idle-label]").forEach(function (b) {
+      b.textContent = b.dataset.idleLabel;
+      delete b.dataset.idleLabel;
+    });
+    if (!e.detail.successful) refresh("#approvals");
   });
+  body.addEventListener("htmx:afterSwap", function (e) {
+    var fresh = e.detail.target && e.detail.target.querySelector && e.detail.target.querySelector(".j-card.is-fresh");
+    if (fresh) fresh.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+  // The count badges and the thread header are swapped in by htmx; keep the
+  // header toggle's badge and aria-expanded in step.
+  body.addEventListener("htmx:afterSettle", syncToggle);
   body.addEventListener("htmx:oobAfterSwap", function () {
     document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
       o.removeAttribute("data-autodismiss");
@@ -214,10 +322,7 @@
   search.addEventListener("input", filterThreads);
   body.addEventListener("htmx:afterSwap", function (e) {
     if (e.detail.target.id === "threads" || document.getElementById("threads") === e.detail.elt) filterThreads();
-    if (e.detail.target.id === "j-toast") {
-      clearTimeout(filterThreads.toast);
-      filterThreads.toast = setTimeout(function () { e.detail.target.innerHTML = ""; }, 6000);
-    }
+    if (e.detail.target.id === "j-toast") toastLater();
   });
 
   // Command palette.
@@ -265,9 +370,18 @@
     switch (el.dataset.action) {
       case "palette": return openPalette();
       case "new-thread": return newThread();
-      case "toggle-rail":
-        body.dataset.rail = railVisible() ? "closed" : "open";
-        try { localStorage.setItem("jarvis.rail", body.dataset.rail); } catch (err) {}
+      case "toggle-rail": {
+        var opening = !railVisible();
+        setRail(opening ? "open" : "closed");
+        if (drawer.matches) {
+          var target = opening ? document.querySelector(".j-rail .j-rail-toggle") : headerToggle();
+          if (target) target.focus();
+        }
+        return;
+      }
+      case "close-rail":
+        setRail("closed");
+        if (headerToggle()) headerToggle().focus();
         return;
       case "rename": {
         var d = document.getElementById("rename-dialog");
@@ -281,8 +395,16 @@
       case "replay-seek": return seekReplay(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
+        el.closest("form").querySelector(".j-schedule").hidden = true;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "schedule": {
+        // No autofocus: on a phone the presets are the point, not the keyboard.
+        var picker = el.closest("form").querySelector(".j-schedule");
+        el.closest("form").querySelector(".j-revise").hidden = true;
+        picker.hidden = !picker.hidden;
         return;
       }
       case "copy": {
@@ -296,6 +418,17 @@
   });
 
   document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && drawer.matches && railVisible() && !document.querySelector("dialog[open]")) {
+      setRail("closed");
+      if (headerToggle()) headerToggle().focus();
+      return;
+    }
+    // Enter in the custom send time schedules; the form's default button is Approve.
+    if (e.key === "Enter" && e.target.name === "when_text") {
+      e.preventDefault();
+      e.target.closest(".j-schedule").querySelector('button[value="schedule"]').click();
+      return;
+    }
     var mod = e.metaKey || e.ctrlKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
     else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); newThread(); }

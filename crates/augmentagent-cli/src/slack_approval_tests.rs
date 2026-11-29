@@ -18,8 +18,13 @@ pub(crate) fn store() -> (tempfile::TempDir, Arc<Store>) {
 }
 
 pub(crate) fn pending_slack_reply(store: &Store) -> String {
+    pending_slack_reply_numbered(store, 0)
+}
+
+/// A distinct pending Slack reply per `n` (its own message id).
+pub(crate) fn pending_slack_reply_numbered(store: &Store, n: u32) -> String {
     let email = Email {
-        message_id: "slack:C00000009:1700000000.000100".into(),
+        message_id: format!("slack:C00000009:1700000000.{:06}", 100 + n),
         thread_id: Some("C00000009".into()),
         from: "Contact Example <slack:U00000009>".into(),
         to: String::new(),
