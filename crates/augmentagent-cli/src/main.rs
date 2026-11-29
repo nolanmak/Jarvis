@@ -54,6 +54,8 @@ mod web_turn_runner_tests;
 #[cfg(test)]
 mod web_surface_action_tests;
 #[cfg(test)]
+mod web_inbox_tests;
+#[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
 mod calendar_live_tests;
