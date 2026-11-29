@@ -134,15 +134,6 @@
     if (dialog && e.detail.successful) dialog.close();
   });
 
-  // Approvals: the 20 s refetch waits while a card is being worked on, a failed
-  // resolve refetches the rail, and plain success outcomes fade after a while.
-  body.addEventListener("htmx:beforeRequest", function (e) {
-    var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
-  });
-  body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
-  });
   // The header (refreshed out of band after an auto-title or rename) carries
   // the current title; the tab title and the rename box follow it.
   function syncTitle() {
@@ -156,6 +147,16 @@
   }
   body.addEventListener("htmx:afterSwap", syncTitle);
   body.addEventListener("htmx:oobAfterSwap", syncTitle);
+
+  // Approvals: the 20 s refetch waits while a card is being worked on, a failed
+  // resolve refetches the rail, and plain success outcomes fade after a while.
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    var rail = e.detail.elt;
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+  });
+  body.addEventListener("htmx:afterRequest", function (e) {
+    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+  });
   body.addEventListener("htmx:oobAfterSwap", function () {
     document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
       o.removeAttribute("data-autodismiss");
@@ -241,8 +242,6 @@
         return;
       case "rename": {
         var d = document.getElementById("rename-dialog");
-        var header = document.getElementById("thread-header");
-        if (d && header && header.dataset.title) d.querySelector("input").value = header.dataset.title;
         if (d) { d.showModal(); d.querySelector("input").select(); }
         return;
       }
