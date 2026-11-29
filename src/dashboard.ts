@@ -69,7 +69,7 @@ import {
   runCli,
 } from "./slackApi";
 import { requireApiKey } from "./apiV1";
-import { requireAuth } from "./security";
+import { accessModeEnabled, requireAuth } from "./security";
 import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
@@ -316,6 +316,15 @@ function fullNameValid(s: unknown): s is string {
 
 router.get("/repos", (_req, res) => {
   res.render("repos", { page: "repos" });
+});
+
+// #2806: tells the admin pages whether to show the API-key field. Gated by
+// requireAuth like everything here, so in Access mode the caller already
+// proved itself with an Access JWT, the loopback admit, or the key; the
+// owner's browser needs no key. Machine clients keep sending it.
+router.get("/api/auth/mode", (_req, res) => {
+  const access = accessModeEnabled();
+  res.json({ access, keyRequired: !access });
 });
 
 // JSON: allowlist + recent run history (key-gated).
