@@ -104,6 +104,96 @@ def process_start_time(pid):
     return stat_line.rsplit(')', 1)[1].split()[19]
 
 
+def proc_is_own_namespace():
+    """Whether /proc describes this process's pid namespace (#2799).
+
+    Without it a live owner could look exited, so nothing is reclaimed.
+    """
+    try:
+        return os.readlink('/proc/self') == str(os.getpid())
+    except OSError:
+        return False
+
+
+def process_gone(pid, start_time):
+    """Whether the process identified by pid and start time has provably exited.
+
+    A reused pid (different start time) or a zombie is gone. An unreadable
+    entry is unknown, never gone.
+    """
+    try:
+        stat_line = Path(f'/proc/{pid}/stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+    fields = stat_line.rsplit(')', 1)[1].split()
+    return fields[19] != start_time or fields[0] in ('Z', 'X')
+
+
+def session_in_use(path):
+    """Whether any process of this user may still use files under path (#2799).
+
+    It counts as in use if the path itself, or something beneath it, is named by
+    an argument (qemu `file=`/`path=` options, the supervisor's receipt) or by
+    the process's cwd, root or an open descriptor. A lookalike path that merely
+    carries the session's name is a different directory (#2803). An unreadable
+    process counts as in use.
+    """
+    paths = {str(path), os.path.realpath(path)}
+    prefixes = tuple(value + '/' for value in paths)
+    def inside(value):
+        return value in paths or value.startswith(prefixes)
+    def argument_paths(arg):
+        # qemu names images and shares as `file=`/`path=` members of a
+        # comma-separated option list and doubles the commas inside a value.
+        for member in arg.replace(',,', '\0').split(','):
+            member = member.replace('\0', ',')
+            yield member
+            _, assigned, value = member.partition('=')
+            if assigned:
+                yield value
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return True
+    uid, me = os.getuid(), os.getpid()
+    for entry in entries:
+        if not entry.isdecimal() or int(entry) == me:
+            continue
+        base = f'/proc/{entry}'
+        try:
+            if os.stat(base).st_uid != uid:
+                continue
+            args = Path(base, 'cmdline').read_bytes().decode('utf-8', 'surrogateescape').split('\0')
+            if any(inside(value) for arg in args for value in argument_paths(arg)):
+                return True
+            links = []
+            for name in ('cwd', 'root'):
+                try:
+                    links.append(os.readlink(f'{base}/{name}'))
+                except FileNotFoundError:
+                    pass
+            for descriptor in os.listdir(f'{base}/fd'):
+                try:
+                    links.append(os.readlink(f'{base}/fd/{descriptor}'))
+                except FileNotFoundError:
+                    pass
+            if any(inside(link.removesuffix(' (deleted)')) for link in links):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The process exited while being inspected.
+        except PermissionError:
+            # /proc hands out cwd, root and descriptors only to a matching
+            # credential, which the VM processes this bridge starts always
+            # share. A process it cannot inspect could not have entered the
+            # session's private directory either, so it holds nothing (#2803).
+            continue
+        except OSError:
+            return True
+    return False
+
+
 class BuildDirectory:
     """Explicit lifetime; unknown cleanup suppresses every cleanup callback."""
     def __init__(self, *, prefix, dir, keep):
@@ -235,11 +325,61 @@ class BuildScratch:
                 raise CleanupUnverified() from None
             finally:os.close(session)
 
+    def _reclaim_abandoned(self, root_fd):
+        """Release holds left by a bridge that died mid-command (#2799).
+
+        The reasoner watchdog kills the whole provider tree. The VM supervisor
+        can die before writing its receipt, so the marker stays without one
+        and every later build was refused forever. A hold is released only
+        when its recorded owner has provably exited and no process of this
+        user still references the session. A live owner, or any surviving
+        qemu or supervisor, keeps the hold. The caller holds the root lock
+        exclusively.
+        """
+        import shutil
+        if not proc_is_own_namespace():
+            return
+        for name in os.listdir(root_fd):
+            if not name.startswith(self.SESSION_PREFIX):
+                continue
+            if self.session is not None and name == self.session.name:
+                continue
+            try:
+                session=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                if os.fstat(session).st_uid!=os.getuid():
+                    continue
+                record=json.loads(self._private_bytes(session,self.CLEANUP_MARKER,4096))
+                if not isinstance(record,dict) or record.get('version')!=1 or record.get('phase') not in ('inflight','unverified'):
+                    continue
+                owner=json.loads(self._private_bytes(session,'owner.json',4096))
+                pid,start=owner['pid'],owner['start_time']
+                if not (type(pid) is int and pid>0 and isinstance(start,str) and start.isdecimal()):
+                    continue
+                if not process_gone(pid,start):
+                    continue
+            except (OSError,ValueError,KeyError,TypeError):
+                continue
+            finally:
+                os.close(session)
+            path=self.root/name
+            if session_in_use(path):
+                continue
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                continue  # A remaining marker still holds; _check_cleanup reports it.
+            print('Jarvis tool bridge released a build session abandoned by an exited bridge.',
+                  file=sys.stderr, flush=True)
+
     def check_cleanup(self):
         import fcntl
         root_fd=self._open_root()
         try:
             fcntl.flock(root_fd,fcntl.LOCK_EX)
+            self._reclaim_abandoned(root_fd)
             self._check_cleanup(root_fd,reconcile=True)
         finally:os.close(root_fd)
 
@@ -400,6 +540,17 @@ class BuildScratch:
         import fcntl
         root_fd = self._open_root()
         try:
+            # #2799: recover an abandoned hold before judging readiness, but
+            # only with exclusive ownership; a busy root is checked as before.
+            try:
+                fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                try:
+                    self._reclaim_abandoned(root_fd)
+                finally:
+                    fcntl.flock(root_fd, fcntl.LOCK_UN)
             try:
                 fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -433,6 +584,7 @@ class BuildScratch:
             # new image must not interleave with another session's. Released
             # when root_fd closes.
             fcntl.flock(root_fd, fcntl.LOCK_EX)
+            self._reclaim_abandoned(root_fd)
             self._require_space(root_fd)
             prefix = self.COMPUTE_SESSION_PREFIX if self.compute_profile else self.SESSION_PREFIX
             name = prefix + secrets.token_hex(8)

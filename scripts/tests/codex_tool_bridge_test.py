@@ -3174,6 +3174,193 @@ class BuildRunnerReadinessTests(unittest.TestCase):
         self.assertTrue(response['content'][0]['text'].startswith('[runner=host] '), response)
 
 
+class AbandonedCleanupHoldTests(unittest.TestCase):
+    """#2799: a hold left by a bridge that died mid-command must not wedge builds.
+
+    The reasoner watchdog kills the whole provider tree, so the VM supervisor can
+    die before writing its receipt. The session keeps an `inflight` marker for a
+    dead owner, and every later readiness check failed with CleanupUnverified.
+    These scenarios fake the /proc observations so they run on any host.
+    """
+
+    def setUp(self):
+        import os
+        from unittest.mock import patch
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.scratch_root = Path(self.temp.name) / 'scratch'
+        self.scratch_root.mkdir(mode=0o700)
+        self.gone = True
+        self.in_use = False
+        self.own_namespace = True
+        self.live_start = None
+        for name, value in [('process_gone', lambda pid, start: self.gone),
+                            ('session_in_use', lambda path: self.in_use),
+                            ('proc_is_own_namespace', lambda: self.own_namespace),
+                            ('process_start_time', lambda pid: self.live_start)]:
+            patcher = patch.object(bridge, name, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def abandoned_session(self, phase='inflight', receipt=None):
+        import os
+        session = self.scratch_root / 'jarvis-vm-session-abandoned'
+        session.mkdir(mode=0o700)
+        owner = session / 'owner.json'
+        owner.write_text(json.dumps({'pid': 954113, 'start_time': '803869757'})); owner.chmod(0o600)
+        image = session / 'build-cache.img'; image.write_bytes(b''); image.chmod(0o600)
+        build = session / 'tmp' / 'jarvis-vm-build-gtvi3nz4'
+        build.mkdir(parents=True, mode=0o700); (session / 'tmp').chmod(0o700)
+        (build / 'workspace').mkdir()
+        if receipt is not None:
+            (build / 'cleanup-complete').write_bytes(receipt); (build / 'cleanup-complete').chmod(0o600)
+        marker = session / 'cleanup-pending'
+        marker.write_text(json.dumps({'version': 1, 'phase': phase,
+                                      'receipt': 'tmp/jarvis-vm-build-gtvi3nz4/cleanup-complete'}))
+        marker.chmod(0o600)
+        return session
+
+    def scratch(self):
+        scratch = bridge.BuildScratch(str(self.scratch_root))
+        scratch.cache_bytes = 64 * 1024**2
+        scratch.statvfs = BuildScratchTests.fake_statvfs(free_bytes=500 * 1024**3)
+        return scratch
+
+    def test_dead_owner_without_receipt_is_reclaimed_before_readiness(self):
+        for phase in ('inflight', 'unverified'):
+            with self.subTest(phase=phase):
+                session = self.abandoned_session(phase)
+                report = self.scratch().preflight()
+                self.assertTrue(report['ready'])
+                self.assertFalse(session.exists(), 'abandoned hold still blocks every later build')
+
+    def test_admission_reclaims_an_abandoned_hold(self):
+        session = self.abandoned_session()
+        self.scratch().check_cleanup()
+        self.assertFalse(session.exists())
+
+    def test_surviving_vm_process_keeps_the_hold(self):
+        session = self.abandoned_session()
+        self.in_use = True
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().preflight()
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue((session / 'cleanup-pending').exists(), 'a live VM\'s storage was released')
+        self.assertTrue((session / 'tmp/jarvis-vm-build-gtvi3nz4/workspace').is_dir())
+
+    def test_owner_not_proven_gone_keeps_the_hold(self):
+        session = self.abandoned_session('unverified')
+        self.gone = False
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue((session / 'cleanup-pending').exists())
+
+    def test_live_inflight_owner_is_still_busy(self):
+        session = self.abandoned_session()
+        self.gone = False
+        self.live_start = '803869757'
+        with self.assertRaises(bridge.Readiness) as raised:
+            self.scratch().preflight()
+        self.assertEqual(raised.exception.category, 'build_storage_busy')
+        self.assertTrue((session / 'cleanup-pending').exists())
+
+    def test_foreign_proc_namespace_never_reclaims(self):
+        session = self.abandoned_session()
+        self.own_namespace = False
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue(session.exists())
+
+    def test_unreadable_owner_record_keeps_the_hold(self):
+        session = self.abandoned_session()
+        (session / 'owner.json').write_text('{"pid": "954113"}')
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue(session.exists())
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+class AbandonedCleanupProcTests(unittest.TestCase):
+    """#2799: the /proc observations behind reclamation, against real processes."""
+
+    def test_reaped_process_is_gone_and_reused_identity_is_gone(self):
+        import os
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        start = bridge.process_start_time(child.pid)
+        self.assertFalse(bridge.process_gone(child.pid, start))
+        self.assertTrue(bridge.process_gone(child.pid, str(int(start) + 1)), 'a reused pid is a different process')
+        child.kill(); child.wait()
+        self.assertTrue(bridge.process_gone(child.pid, start))
+        self.assertTrue(bridge.proc_is_own_namespace())
+
+    def test_process_with_cwd_args_or_fd_in_session_is_in_use(self):
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            image = session / 'build-cache.img'; image.write_bytes(b'')
+            self.assertFalse(bridge.session_in_use(session))
+            for kwargs in [{'args': [sys.executable, '-c', 'import time; time.sleep(30)'], 'cwd': session},
+                           {'args': [sys.executable, '-c', 'import time,sys; time.sleep(30)', f'file={image}']},
+                           {'args': [sys.executable, '-c', f'import time; f=open({str(image)!r}); time.sleep(30)']}]:
+                with self.subTest(kwargs=kwargs):
+                    child = subprocess.Popen(**kwargs)
+                    try:
+                        deadline = __import__('time').monotonic() + 5
+                        while not bridge.session_in_use(session):
+                            self.assertLess(__import__('time').monotonic(), deadline, 'process holding the session not seen')
+                            __import__('time').sleep(0.02)
+                    finally:
+                        child.kill(); child.wait()
+            sibling = Path(temporary) / 'jarvis-vm-session-xy'; sibling.mkdir()
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], cwd=sibling)
+            try:
+                __import__('time').sleep(0.2)
+                self.assertFalse(bridge.session_in_use(session), 'a sibling session prefix is not this session')
+            finally:
+                child.kill(); child.wait()
+
+    def test_only_an_argument_at_or_beneath_the_session_holds_it(self):
+        """#2803: a qemu option naming a lookalike path elsewhere is not this session."""
+        import time
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            lookalike = Path(temporary) / 'mirror' / str(session).lstrip('/')
+            lookalike.mkdir(parents=True)
+            for holder, expected in [(lookalike, False), (session, True)]:
+                option = f'if=none,format=raw,file={holder}/build-cache.img'
+                with self.subTest(holder=str(holder)):
+                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', option])
+                    try:
+                        deadline = time.monotonic() + 5
+                        while option not in Path(f'/proc/{child.pid}/cmdline').read_bytes().decode():
+                            self.assertLess(time.monotonic(), deadline, 'the child never reached its arguments')
+                            time.sleep(0.02)
+                        self.assertEqual(bridge.session_in_use(session), expected, option)
+                    finally:
+                        child.kill(); child.wait()
+
+    def test_a_process_whose_entry_denies_inspection_holds_no_session(self):
+        """#2803: /proc denies the descriptors of a process this bridge never started."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir(mode=0o700)
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            listdir = bridge.os.listdir
+            def denied(path):
+                if path == '/proc':
+                    return [str(child.pid)]
+                if path.endswith('/fd'):
+                    raise PermissionError(13, 'Permission denied')
+                return listdir(path)
+            try:
+                with patch.object(bridge.os, 'listdir', side_effect=denied):
+                    self.assertFalse(bridge.session_in_use(session),
+                                     'an unrelated process no one can inspect wedged every later build')
+            finally:
+                child.kill(); child.wait()
+
+
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
 

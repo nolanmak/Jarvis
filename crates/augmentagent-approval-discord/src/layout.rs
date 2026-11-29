@@ -562,14 +562,18 @@ fn approval_embed_and_rows(
     // the owner started) has no inbound. Its address field is the recipient,
     // so label it To, and show the draft alone instead of an empty quoted
     // message above the separator.
-    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack");
+    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack" | "whatsapp");
     let description = if composed {
         truncate_within(&human_draft, MAX_EMBED_DESCRIPTION)
     } else {
         format_body(&discord_body(&email.body), &human_draft)
     };
     let mut embed = CreateEmbed::new()
-        .title(if composed && email.platform == "imessage" { "New message · iMessage".to_string() } else { truncate(&email.subject, 256) })
+        .title(match (composed, email.platform.as_str()) {
+            (true, "imessage") => "New message · iMessage".to_string(),
+            (true, "whatsapp") => "New message · WhatsApp".to_string(),
+            _ => truncate(&email.subject, 256),
+        })
         .description(description)
         .field(if composed { "To" } else { "From" }, truncate(&email.from, 256), true);
     // #1738/#1764 — a group reply goes to every member; say so.
