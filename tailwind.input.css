@@ -274,6 +274,9 @@
     font-size: 11px; font-weight: 700; vertical-align: middle; background: rgb(var(--j-solid)); color: #fff; }
   .j-badge:empty { display: none; }
   .j-rail .j-rail-toggle { font-size: 22px; }
+  .j-rail-toggle { position: relative; }
+  .j-toggle-badge { position: absolute; top: 2px; right: 0; pointer-events: none; }
+  .j-rail-backdrop { display: none; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / .45); animation: j-dim .16s ease-out; }
   .j-tabbar .j-badge { position: absolute; top: 6px; left: calc(50% + 6px); }
   .j-outcome { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 14px; overflow-wrap: anywhere;
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); border-left: 3px solid rgb(var(--j-ok)); animation: j-pop .16s ease-out; }
@@ -297,9 +300,15 @@
     .j-composer-wrap { padding: 8px 24px 14px; }
     .j-log { padding: 28px 24px 8px; gap: 16px; }
   }
+  /* Small laptops, split screen, tablets in landscape: the sidebar narrows and
+     the rail becomes an overlay drawer, closed until the header toggle opens
+     it, so the chat column keeps at least 480 px. Esc or the backdrop closes it. */
   @media (min-width: 768px) and (max-width: 1199px) {
-    [data-rail="auto"] .j-rail { display: none; }
-    [data-rail="open"] .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; box-shadow: var(--j-shadow); }
+    .j-app { grid-template-columns: clamp(220px, 24vw, 280px) minmax(0, 1fr); }
+    .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; display: none; width: min(360px, calc(100vw - 64px));
+      box-shadow: var(--j-shadow); animation: j-drawer .16s ease-out; }
+    [data-rail="open"] .j-rail { display: flex; }
+    [data-rail="open"] .j-rail-backdrop { display: block; }
   }
   @media (max-width: 767px) { .j-rail-toggle { display: none; } }
   @media (hover: hover) and (pointer: fine) {
@@ -319,4 +328,6 @@
 }
 @keyframes j-pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
 @keyframes j-pulse { 50% { opacity: .35; } }
+@keyframes j-dim { from { opacity: 0; } }
+@keyframes j-drawer { from { transform: translateX(24px); opacity: 0; } }
 @keyframes j-fade { from { opacity: 0; transform: translateY(4px); } }
