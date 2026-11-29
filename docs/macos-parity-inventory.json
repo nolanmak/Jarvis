@@ -4052,6 +4052,160 @@
     "evidence": null
   },
   {
+    "id": "route:web/people:GET:/api/people",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/events",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/events with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/events with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/events in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/export",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/export with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/export with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/export in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/api/people/stats",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/people/stats with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/people/stats with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/people/stats in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/relationships",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /relationships with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /relationships with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /relationships in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:GET:/people/stats",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves GET /people/stats with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /people/stats with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /people/stats in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:PATCH:/api/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves PATCH /api/people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves PATCH /api/people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise PATCH /api/people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/people:POST:/people/:slug",
+    "source": "src/web/people.ts",
+    "linux_baseline": "Linux dashboard serves POST /people/:slug with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /people/:slug with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:auto-pr-worker",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux runs opted-in auto-ship in an independent process, retaining active work across serving-daemon updates.",
