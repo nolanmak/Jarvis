@@ -6,6 +6,8 @@
 //! knows *where* files go and how to name them.
 
 pub mod crm;
+pub mod crm_contacts;
+pub mod crm_mcp;
 pub mod freshness;
 pub mod identity;
 pub mod index;

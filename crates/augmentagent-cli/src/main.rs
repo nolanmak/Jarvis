@@ -477,6 +477,11 @@ enum Cmd {
         #[command(subcommand)]
         op: apple_notes::Op,
     },
+    /// #2798 — the wiki CRM for other agents (`crm mcp`).
+    Crm {
+        #[command(subcommand)]
+        op: CrmOp,
+    },
     /// Person-page maintenance (identity-merge groundwork).
     Person {
         #[command(subcommand)]
@@ -1736,6 +1741,21 @@ enum JournalOp {
     },
     /// #900 — print the persisted watermark and in-progress cursor.
     Status,
+}
+
+#[derive(Subcommand)]
+enum CrmOp {
+    /// Stdio MCP server over wiki/people: search_people, get_person,
+    /// list_drifting, set_tags, add_note, log_interaction. Writes only
+    /// `tags_user:` and the `## Notes` / `## Interactions` sections.
+    /// Register it in Claude Code with
+    /// `claude mcp add jarvis-crm -- augmentagent --wiki-dir <wiki> crm mcp`.
+    Mcp {
+        /// Owner context: include the owner-only `romantic` tag in results
+        /// and allow setting it. Without this flag it is stripped.
+        #[arg(long)]
+        owner: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3340,6 +3360,21 @@ async fn main() -> Result<()> {
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
     }
+    if let Cmd::Crm { op: CrmOp::Mcp { owner } } = cli.cmd {
+        // Before the tracing init below would matter: stdout is the MCP
+        // channel, and nothing here logs to it.
+        let wiki = cli
+            .wiki_dir
+            .clone()
+            .or_else(|| std::env::var_os(augmentagent_channel_imessage::WIKI_DIR_ENV).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .ok_or_else(|| anyhow::anyhow!("crm mcp needs --wiki-dir (or AUGMENTAGENT_WIKI_DIR)"))?;
+        let audience = if owner {
+            augmentagent_wiki::crm_contacts::Audience::Owner
+        } else {
+            augmentagent_wiki::crm_contacts::Audience::Shared
+        };
+        return Ok(augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience).serve()?);
+    }
     if let Cmd::PhoneTool = cli.cmd {
         return Ok(augmentagent_phone::mcp::serve()?);
     }
@@ -4904,6 +4939,7 @@ async fn main() -> Result<()> {
             max_issues,
         } => research::run_research(store, since_hours, post_discord, dry_run, max_issues).await,
         Cmd::RepoDocs { .. } => unreachable!("handled before database initialization"),
+        Cmd::Crm { .. } => unreachable!("handled before database initialization"),
         Cmd::Team { .. } => unreachable!("handled before database initialization"),
         Cmd::TeamCoverage { op } => team_coverage_cmd(&store, op),
         Cmd::Trust { op } => trust_cmd::run(&store, op, cli.wiki_dir.as_deref()),

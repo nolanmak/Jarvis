@@ -595,6 +595,20 @@
     "evidence": null
   },
   {
+    "id": "cli:crm",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent crm mcp serves the wiki CRM over stdio MCP (search_people, get_person, list_drifting, set_tags, add_note, log_interaction); romantic is stripped unless --owner; offline contract tests run on Linux.",
+    "macos_target": "The same stdio MCP server reads and writes the local wiki/people pages on macOS with identical write rules and owner gating.",
+    "prerequisites": [
+      "Rust CLI",
+      "A wiki directory (--wiki-dir or AUGMENTAGENT_WIKI_DIR)"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2798",
+    "test_plan": "Run cargo test -p augmentagent-wiki --test crm_contacts --test crm_mcp on Linux and macOS, then pipe an initialize + tools/list request into augmentagent --wiki-dir <synthetic wiki> crm mcp on each host.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deft",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent deft; record its command-specific effects and authorization.",
