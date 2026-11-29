@@ -224,6 +224,9 @@ struct Reading<'a> {
     /// The name requests are addressed to.
     api: &'a str,
     remaining: Option<u64>,
+    /// The controller's checkout: policy files at a commit it has (or can
+    /// fetch) are read from git instead of the contents API.
+    root: Option<&'a Path>,
     store: &'a std::sync::Mutex<EvidenceStore>,
     now: std::time::Instant,
     /// First step of the PR backoff; zero never holds a verdict.
@@ -401,19 +404,19 @@ pub(super) async fn observe(root: &Path, pr: Option<u64>, head: Option<&str>) ->
     let repository = workflow::canonical_repository(root).await?;
     let api = gh_budget::api_repository(&repository);
     let remaining = gh_budget::remaining(root).await;
-    observe_in(&Reading { gh: &gh_bin(), repository: &repository, api: &api, remaining,
+    observe_in(&Reading { gh: &gh_bin(), repository: &repository, api: &api, remaining, root: Some(root),
         store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
 }
 
 async fn observe_with(
-    _root: &Path,
+    root: &Path,
     gh: &str,
     repository: &str,
     pr: Option<u64>,
     head: Option<&str>,
 ) -> Result<Evidence> {
     let api = gh_budget::api_repository(repository);
-    observe_in(&Reading { gh, repository, api: &api, remaining: None,
+    observe_in(&Reading { gh, repository, api: &api, remaining: None, root: Some(root),
         store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
 }
 
@@ -434,6 +437,7 @@ async fn observe_in(reading: &Reading<'_>, pr: Option<u64>, head: Option<&str>) 
     let private = tempfile::tempdir()?;
     let request = serde_json::json!({"gh":gh,"repository":repository,"api_repository":reading.api,
         "aliases":repository_identity::repository_aliases(repository),"pr":pr,"head":head,
+        "git_dir":reading.root.and_then(|root| std::path::absolute(root).ok()),
         "cache":cache,"held":held,
         "contract":serde_json::from_str::<Value>(CONTRACT)?,
         "policy_files":{"scripts/ci-contract.py":format!("{:x}",Sha256::digest(RUNNER)),
@@ -1063,7 +1067,7 @@ else:
         let observe_at = |seconds: u64| {
             let (gh, store) = (gh.to_str().unwrap(), &store);
             async move {
-                observe_in(&Reading { gh, repository: "ratebudget/fixture", api: "ratebudget/fixture", remaining: None,
+                observe_in(&Reading { gh, repository: "ratebudget/fixture", api: "ratebudget/fixture", remaining: None, root: None,
                     store, now: start + std::time::Duration::from_secs(seconds), backoff: PR_BACKOFF_START, persist: true }, Some(7), None).await
             }
         };
@@ -1289,7 +1293,7 @@ else:
     }
 
     fn reading<'a>(gh: &'a str, store: &'a std::sync::Mutex<EvidenceStore>, now: std::time::Instant) -> Reading<'a> {
-        Reading { gh, repository: "quota/prs", api: "quota/prs", remaining: None, store, now, backoff: PR_BACKOFF_START, persist: true }
+        Reading { gh, repository: "quota/prs", api: "quota/prs", remaining: None, root: None, store, now, backoff: PR_BACKOFF_START, persist: true }
     }
 
     /// #2929: six open PRs with unchanged heads and CI still running, read
@@ -1365,6 +1369,90 @@ else:
         std::fs::remove_file(&file).unwrap();
         let lost = observe_all(std::sync::Mutex::new(EvidenceStore::open(Some(file), now_ms()))).await;
         assert_eq!(lost.len(), cold.len());
+    }
+
+    /// The stale-PR sweep and every worker restart are new processes with no
+    /// answers of their own, and each used to download every policy file
+    /// again for every PR head (about 60 contents reads per five minutes).
+    /// A commit the controller's checkout has is read from git: a cold
+    /// process and a second head with the same files make no contents or
+    /// tree reads. The bytes are still hashed against the compiled policy on
+    /// every observation, and a commit git cannot supply is read as before.
+    #[tokio::test]
+    async fn policy_files_at_a_local_commit_cost_no_contents_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let (stale, main) = retained_policy_fixture(&root).await;
+        policy_git(&root, &["checkout", "-q", "-f", "-B", "work", &main]).await;
+        std::fs::write(root.join("product"), "one").unwrap();
+        let first = commit_policy_fixture(&root, "first head").await;
+        std::fs::write(root.join("product"), "two").unwrap();
+        let second = commit_policy_fixture(&root, "second head").await;
+        let absent = "c".repeat(40);
+        let heads = serde_json::json!({"1": first, "2": second, "3": stale, "4": absent}).to_string();
+        let log = dir.path().join("calls.log");
+        let gh = dir.path().join("gh");
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(r#"#!/usr/bin/env python3
+import base64, glob, hashlib, json, os, sys
+args = sys.argv[1:]
+open({log:?}, 'a').write(' '.join(args) + '\n')
+repo, heads, base = {repo:?}, json.loads({heads:?}), {main:?}
+def blob(path):
+    data = open(os.path.join(repo, path), 'rb').read()
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), data
+if args[0] == 'pr':
+    print(json.dumps([{{'name': 'rust', 'state': 'PENDING'}}])); sys.exit(8)
+rest = args[1].split('/', 3)[3]
+if rest.startswith('git/trees/'):
+    paths = [os.path.relpath(p, repo) for p in glob.glob(repo + '/.github/workflows/*') + glob.glob(repo + '/scripts/ci-*')]
+    print(json.dumps({{'truncated': False, 'tree': [{{'path': p, 'type': 'blob', 'sha': blob(p)[0]}} for p in paths]}}))
+elif rest.startswith('contents/'):
+    sha, data = blob(rest.split('contents/', 1)[1].split('?', 1)[0])
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'sha': sha, 'content': base64.b64encode(data).decode()}}))
+elif rest.startswith('actions/runs?'):
+    print(json.dumps({{'total_count': 0, 'workflow_runs': []}}))
+elif rest.startswith('pulls/') and '/files' in rest:
+    print(json.dumps([{{'filename': 'src/a.rs'}}]))
+elif rest.startswith('pulls/'):
+    head = heads[rest.split('/')[1]]
+    print(json.dumps({{'head': {{'sha': head}}, 'base': {{'sha': base, 'ref': 'main', 'repo': {{'full_name': 'local/policy'}}}}, 'state': 'open', 'changed_files': 1}}))
+else:
+    sys.exit(1)
+"#, log = log.to_str().unwrap());
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = gh.to_str().unwrap();
+        // Every observation is a separate process: a fresh store, no disk.
+        let observe_as_new_process = |pr: u64| {
+            let (root, log) = (root.clone(), log.clone());
+            async move {
+                let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+                let reading = Reading { gh, repository: "local/policy", api: "local/policy", remaining: None,
+                    root: Some(&root), store: &store, now: std::time::Instant::now(), backoff: PR_BACKOFF_START, persist: false };
+                let evidence = observe_in(&reading, Some(pr), None).await.unwrap();
+                (evidence, drain_calls(&log))
+            }
+        };
+        for pr in [1, 2] {
+            let (evidence, calls) = observe_as_new_process(pr).await;
+            assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+            assert!(calls.iter().all(|c| !c.contains("/contents/") && !c.contains("/git/trees/")),
+                "PR {pr}: a policy file at a local commit was downloaded: {calls:?}");
+            assert!(calls.iter().any(|c| c.contains("/actions/runs?")), "mutable state is still read: {calls:?}");
+        }
+        // A local read certifies nothing: drifted policy still refuses.
+        let (evidence, calls) = observe_as_new_process(3).await;
+        assert_eq!(evidence.state, "unknown");
+        assert!(evidence.reason.contains("CI policy changed"), "{}", evidence.reason);
+        assert!(calls.iter().all(|c| !c.contains("/contents/")), "{calls:?}");
+        // A head this checkout cannot fetch falls back to the API, for that
+        // commit only; the local base costs nothing.
+        let (evidence, calls) = observe_as_new_process(4).await;
+        assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+        let contents = calls.iter().filter(|c| c.contains("/contents/")).collect::<Vec<_>>();
+        assert!(!contents.is_empty() && contents.iter().all(|c| c.ends_with(&format!("?ref={absent}"))), "{calls:?}");
     }
 
     /// #2929: the disk cache is bounded in age and size, and anything

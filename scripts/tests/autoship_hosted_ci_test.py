@@ -136,6 +136,42 @@ class EvidenceTests(unittest.TestCase):
   # A head that edits the file has another blob: it is read and refused.
   self.head='d'*40;self.pull['head']['sha']=self.head;self.trees[self.head]={self.path:bad}
   with self.assertRaisesRegex(ValueError,'policy changed'):observe()
+ def git_checkout(self,policy):
+  import tempfile
+  root=tempfile.mkdtemp();self.addCleanup(__import__('shutil').rmtree,root)
+  run=lambda *a:subprocess.run(['git','-C',root,*a],check=True,capture_output=True,text=True).stdout.strip()
+  run('init','-q');Path(root,'.github/workflows').mkdir(parents=True)
+  Path(root,self.path).write_bytes(policy)
+  run('add','-A');run('-c','user.name=F','-c','user.email=f@example.invalid','commit','-qm','policy')
+  return root,run('rev-parse','HEAD')
+ def evaluate_with_git(self,cache=None):
+  real=subprocess.run
+  def fake(args,*a,**k):
+   if args[0]=='git':return real(args,*a,**k)
+   return subprocess.CompletedProcess([],0,json.dumps(self.required),'')
+  with patch.object(hosted.subprocess,'run',side_effect=fake):
+   return hosted.evaluate(self.request,self.api,cache)
+ def test_policy_bytes_at_a_local_commit_are_read_from_git(self):
+  # A new process and a new head with the same files make no contents or
+  # tree reads when the controller's checkout has the commits.
+  root,commit=self.git_checkout(b'policy')
+  self.request['git_dir']=root;self.head=self.base=commit
+  self.pull['head']['sha']=self.pull['base']['sha']=commit
+  for row in self.runs+self.jobs:row['head_sha']=commit
+  for _ in range(2):
+   self.calls=[]
+   self.assertEqual(self.evaluate_with_git(hosted.Cache({}))['state'],'passed')
+   self.assertFalse([c for c in self.calls if '/contents/' in c or '/git/trees/' in c],self.calls)
+ def test_local_policy_bytes_are_still_hashed(self):
+  root,commit=self.git_checkout(b'edited')
+  self.request['git_dir']=root;self.head=self.base=commit;self.pull['head']['sha']=self.pull['base']['sha']=commit
+  with self.assertRaisesRegex(ValueError,'policy changed'):self.evaluate_with_git(hosted.Cache({}))
+  self.assertFalse([c for c in self.calls if '/contents/' in c],self.calls)
+ def test_commit_missing_locally_falls_back_to_the_api(self):
+  root,commit=self.git_checkout(b'policy')
+  self.request['git_dir']=root
+  self.assertEqual(self.evaluate_with_git(hosted.Cache({}))['state'],'passed')
+  self.assertEqual(sum('/contents/' in c for c in self.calls),2,self.calls)
  def test_unusable_tree_listing_falls_back_to_reading_each_file(self):
   good='1'*40;self.blobs={good:b'policy'}
   self.trees={self.head:{self.path:good},self.base:{self.path:good}};self.truncated=True
