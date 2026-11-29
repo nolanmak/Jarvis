@@ -1334,9 +1334,23 @@ async fn a_terminated_child_still_ends_the_session() {
     // SAFETY: plain kill(2) on our own child's pid.
     assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
     let calls = wait_for_calls(&mock, 2).await;
-    let status = child.wait().unwrap();
+    // Stdin stays open: the child must exit on its own, promptly. Polled, so
+    // the stub server keeps answering on this runtime meanwhile.
+    let mut status = None;
+    for _ in 0..1000 {
+        status = child.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     drop(stdin);
     assert_eq!(calls, ended_after_a_call(SESSION));
+    let status = status.expect("the child exited within 10 s of SIGTERM with stdin open");
     assert!(status.success(), "{status:?}");
 }
 

@@ -832,13 +832,20 @@ pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
             _ = hup.recv() => {}
         }
     };
-    serve_io(
+    let result = serve_io(
         &server,
         tokio::io::BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         stop,
     )
-    .await
+    .await;
+    // Exit here: tokio reads stdin on a blocking thread, and runtime shutdown
+    // would wait on it until the parent closed the pipe. Replies are already
+    // flushed and the session is ended.
+    if let Err(error) = &result {
+        eprintln!("tabagent-tool: {error:#}");
+    }
+    std::process::exit(i32::from(result.is_err()))
 }
 
 /// The MCP loop: one JSON-RPC request per line until input ends, a read or
