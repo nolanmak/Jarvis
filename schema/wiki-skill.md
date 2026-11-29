@@ -220,6 +220,16 @@ tag_evidence:
 # reviewed within the last 7 days.
 tags_computed: 2026-11-28
 
+# What the person does: a second facet, independent of the relationship tags
+# above (someone can be tags [friend, tech-friend] and roles [engineer,
+# founder]). Multi-valued, fixed vocabulary: engineer, founder, designer,
+# product, sales-gtm, marketing, operator, researcher, investor, creator,
+# artist, student, other. Unknown values are dropped on read. Writers: the
+# profile-fact harvester / ingest on an explicit signal ("I'm a designer at
+# X", a title on the contact record or signature); the owner can edit it on
+# the dashboard. Never inferred from a company name alone.
+roles: [engineer, founder]
+
 # Derived relationship-strength score. NEVER written by ingest; mirrored
 # from the SQLite `crm_strength` materialized view on the nightly rebuild.
 # Hand-edits are clobbered on the next rebuild — don't bother.
@@ -241,6 +251,7 @@ strength:
 | `strength`     | strength-score job (derived; auto-only) |
 | `tags`, `tag_evidence`, `tags_computed` | tag classifier (derived; auto-only, evidence required) |
 | `tags_user`    | user (dashboard form)                   |
+| `roles`        | profile-fact harvester / ingest on explicit signal; user (dashboard form) |
 
 ### Tag rules
 

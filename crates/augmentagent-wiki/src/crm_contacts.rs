@@ -59,6 +59,7 @@ impl Audience {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrmError {
     UnknownTag(String),
+    UnknownRole(String),
     RomanticOwnerOnly,
     EmptyNote,
     BadDate(String),
@@ -80,6 +81,11 @@ impl fmt::Display for CrmError {
                     .copied()
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+            Self::UnknownRole(r) => write!(
+                f,
+                "unknown role `{r}`; allowed: {}",
+                crate::roles::ROLE_VOCABULARY.join(", ")
             ),
             Self::RomanticOwnerOnly => f.write_str("that tag is owner-only and not available here"),
             Self::EmptyNote => f.write_str("note text is empty"),
@@ -129,6 +135,8 @@ pub struct Contact {
     pub tags_user: Option<Vec<String>>,
     pub tag_evidence: BTreeMap<String, Vec<String>>,
     pub tags_computed: Option<String>,
+    /// What the person does (`roles:`), known values only. Independent of tags.
+    pub roles: Vec<String>,
     pub strength: Option<Strength>,
     pub cadence: Option<String>,
     pub close: Option<bool>,
@@ -156,6 +164,7 @@ pub struct ContactView {
     pub tag_evidence: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags_computed: Option<String>,
+    pub roles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strength: Option<Strength>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +193,7 @@ pub struct ContactSummary {
     pub slug: String,
     pub name: String,
     pub tags: Vec<String>,
+    pub roles: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strength: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,6 +277,7 @@ impl Contact {
             slug: self.slug.clone(),
             name: self.name.clone(),
             tags: self.visible_tags(audience),
+            roles: self.roles.clone(),
             strength: self.strength.as_ref().map(|s| s.score),
             days_since_last: self.days_since_last(today),
         }
@@ -297,6 +308,7 @@ impl Contact {
                 .map(|(t, ids)| (t.clone(), ids.clone()))
                 .collect(),
             tags_computed: self.tags_computed.clone(),
+            roles: self.roles.clone(),
             strength: self.strength.clone(),
             days_since_last: self.days_since_last(today),
             cadence: self.cadence.clone(),
@@ -319,6 +331,7 @@ impl Contact {
         let mut parts = vec![self.name.clone(), self.slug.clone()];
         parts.extend(self.topics.iter().cloned());
         parts.extend(self.visible_tags(audience));
+        parts.extend(self.roles.iter().cloned());
         parts.extend(self.identities.values().flatten().cloned());
         parts.join(" ").to_lowercase()
     }
@@ -379,6 +392,7 @@ pub fn parse_contact(path: &Path, src: &str) -> Option<Contact> {
         tags_user: get("tags_user").map(string_list),
         tag_evidence: get("tag_evidence").map(string_map).unwrap_or_default(),
         tags_computed: get("tags_computed").and_then(scalar),
+        roles: crate::roles::known_roles(get("roles").map(string_list).unwrap_or_default()),
         strength: get("strength").and_then(parse_strength),
         cadence: get("cadence").and_then(scalar),
         close: get("close").and_then(Yaml::as_bool),
@@ -493,6 +507,8 @@ pub struct SearchQuery {
     pub text: String,
     /// The contact must carry every tag listed.
     pub tags: Vec<String>,
+    /// The contact must carry this role (`roles:`).
+    pub role: Option<String>,
     pub min_strength: Option<f64>,
 }
 
@@ -507,6 +523,12 @@ pub fn search<'a>(
     if tags.iter().any(|t| !audience.allows(t)) {
         return Err(CrmError::RomanticOwnerOnly);
     }
+    let role = match q.role.as_deref().map(|r| r.trim().to_lowercase()) {
+        Some(r) if r.is_empty() => None,
+        Some(r) if crate::roles::is_known_role(&r) => Some(r),
+        Some(r) => return Err(CrmError::UnknownRole(r)),
+        None => None,
+    };
     let needle = q.text.trim().to_lowercase();
     let mut hits: Vec<&Contact> = contacts
         .iter()
@@ -515,6 +537,7 @@ pub fn search<'a>(
             let have = c.visible_tags(audience);
             tags.iter().all(|t| have.contains(t))
         })
+        .filter(|c| role.as_ref().is_none_or(|r| c.roles.contains(r)))
         .filter(|c| q.min_strength.is_none_or(|m| c.score() >= m))
         .collect();
     hits.sort_by(|a, b| {

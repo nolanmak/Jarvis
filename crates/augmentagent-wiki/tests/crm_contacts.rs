@@ -402,3 +402,54 @@ fn page_path_rejects_traversal_and_follows_redirects() {
     let p = crm_contacts::page_path(&dir, "alex-old").unwrap();
     assert!(p.ends_with("alex-example.md"));
 }
+
+#[test]
+fn roles_are_a_separate_facet_parsed_filtered_and_serialized() {
+    let src = "---\nkind: person\ntags: [friend, tech-friend]\nroles: [Engineer, founder, ninja, engineer]\n---\n# Riley Fixture\n";
+    let c = crm_contacts::parse_contact(std::path::Path::new("riley-fixture.md"), src).unwrap();
+    assert_eq!(c.roles, vec!["engineer", "founder"], "unknown dropped, deduped");
+    assert_eq!(c.visible_tags(Audience::Shared), vec!["friend", "tech-friend"]);
+
+    let view = serde_json::to_value(c.view(Audience::Shared, today())).unwrap();
+    assert_eq!(view["roles"], serde_json::json!(["engineer", "founder"]));
+    let row = serde_json::to_value(c.summary(Audience::Shared, today())).unwrap();
+    assert_eq!(row["roles"], serde_json::json!(["engineer", "founder"]));
+
+    let d = wiki();
+    let all = {
+        let mut v = load_contacts(&people(&d));
+        v.push(c);
+        v
+    };
+    let by_role = |r: &str| -> Result<Vec<String>, CrmError> {
+        let q = SearchQuery {
+            role: Some(r.into()),
+            ..Default::default()
+        };
+        Ok(search(&all, &q, Audience::Shared)?
+            .into_iter()
+            .map(|c| c.slug.clone())
+            .collect())
+    };
+    assert_eq!(by_role("founder").unwrap(), vec!["riley-fixture"]);
+    assert_eq!(by_role("Engineer").unwrap(), vec!["riley-fixture"]);
+    assert!(by_role("designer").unwrap().is_empty());
+    assert_eq!(
+        by_role("ninja").unwrap_err(),
+        CrmError::UnknownRole("ninja".into())
+    );
+    // A role is matched by free text too.
+    let q = SearchQuery {
+        text: "founder".into(),
+        ..Default::default()
+    };
+    let hits = search(&all, &q, Audience::Shared).unwrap();
+    assert_eq!(hits.len(), 1);
+    // `roles` is not `tags`: a role does not satisfy a tag filter.
+    let q = SearchQuery {
+        tags: vec!["investor".into()],
+        role: Some("investor".into()),
+        ..Default::default()
+    };
+    assert!(search(&all, &q, Audience::Shared).unwrap().is_empty());
+}

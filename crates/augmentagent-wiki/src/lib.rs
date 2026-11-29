@@ -15,6 +15,7 @@ pub mod layout;
 pub mod locks;
 pub mod migrate;
 pub mod reader;
+pub mod roles;
 pub mod search;
 pub mod slug;
 pub mod tags;
