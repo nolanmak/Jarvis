@@ -555,11 +555,13 @@ not the default.
 The user texts people from their Mac's Messages app, and the agent can start a
 text for them the same way it starts an email or a Slack message: as a Discord
 approval card. "Text Jane that I'm running ten minutes late", "iMessage Sam the
-address", "send my mom a message saying happy birthday" → raise the card.
+address", "send my mom a message saying happy birthday", "tell the Trip planning
+group I'll be late" → raise the card.
 
 ```
-augmentagent imessage compose --to "<person, +E.164 number, or Apple-ID email>" \
+augmentagent imessage compose --to "<person, +E.164 number, Apple-ID email, or #<group title>>" \
   --body "<the text>" --post
+augmentagent imessage compose --chat-guid "<guid from an ambiguity answer>" --body "<the text>" --post
 ```
 
 **This command requests a card. It does not send anything.** Approve does, through
@@ -573,10 +575,16 @@ when it is due. The card's Schedule menu also schedules an existing text reply. 
 only when posting succeeded; if it is queued after a posting failure, say it is
 queued and not yet available. Never say "I've sent it".
 
-- **`--to` is a wiki person or a handle.** A full or first name resolves
-  through the people pages' explicit `imessage:` identities; a number or
-  Apple-ID email is used as-is. The person must already have a 1:1 iMessage
-  conversation with the user (SMS and group chats are refused).
+- **`--to` is a wiki person, a handle, or a group.** A full or first name
+  resolves through the people pages' explicit `imessage:` identities; a number
+  or Apple-ID email is used as-is. The person must already have a 1:1 iMessage
+  conversation with the user (SMS is refused; someone never texted from the Mac
+  is refused until the user texts them once).
+- **Groups: `--to "#<group title>"`.** An existing iMessage group chat, by its
+  exact title (case does not matter). If two groups share the title, the command
+  lists them with their GUIDs: ask the user which, then re-run with
+  `--chat-guid <guid>`. Groups need their own `allow-outbound <chat id>` entry,
+  and SMS/RCS groups are refused. Never text the members one by one instead.
 - **Ambiguous name → ask.** If the command says the name matches several
   people (it lists them), ask the user which one. Never pick, never retry
   with a guess.
@@ -933,6 +941,41 @@ It prints `saved: /tmp/aa-imsg/<session>/<name> (<bytes> bytes)` — the same
 session dir, so **Read the printed path**. Same 25 MB cap, same per-fetch
 retrieval cost, same rule: fetch only what the answer needs. A line without an
 `s3://` part has no uploaded copy; say so rather than guessing.
+
+## Keeping images in the knowledge base (#2915)
+
+When the owner asks to store an image in the knowledge base (for example "keep
+my license photos in the KB"), keep the file itself, not only a transcription.
+Run this once for each image the owner asked to keep:
+
+```
+augmentagent wiki attach <image-path> <page-key>
+```
+
+`<image-path>` is the image as you received it (for example a fetched
+attachment's printed path). `<page-key>` is the page's file stem, lowercase
+letters, digits and dashes only: `drivers-license` for `about/drivers-license.md`.
+The command copies the image to `assets/<page-key>/` and prints a Markdown link
+such as `[front.jpg](../assets/drivers-license/front.jpg)`, relative to a page
+one folder deep (`about/`, `people/`, `projects/`). A repeated name gets `-2`,
+`-3` and never overwrites. Only png, jpg, jpeg, gif, webp and heic up to 15 MB
+are accepted; a refusal is the answer, so tell the owner the file was not kept.
+
+Then add a `## Files` section to the page (or extend the existing one) with one
+bullet per image, using the printed link:
+
+```
+## Files
+
+- <short description>: [<file>](<link>)
+```
+
+For example `- Driver's license, front: [front.jpg](../assets/drivers-license/front.jpg)`.
+
+- Never write image bytes, base64 or temp paths into Markdown. Link only to the
+  copy under `assets/`.
+- Never attach an image the owner did not ask to keep. Images shared only to
+  answer a question are read and transcribed, not stored.
 
 ## Personal finance
 

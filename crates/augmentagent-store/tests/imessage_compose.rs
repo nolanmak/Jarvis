@@ -112,3 +112,45 @@ fn restoring_an_older_compose_replaces_the_current_pending_compose() {
     assert!(!store.recompose_action(&old, "discord").unwrap());
     assert!(store.list_imessage_outbox(10).unwrap().is_empty());
 }
+
+/// A compose the owner starts is their reply now: it replaces the auto-drafted
+/// reply card on the same conversation (duplicate Charlotte cards, 2026-11-28),
+/// but never a scheduled send or another conversation's card.
+#[test]
+fn compose_replaces_a_pending_reply_card_on_the_same_conversation_only() {
+    use augmentagent_store::ActionStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    let reply = store
+        .log_action("imessage:+15555550100:7", Some("imessage:+15555550100"), "Synthetic Jane", "iMessage: Jane", None, Some("auto draft"), ActionStatus::Pending)
+        .unwrap();
+    let other = store
+        .log_action("imessage:+15555550199:3", Some("imessage:+15555550199"), "Synthetic Sam", "iMessage: Sam", None, Some("other chat"), ActionStatus::Pending)
+        .unwrap();
+    let scheduled = store
+        .log_action("imessage:+15555550100:8", Some("imessage:+15555550100"), "Synthetic Jane", "iMessage: Jane", None, Some("queued"), ActionStatus::Pending)
+        .unwrap();
+    store.with_conn(|c| c.execute("UPDATE actions SET scheduledAtMs = 1 WHERE id = ?1", [&scheduled])).unwrap();
+
+    let (compose, superseded) = store.create_imessage_compose(&mail("owner"), "owner text").unwrap();
+
+    assert_eq!(superseded, vec![reply.clone()]);
+    let status = |id: &str| store.get_action_with_email(id).unwrap().unwrap().action.status;
+    assert_eq!(status(&reply), "superseded");
+    assert_eq!(status(&other), "pending");
+    assert_eq!(status(&scheduled), "pending");
+    assert_eq!(status(&compose), "pending");
+}
+
+/// A redraft that lands after its card was replaced must not reopen it.
+#[test]
+fn revise_pending_action_refuses_a_superseded_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    let (first, _) = store.create_imessage_compose(&mail("first"), "first").unwrap();
+    store.create_imessage_compose(&mail("second"), "second").unwrap();
+    assert!(!store.revise_pending_action(&first, "late redraft").unwrap());
+    let row = store.get_action_with_email(&first).unwrap().unwrap().action;
+    assert_eq!(row.status, "superseded");
+    assert_ne!(row.draft_body.as_deref(), Some("late redraft"));
+}

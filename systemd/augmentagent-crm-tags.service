@@ -1,0 +1,19 @@
+# Contact category tags (#2793): nightly classifier pass over significant
+# contacts. Writes tags / tag_evidence / tags_computed on person pages, never
+# tags_user. Pages reviewed in the last 7 days are skipped, so a missed night
+# is picked up by the next one. Output lists public tags only; owner-only tags
+# (romantic) never reach this log.
+#
+# Install: copy to ~/.config/systemd/user/ and `systemctl --user daemon-reload`.
+[Unit]
+Description=AugmentAgent CRM contact tags
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/AugmentAgent
+ExecStart=%h/AugmentAgent/target/release/augmentagent --wiki-dir %h/AugmentAgent/wiki crm tags --apply --limit 25
+Environment=AUGMENTAGENT_DB=%h/AugmentAgent/data.db
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+StandardOutput=append:%h/.local/state/augmentagent/crm-tags.log
+StandardError=append:%h/.local/state/augmentagent/crm-tags.log
