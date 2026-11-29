@@ -162,6 +162,15 @@ function person(over = {}) {
   return logic.toPerson("p", { kind: "person", ...over }, "", NOW);
 }
 
+test("drifting only flags strong or cadenced relationships with known activity", () => {
+  const s = (score, days) => ({ score, days_since_their_last: days, computed: "2026-06-20" });
+  assert.equal(person({ strength: s(49, 60) }).drifting, false, "weak contacts are not drifting");
+  assert.equal(person({ strength: s(49, 60), cadence: "monthly" }).drifting, true, "an owner cadence counts at any strength");
+  assert.equal(person({ strength: s(80, 9999) }).drifting, false, "never heard from them is unknown, not quiet");
+  assert.equal(person({ strength: s(80, 60), crm_exclude: "bot" }).drifting, false, "excluded pages never drift");
+  assert.equal(person({ strength: s(80, 60) }).drifting, true);
+});
+
 test("effective tags: tags_user wins when present (even empty), else classifier tags; unknown tags dropped", () => {
   assert.deepEqual(person({ tags: ["friend"], tags_user: ["investor"] }).tags, ["investor"]);
   assert.deepEqual(person({ tags: ["friend"], tags_user: [] }).tags, []);
@@ -232,7 +241,8 @@ test("filterPeople: tag, band, drifting, text query; sortPeople by score/name/la
   assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "untagged" })), ["d"]);
   assert.deepEqual(slugs(logic.filterPeople(ps, { band: "medium" })), ["b"]);
   assert.deepEqual(slugs(logic.filterPeople(ps, { band: "unscored" })), ["d"]);
-  assert.deepEqual(slugs(logic.filterPeople(ps, { drifting: true })), ["b", "c"]);
+  // b is quiet but weak (40, no cadence), so only c counts as drifting.
+  assert.deepEqual(slugs(logic.filterPeople(ps, { drifting: true })), ["c"]);
   assert.deepEqual(slugs(logic.filterPeople(ps, { q: "cas" })), ["c"]);
   assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "friend", drifting: true })), ["c"]);
   assert.deepEqual(slugs(logic.sortPeople(ps, "score", "desc")), ["a", "b", "c", "d"]);

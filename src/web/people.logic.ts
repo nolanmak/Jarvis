@@ -410,6 +410,25 @@ export function strengthBand(score: number | null): Band {
   return "weak";
 }
 
+/** Strength a person needs before going quiet counts as drifting, unless the owner set a cadence. */
+export const DRIFT_MIN_SCORE = 50;
+/** score.py writes 9999 when nothing was ever received from the person: unknown, not quiet. */
+const NEVER_HEARD = 9000;
+
+/** Drifting = a strong relationship (or one the owner gave a cadence) that has gone quiet. */
+export function isDrifting(
+  score: number | null,
+  daysSinceLast: number | null,
+  threshold: number | null,
+  cadence: unknown,
+  excluded: boolean,
+): boolean {
+  if (excluded || daysSinceLast === null || threshold === null || daysSinceLast >= NEVER_HEARD) return false;
+  const ownerCares = typeof cadence === "string" && cadence !== "" && cadence !== "ad-hoc";
+  if (!ownerCares && (score === null || score < DRIFT_MIN_SCORE)) return false;
+  return daysSinceLast > threshold;
+}
+
 /** Days without contact before a person counts as drifting; null = never. */
 export function driftThresholdDays(cadence: string | null | undefined): number | null {
   if (cadence && cadence in CADENCE_DAYS) return CADENCE_DAYS[cadence];
@@ -510,7 +529,7 @@ export function toPerson(
     identities,
     events,
     shipLead: sl ? { offering: str(sl.offering), fit: num(sl.fit), stage: str(sl.stage), why: str(sl.why) } : null,
-    drifting: daysSinceLast !== null && driftThreshold !== null && daysSinceLast > driftThreshold,
+    drifting: isDrifting(score, daysSinceLast, driftThreshold, cadence, data.crm_exclude !== undefined),
     driftThreshold,
   };
 }
