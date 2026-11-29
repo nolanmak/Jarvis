@@ -59,7 +59,11 @@ behind again and restarting its checks.
 For the same reason the reviewer reads the diff while the checks are still
 running. The approval is tied to the change itself (a fingerprint of the diff),
 not to the head commit, so merging `main` into the branch does not need a new
-review, and the sweep can merge on the first run after the checks pass.
+review, and the sweep can merge on the first run after the checks pass. The
+fingerprint drops the hunk positions that move when unrelated lines land
+around the change, but keeps the blob ids of a binary file, whose diff says
+only that it differs: without them any two binaries at one path would look
+like the same approved change.
 
 ## Limits
 

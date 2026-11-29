@@ -245,7 +245,24 @@ pub(super) fn eligible(raw: &str, now: DateTime<Utc>, allowlist: &[String]) -> V
 pub(super) fn diff_fingerprint(diff: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    for line in diff.lines().filter(|line| !line.starts_with("index ") && !line.starts_with("@@")) {
+    // A binary file's diff states only that it differs, so the blob ids on its
+    // `index` line are the only record of the content: keep that one line, or
+    // every change to the same binary path would share one fingerprint.
+    let mut index_line: Option<&str> = None;
+    for line in diff.lines() {
+        if line.starts_with("index ") {
+            index_line = Some(line);
+            continue;
+        }
+        if line.starts_with("@@") {
+            index_line = None;
+            continue;
+        }
+        let binary = line.starts_with("Binary files ") || line.starts_with("GIT binary patch");
+        if let Some(index) = index_line.take().filter(|_| binary) {
+            hasher.update(index.as_bytes());
+            hasher.update(b"\n");
+        }
         hasher.update(line.as_bytes());
         hasher.update(b"\n");
     }
@@ -1070,6 +1087,17 @@ mod tests {
         let changed = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1,2 +1,3 @@\n+fn b() {}\n";
         assert_eq!(diff_fingerprint(a), diff_fingerprint(moved));
         assert_ne!(diff_fingerprint(a), diff_fingerprint(changed));
+    }
+
+    #[test]
+    fn fingerprint_separates_binary_changes_to_one_path() {
+        let binary = |blobs: &str| {
+            format!("diff --git a/logo.png b/logo.png\nindex {blobs} 100644\nBinary files a/logo.png and b/logo.png differ\n")
+        };
+        let one = binary("1111111..2222222");
+        assert_eq!(diff_fingerprint(&one), diff_fingerprint(&binary("1111111..2222222")));
+        assert_ne!(diff_fingerprint(&one), diff_fingerprint(&binary("1111111..3333333")),
+            "an approval of one binary must not cover different content at the same path");
     }
 
     #[tokio::test]
