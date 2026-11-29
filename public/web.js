@@ -68,6 +68,19 @@
   if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
   fit();
 
+  // Message times: the server renders its own zone as a fallback; show the
+  // viewer's local time instead, with the full date and time on hover.
+  function localTimes() {
+    document.querySelectorAll("time.j-msg-time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      t.setAttribute("title", d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    });
+  }
+  localTimes();
+  body.addEventListener("htmx:afterSwap", localTimes);
+
   // Panes (phones): one at a time; hidden panes are inert but stay mounted.
   function showPane(name) {
     body.dataset.pane = name;

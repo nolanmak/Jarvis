@@ -225,3 +225,17 @@ test("the full page renders exactly one thread header", async (t) => {
   const { html } = await call("GET", "/?thread=t-empty");
   assert.equal((html.match(/id="thread-header"/g) || []).length, 1);
 });
+
+// #2857: message times were formatted on the server, in its time zone. They
+// carry an ISO instant so the browser can show the viewer's local time.
+test("message times carry an ISO datetime with a server-rendered fallback", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t1/log");
+  const times = [...html.matchAll(/<time class="j-msg-time" datetime="([^"]+)">([^<]+)<\/time>/g)];
+  assert.ok(times.length >= 6, `expected message times, got ${times.length}`);
+  for (const [, iso, text] of times) {
+    assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.match(text, /^\d{1,2}:\d\d\s?[AP]M$/);
+  }
+  assert.doesNotMatch(html, /<time class="j-msg-time">/);
+});
