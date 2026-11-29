@@ -3911,6 +3911,9 @@ async fn main() -> Result<()> {
             } else {
                 interrupt_dead_discord_turns(&store)
             };
+            if !dry_run {
+                install_owner_image_archive();
+            }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
@@ -18514,6 +18517,20 @@ async fn run_fetch_attachment(
     let bytes = source.fetch(s3_uri, &dest).await?;
     println!("saved: {} ({bytes} bytes)", dest.display());
     Ok(())
+}
+
+/// #2914 — owner Discord images are archived through the shared S3 signer; the Discord crate
+/// sits below channel-journal, so the daemon hands it the upload. No bucket configured
+/// installs nothing, and archiving is a silent no-op.
+fn install_owner_image_archive() {
+    use augmentagent_channel_journal::s3;
+    let Ok(source) = s3::AttachmentSource::from_owner_upload_env() else { return };
+    info!(bucket = source.bucket(), "owner Discord images are archived to S3");
+    let source = Arc::new(source);
+    augmentagent_approval_discord::owner_images::set_owner_image_uploader(Box::new(move |key, body, content_type| {
+        let source = Arc::clone(&source);
+        Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
+    }));
 }
 
 /// #888 — the ask agent cannot delete what it fetched (`rm` is off its Bash allowlist, `/tmp`
