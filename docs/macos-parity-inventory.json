@@ -2361,6 +2361,20 @@
     "evidence": null
   },
   {
+    "id": "route:dashboard:GET:/api/auth/mode",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/auth/mode with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/auth/mode with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2806",
+    "test_plan": "Exercise GET /api/auth/mode in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:dashboard:GET:/api/repos",
     "source": "src/dashboard.ts",
     "linux_baseline": "Linux dashboard serves GET /api/repos with its current auth and response contract.",

@@ -177,3 +177,29 @@ test("resolve errors render in the toast with the mapped status", async (t) => {
   assert.equal(bad.status, 400);
   assert.match(bad.html, /revise needs a note/);
 });
+
+test("a revised card is marked fresh and the revise button says what it does", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, outcome: { kind: "revised", summary: "Draft revised." } }));
+  const call = await startApp(t);
+  const html = (await call("POST", "/web/approvals/a-old", { verb: "revise", note: "Shorter please" })).html;
+  const card = html.slice(html.indexOf('data-action-id="a-old"') - 80, html.indexOf('data-action-id="a-old"') + 600);
+  assert.match(card, /class="j-card is-fresh"/);
+  assert.match(html, /Revised just now/);
+  const other = html.slice(html.indexOf('data-action-id="a-new"') - 80, html.indexOf('data-action-id="a-new"'));
+  assert.ok(!other.includes("is-fresh"), "only the revised card is marked");
+  assert.match(html, /value="revise"[^>]*data-busy-label="Revising…"[^>]*>Send revision</);
+  assert.ok(!html.includes("Send note"));
+  assert.match(html, /value="approve"[^>]*data-busy-label="Sending…"/);
+});
+
+test("card subjects: email keeps its subject, a chat compose hides its first draft", () => {
+  const { cardSubject } = require("../dist/web/fragments");
+  assert.equal(cardSubject({ platform: "gmail", subject: "Re: Renewal terms" }), "Re: Renewal terms");
+  assert.equal(cardSubject({ platform: "imessage", subject: "iMessage: Charlotte" }), "iMessage: Charlotte");
+  assert.equal(
+    cardSubject({ platform: "imessage", subject: "Of course. Really glad it ended up being such a good one, chaos and all." }),
+    null,
+    "a compose card's subject is its original draft, never shown above the revised text",
+  );
+  assert.equal(cardSubject({ platform: "whatsapp", subject: "" }), null);
+});
