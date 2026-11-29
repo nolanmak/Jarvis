@@ -18,6 +18,30 @@
     if (e.detail.xhr && e.detail.xhr.status === 401) location.reload();
   });
 
+  // The toast clears itself after a while, whoever filled it.
+  var toastTimer = null;
+  function toastLater() {
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { document.getElementById("j-toast").innerHTML = ""; }, 6000);
+  }
+  var NO_ANSWER = '<div class="j-toast-msg" role="alert"><span>Jarvis didn\u2019t answer. Try again.</span>' +
+    '<button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">\u00d7</button></div>';
+  function noAnswer() {
+    document.getElementById("j-toast").innerHTML = NO_ANSWER;
+    toastLater();
+  }
+  // Only error fragments Jarvis rendered (X-Jarvis-Error) may swap. A gateway
+  // or proxy error page would replace the region and break its next request.
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    var xhr = e.detail.xhr;
+    if (xhr.status >= 400 && xhr.status !== 401 && !xhr.getResponseHeader("X-Jarvis-Error")) {
+      e.detail.shouldSwap = false;
+      noAnswer();
+    }
+  });
+  body.addEventListener("htmx:sendError", noAnswer);
+  body.addEventListener("htmx:timeout", noAnswer);
+
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
     var b = new Uint8Array(16);
@@ -203,10 +227,7 @@
   search.addEventListener("input", filterThreads);
   body.addEventListener("htmx:afterSwap", function (e) {
     if (e.detail.target.id === "threads" || document.getElementById("threads") === e.detail.elt) filterThreads();
-    if (e.detail.target.id === "j-toast") {
-      clearTimeout(filterThreads.toast);
-      filterThreads.toast = setTimeout(function () { e.detail.target.innerHTML = ""; }, 6000);
-    }
+    if (e.detail.target.id === "j-toast") toastLater();
   });
 
   // Command palette.
