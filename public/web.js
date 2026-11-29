@@ -143,6 +143,19 @@
   body.addEventListener("htmx:afterRequest", function (e) {
     if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
   });
+  // The header (refreshed out of band after an auto-title or rename) carries
+  // the current title; the tab title and the rename box follow it.
+  function syncTitle() {
+    var header = document.getElementById("thread-header");
+    var title = header && header.dataset.title;
+    if (!title) return;
+    document.title = title + " \u00b7 Jarvis";
+    var dialog = document.getElementById("rename-dialog");
+    var input = document.getElementById("rename-title");
+    if (input && !(dialog && dialog.open)) input.value = title;
+  }
+  body.addEventListener("htmx:afterSwap", syncTitle);
+  body.addEventListener("htmx:oobAfterSwap", syncTitle);
   body.addEventListener("htmx:oobAfterSwap", function () {
     document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
       o.removeAttribute("data-autodismiss");
@@ -228,6 +241,8 @@
         return;
       case "rename": {
         var d = document.getElementById("rename-dialog");
+        var header = document.getElementById("thread-header");
+        if (d && header && header.dataset.title) d.querySelector("input").value = header.dataset.title;
         if (d) { d.showModal(); d.querySelector("input").select(); }
         return;
       }

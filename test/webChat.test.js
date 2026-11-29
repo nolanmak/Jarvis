@@ -216,7 +216,7 @@ test("composer errors render inline with the code for the turn_id retention rule
 test("a log refresh also refreshes the thread header out of band", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/web/threads/t-empty/log");
-  assert.match(html, /<header id="thread-header" class="j-head" hx-swap-oob="true">/);
+  assert.match(html, /<header id="thread-header" class="j-head"[^>]* hx-swap-oob="true">/);
   assert.match(html, /<h1 id="thread-title">[^<]+<\/h1>/);
 });
 
