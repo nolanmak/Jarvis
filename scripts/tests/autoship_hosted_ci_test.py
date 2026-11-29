@@ -45,6 +45,13 @@ class PolicyTests(unittest.TestCase):
  def test_repository_identity_is_case_insensitive(self):
   run={'id':1,'head_sha':'a'*40,'event':'pull_request','path':'.github/workflows/test.yml','repository':{'full_name':'NolanMak/Jarvis'}}
   self.assertTrue(hosted.run_matches(run,'nolanmak/jarvis','a'*40,'pull_request','.github/workflows/test.yml'))
+ def test_transferred_repository_alias_matches_runs(self):
+  # The repo moved to Ship-Systems; the controller's canonical name stays nolanmak/jarvis.
+  run={'id':1,'head_sha':'a'*40,'event':'push','path':'.github/workflows/test.yml','repository':{'full_name':'Ship-Systems/Jarvis'}}
+  self.assertFalse(hosted.run_matches(run,'nolanmak/jarvis','a'*40,'push','.github/workflows/test.yml'))
+  self.assertTrue(hosted.run_matches(run,'nolanmak/jarvis','a'*40,'push','.github/workflows/test.yml',('ship-systems/jarvis',)))
+  run['repository']={'full_name':'evil/jarvis'}
+  self.assertFalse(hosted.run_matches(run,'nolanmak/jarvis','a'*40,'push','.github/workflows/test.yml',('ship-systems/jarvis',)))
  def test_run_path_ref_suffix_is_not_a_workflow_identity(self):
   self.assertFalse(hosted.run_matches({'id':1,'head_sha':'a'*40,'event':'pull_request','path':'.github/workflows/test.yml@evil','repository':{'full_name':'o/r'}},'o/r','a'*40,'pull_request','.github/workflows/test.yml'))
 class EvidenceTests(unittest.TestCase):
