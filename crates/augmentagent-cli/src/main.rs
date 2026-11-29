@@ -1,6 +1,7 @@
 //! `augmentagent` binary.
 
 mod approval_context;
+mod crm_cmd;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
@@ -487,7 +488,8 @@ enum Cmd {
         #[command(subcommand)]
         op: apple_notes::Op,
     },
-    /// #2798 — the wiki CRM for other agents (`crm mcp`).
+    /// The wiki CRM (#2790): `crm mcp` serves it to other agents (#2798);
+    /// `crm tags` classifies contacts into category tags (#2793).
     Crm {
         #[command(subcommand)]
         op: CrmOp,
@@ -1764,6 +1766,9 @@ enum CrmOp {
         #[arg(long)]
         owner: bool,
     },
+    /// Self-maintaining CRM jobs over the wiki (`crm tags`, #2793).
+    #[command(flatten)]
+    Jobs(crm_cmd::CrmOp),
 }
 
 #[derive(Subcommand)]
@@ -4950,7 +4955,8 @@ async fn main() -> Result<()> {
             max_issues,
         } => research::run_research(store, since_hours, post_discord, dry_run, max_issues).await,
         Cmd::RepoDocs { .. } => unreachable!("handled before database initialization"),
-        Cmd::Crm { .. } => unreachable!("handled before database initialization"),
+        Cmd::Crm { op: CrmOp::Jobs(ref op) } => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        Cmd::Crm { .. } => unreachable!("crm mcp is handled before database initialization"),
         Cmd::Team { .. } => unreachable!("handled before database initialization"),
         Cmd::TeamCoverage { op } => team_coverage_cmd(&store, op),
         Cmd::Trust { op } => trust_cmd::run(&store, op, cli.wiki_dir.as_deref()),
