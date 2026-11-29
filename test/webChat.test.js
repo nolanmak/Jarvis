@@ -225,3 +225,15 @@ test("the full page renders exactly one thread header", async (t) => {
   const { html } = await call("GET", "/?thread=t-empty");
   assert.equal((html.match(/id="thread-header"/g) || []).length, 1);
 });
+
+// #2860: the rename box and the tab title stayed stale after an auto-title or
+// rename. The out-of-band header carries the current title for web.js.
+test("out-of-band headers carry the current title for the rename box and tab", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t-empty/log");
+  assert.match(html, /<header id="thread-header" class="j-head" data-title="Fresh thread" hx-swap-oob="true">/);
+  const page = await call("GET", "/?thread=t-empty");
+  assert.match(page.html, /<header id="thread-header" class="j-head" data-title="Fresh thread">/);
+  const none = await call("GET", "/");
+  assert.match(none.html, /<header id="thread-header" class="j-head">/);
+});
