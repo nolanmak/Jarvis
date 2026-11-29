@@ -312,7 +312,10 @@ fn family_and_tech_friend_are_settable_and_searchable() {
 #[test]
 fn unknown_tag_error_lists_new_tags_but_not_romantic() {
     let msg = CrmError::UnknownTag("cousin".into()).to_string();
-    assert!(msg.contains("family") && msg.contains("tech-friend"), "{msg}");
+    assert!(
+        msg.contains("family") && msg.contains("tech-friend"),
+        "{msg}"
+    );
     assert!(msg.contains("ship-lead"), "{msg}");
     assert!(!msg.contains("romantic"), "{msg}");
     assert_eq!(

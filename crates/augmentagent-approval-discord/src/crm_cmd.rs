@@ -490,10 +490,7 @@ mod tests {
             Audience::Shared,
             today(),
         );
-        assert_eq!(
-            r,
-            "Tagged **Jordan Fixture**: friend, tech-friend, family"
-        );
+        assert_eq!(r, "Tagged **Jordan Fixture**: friend, tech-friend, family");
     }
 
     #[test]
