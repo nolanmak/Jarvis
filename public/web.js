@@ -58,11 +58,40 @@
   phone.addEventListener("change", function () { showPane(body.dataset.pane); });
   showPane(body.dataset.pane);
 
+  // Approvals rail. From 1200 px it sits inline and its open/closed state is
+  // saved. Between 768 and 1199 px it is an overlay drawer that starts closed
+  // (a rail left open on a wide screen must not cover the chat), and Esc or
+  // the backdrop closes it.
+  var wide = window.matchMedia("(min-width: 1200px)");
+  var drawer = window.matchMedia("(min-width: 768px) and (max-width: 1199px)");
+  var railDefault = body.dataset.rail;
+  function savedRail() { try { return localStorage.getItem("jarvis.rail"); } catch (e) { return null; } }
   function railVisible() {
     var rail = document.querySelector(".j-rail");
     return rail && getComputedStyle(rail).display !== "none";
   }
-  try { if (body.dataset.rail === "auto" && localStorage.getItem("jarvis.rail")) body.dataset.rail = localStorage.getItem("jarvis.rail"); } catch (e) {}
+  function headerToggle() { return document.querySelector("#thread-header .j-rail-toggle"); }
+  // Mirror the open state and the approvals count onto the header toggle.
+  function syncToggle() {
+    var t = headerToggle();
+    if (!t) return;
+    t.setAttribute("aria-expanded", railVisible() ? "true" : "false");
+    var count = document.getElementById("approvals-count");
+    var badge = t.querySelector(".j-toggle-badge");
+    if (badge && count) badge.textContent = count.textContent;
+  }
+  function setRail(state) {
+    body.dataset.rail = state;
+    if (wide.matches) { try { localStorage.setItem("jarvis.rail", state); } catch (e) {} }
+    syncToggle();
+  }
+  function applyRail() {
+    body.dataset.rail = wide.matches && railDefault === "auto" && savedRail() ? savedRail() : railDefault;
+    syncToggle();
+  }
+  wide.addEventListener("change", applyRail);
+  drawer.addEventListener("change", syncToggle);
+  applyRail();
 
   // Live updates: refetch the sidebar and the open thread on every SSE (re)open,
   // the open thread on a matching `changed`, and reload after 3 errors in a row.
@@ -167,6 +196,9 @@
     var fresh = e.detail.target && e.detail.target.querySelector && e.detail.target.querySelector(".j-card.is-fresh");
     if (fresh) fresh.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
+  // The count badges and the thread header are swapped in by htmx; keep the
+  // header toggle's badge and aria-expanded in step.
+  body.addEventListener("htmx:afterSettle", syncToggle);
   body.addEventListener("htmx:oobAfterSwap", function () {
     document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
       o.removeAttribute("data-autodismiss");
@@ -246,9 +278,18 @@
     switch (el.dataset.action) {
       case "palette": return openPalette();
       case "new-thread": return newThread();
-      case "toggle-rail":
-        body.dataset.rail = railVisible() ? "closed" : "open";
-        try { localStorage.setItem("jarvis.rail", body.dataset.rail); } catch (err) {}
+      case "toggle-rail": {
+        var opening = !railVisible();
+        setRail(opening ? "open" : "closed");
+        if (drawer.matches) {
+          var target = opening ? document.querySelector(".j-rail .j-rail-toggle") : headerToggle();
+          if (target) target.focus();
+        }
+        return;
+      }
+      case "close-rail":
+        setRail("closed");
+        if (headerToggle()) headerToggle().focus();
         return;
       case "rename": {
         var d = document.getElementById("rename-dialog");
@@ -276,6 +317,11 @@
   });
 
   document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && drawer.matches && railVisible() && !document.querySelector("dialog[open]")) {
+      setRail("closed");
+      if (headerToggle()) headerToggle().focus();
+      return;
+    }
     var mod = e.metaKey || e.ctrlKey;
     if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
     else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); newThread(); }
