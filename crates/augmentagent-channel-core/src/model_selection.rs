@@ -74,7 +74,9 @@ pub fn runtime_profile_enabled(kind: ProviderKind) -> bool {
 /// A Discord channel ID (digits), or (#1292) a transport-neutral
 /// conversation storage key (`v1|<len>:<platform>|…`, as
 /// `SurfaceConversationRef::storage_key` writes it): printable ASCII from a
-/// narrow set, bounded, never a path or free text.
+/// narrow set, bounded, never a path or free text. Or (#2858) a Jarvis
+/// Dashboard thread, `web:<thread uuid>` in lowercase hyphenated form, as
+/// the web turn runner scopes its channel tools.
 fn valid_conversation_key(id: &str) -> bool {
     let discord = !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_digit());
     let surface = id.starts_with("v1|")
@@ -83,7 +85,14 @@ fn valid_conversation_key(id: &str) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b'|' | b':' | b'.' | b'/' | b'_' | b'-')
         })
         && !id.contains("..");
-    discord || surface
+    let web = id.strip_prefix("web:").is_some_and(|thread| {
+        thread.len() == 36
+            && thread.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+    });
+    discord || surface || web
 }
 
 struct Lock(std::fs::File);
