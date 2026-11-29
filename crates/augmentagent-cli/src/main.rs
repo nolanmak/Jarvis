@@ -16060,6 +16060,17 @@ impl ReplyApprover {
                 return ApprovalActionOutcome::Failed { message };
             }
         };
+        // #2859 — the redraft model rewrites only the body, so a note that
+        // re-addresses the draft is read here, from the owner's own words.
+        // Only a clear change to one address moves the To; a note that only
+        // looks like one keeps it and says so on the card.
+        use augmentagent_channel_core::revise_recipient::{self, RecipientRequest};
+        let request = revise_recipient::recipient_request(feedback);
+        let readdressed = match &request {
+            RecipientRequest::Change(new) if !new.eq_ignore_ascii_case(&to) => Some(new.clone()),
+            _ => None,
+        };
+        let to = readdressed.clone().unwrap_or(to);
 
         // 1. Generate revised draft via reasoner.
         let redraft = match augmentagent_channel_core::draft_workflow::redraft(
@@ -16147,6 +16158,16 @@ impl ReplyApprover {
             }
             scrub.body
         };
+        // Card-only (stripped before Gmail below), so the owner sees that
+        // Approve still goes to the old recipient.
+        let redraft = if request == RecipientRequest::Unclear {
+            augmentagent_approval_discord::add_assumes_fact(
+                &redraft,
+                &revise_recipient::unchanged_note(&to),
+            )
+        } else {
+            redraft
+        };
         let split = |v: &Option<String>| -> Vec<String> {
             v.as_deref()
                 .map(augmentagent_channel_email::gmail::split_recipients)
@@ -16228,6 +16249,18 @@ impl ReplyApprover {
                 if new_subject.is_some() {
                     if let Err(e) = self.store.set_action_subject(action_id, Some(&subject)) {
                         tracing::warn!(action_id, "revise: could not persist the new subject: {e}");
+                    }
+                }
+                // #2859 — the card and the audit read the To from the row.
+                // cc/bcc are rewritten as they were.
+                if readdressed.is_some() {
+                    let keep = |f: fn(&augmentagent_store::ActionEnvelope) -> &Option<String>| {
+                        envelope.as_ref().and_then(|env| f(env).clone())
+                    };
+                    let (cc, bcc) = (keep(|e| &e.cc), keep(|e| &e.bcc));
+                    match self.store.set_action_envelope(action_id, Some(&to), cc.as_deref(), bcc.as_deref()) {
+                        Ok(()) => tracing::info!(action_id, to = %to, "revise: re-addressed the draft"),
+                        Err(e) => tracing::warn!(action_id, "revise: could not persist the new recipient: {e}"),
                     }
                 }
             }

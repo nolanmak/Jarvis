@@ -191,10 +191,20 @@ fn web_outcome_json_covers_every_outcome_variant() {
         ),
         (
             O::Revised {
-                email,
+                email: email.clone(),
                 draft: "new".into(),
             },
             json!({"kind": "revised", "summary": "Revised: a new draft is waiting for approval."}),
+        ),
+        (
+            O::Revised {
+                email: email.clone(),
+                draft: augmentagent_approval_discord::append_assumes_marker(
+                    "new",
+                    &["Recipient unchanged: still addressed to a@example.com.".into()],
+                ),
+            },
+            json!({"kind": "revised", "summary": "Revised: a new draft is waiting for approval. Recipient unchanged: still addressed to a@example.com."}),
         ),
         (
             O::Scheduled {

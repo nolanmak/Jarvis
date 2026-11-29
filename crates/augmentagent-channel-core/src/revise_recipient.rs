@@ -20,8 +20,55 @@ pub enum RecipientRequest {
 /// Starts the card note shown when [`RecipientRequest::Unclear`] kept the To.
 pub const RECIPIENT_UNCHANGED: &str = "Recipient unchanged";
 
+const ADDRESS: &str = r"[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+";
+
+fn regex(pattern: &str) -> regex::Regex {
+    regex::Regex::new(pattern).expect("revise recipient pattern")
+}
+
+/// A re-address phrase directly followed by the address it names.
+static CHANGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex(&format!(
+        r"(?im)(?:\b(?:send|address|re-?address|redirect)\s+(?:(?:it|this|the\s+(?:draft|email|message|reply|note))\s+)?to|\b(?:change|switch|set|update)\s+(?:the\s+)?(?:recipient|to(?:\s+(?:line|field|address))?)\s+to|\brecipient\s+(?:should\s+be|is)|^\s*to\s*:)\s*<?({ADDRESS})"
+    ))
+});
+
+/// Talk of the recipient that names no single address to act on.
+static INTENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex(r"(?im)\brecipient\b|^\s*to\s*:|\b(?:send|address|re-?address|redirect)\s+(?:(?:it|this|the\s+(?:draft|email|message|reply|note))\s+)?to\s+\S+(?:\s+\S+)?\s+instead\b")
+});
+
+/// Adds, copies or negations: a recipient change this does not make.
+static HEDGE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex(r"(?i)\balso\b|\bb?cc\b|\btoo\b|\bas\s+well\b|\badd\b|\bdon'?t\b|\bdo\s+not\b|\bnever\b|\bnot\b")
+});
+
+static ANY_ADDRESS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex(&format!("(?i){ADDRESS}")));
+
 pub fn recipient_request(note: &str) -> RecipientRequest {
-    todo!("#2859: {note}")
+    let mut addresses: Vec<String> = ANY_ADDRESS
+        .find_iter(note)
+        .map(|m| m.as_str().to_ascii_lowercase())
+        .collect();
+    addresses.sort();
+    addresses.dedup();
+    let named = CHANGE
+        .captures(note)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_ascii_lowercase());
+    let hedged = HEDGE.is_match(note);
+    match &named {
+        Some(address) if addresses.len() == 1 && !hedged => {
+            return RecipientRequest::Change(address.clone());
+        }
+        _ => {}
+    }
+    if named.is_some() || INTENT.is_match(note) || (hedged && !addresses.is_empty()) {
+        RecipientRequest::Unclear
+    } else {
+        RecipientRequest::Unchanged
+    }
 }
 
 /// The card note for a kept recipient.

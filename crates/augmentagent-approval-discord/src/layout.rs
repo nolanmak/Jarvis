@@ -139,6 +139,19 @@ pub fn append_assumes_marker(draft: &str, facts: &[String]) -> String {
     out
 }
 
+/// Add one fact to a draft's assumes marker, keeping the facts and the
+/// register warning already there (#2859: a Revise note that kept the To).
+pub fn add_assumes_fact(draft: &str, fact: &str) -> String {
+    let (without_register, register) = split_register(draft);
+    let (body, mut facts) = split_assumes(&without_register);
+    facts.insert(0, fact.to_string());
+    let out = append_assumes_marker(&body, &facts);
+    match register {
+        Some(warning) => append_register_warning(&out, &warning),
+        None => out,
+    }
+}
+
 /// Sentinel fencing the register (casing) warning the delivery layer attaches
 /// to a drafted DM whose sentence starts contradict the register the recipient
 /// writes in (#2014). Same carrier discipline as [`ASSUMES_OPEN`]: an HTML
@@ -1614,6 +1627,25 @@ mod tests {
         let (human, got) = split_assumes(&marked);
         assert_eq!(human, draft);
         assert_eq!(got, facts);
+    }
+
+    /// #2859 — a card note joins the model's own facts and keeps the
+    /// register warning; neither reaches a recipient.
+    #[test]
+    fn add_assumes_fact_keeps_existing_facts_and_register() {
+        let draft = append_register_warning(
+            &append_assumes_marker("Hi there", &["free on the 14th".into()]),
+            "casing differs",
+        );
+        let out = add_assumes_fact(&draft, "Recipient unchanged");
+        assert_eq!(
+            split_assumes(&out),
+            ("Hi there".into(), vec!["Recipient unchanged".into(), "free on the 14th".into()])
+        );
+        assert_eq!(split_register(&out).1.as_deref(), Some("casing differs"));
+        assert_eq!(strip_assumes_for_send(&out), "Hi there");
+        let plain = add_assumes_fact("Hi there", "Recipient unchanged");
+        assert_eq!(split_assumes(&plain).1, vec!["Recipient unchanged".to_string()]);
     }
 
     #[test]

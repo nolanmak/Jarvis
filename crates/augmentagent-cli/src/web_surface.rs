@@ -222,10 +222,17 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
             "link": link,
         })),
         O::Skipped => plain("skipped", "Skipped.".into()),
-        O::Revised { .. } => plain(
-            "revised",
-            "Revised: a new draft is waiting for approval.".into(),
-        ),
+        O::Revised { draft, .. } => {
+            // #2859 — a Revise note that kept the recipient says so here too.
+            let kept = augmentagent_approval_discord::split_assumes(draft).1.into_iter().find(|f| {
+                f.starts_with(augmentagent_channel_core::revise_recipient::RECIPIENT_UNCHANGED)
+            });
+            let summary = "Revised: a new draft is waiting for approval.";
+            plain(
+                "revised",
+                kept.map_or_else(|| summary.into(), |note| format!("{summary} {note}")),
+            )
+        }
         O::Scheduled { local, .. } => Ok(json!({
             "kind": "scheduled",
             "summary": format!("Scheduled for {local}."),
