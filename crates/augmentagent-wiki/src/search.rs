@@ -74,8 +74,8 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                         .expect("scoped path")
                         .to_string_lossy()
                         .into_owned();
-                    let haystack =
-                        format!("{}\n{}", relative, String::from_utf8_lossy(&raw)).to_lowercase();
+                    let text = String::from_utf8_lossy(&raw);
+                    let haystack = format!("{relative}\n{text}").to_lowercase();
                     if terms.iter().all(|term| haystack.contains(term)) {
                         result.paths.push(relative);
                     }
@@ -112,5 +112,18 @@ mod tests {
         assert_eq!(result.paths, ["projects/launch.md"]);
         assert!(!result.incomplete);
         assert!(search(root.path(), " ").is_err());
+    }
+
+    #[test]
+    fn crm_tags_are_searchable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("people")).unwrap();
+        std::fs::write(
+            root.path().join("people/sam.md"),
+            "---\ntags: [friend, romantic]\ntag_evidence:\n  romantic: [\"m-77\"]\n---\n# Sam\n",
+        )
+        .unwrap();
+        assert_eq!(search(root.path(), "romantic").unwrap().paths, ["people/sam.md"]);
+        assert_eq!(search(root.path(), "friend").unwrap().paths, ["people/sam.md"]);
     }
 }
