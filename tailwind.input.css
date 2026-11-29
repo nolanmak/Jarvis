@@ -284,6 +284,36 @@
   .j-outcome-manual strong { color: rgb(var(--j-warn)); }
   .j-outcome-detail { font-size: 14px; color: rgb(var(--j-muted)); }
 
+  /* Inbox (#2873): a fourth pane on phones; on wider screens it takes the
+     chat column while open, reached from the sidebar entry. */
+  [data-pane="inbox"] .j-inbox { visibility: visible; opacity: 1; transition: opacity .14s ease; }
+  .j-tabbar { grid-template-columns: repeat(4, 1fr); }
+  .j-inbox-link { width: auto; margin: 6px 12px 0; flex: none; }
+  .j-inbox-link > span:not(.j-badge) { flex: 1; text-align: left; }
+  .j-inbox-list { display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 760px; min-height: 100%; margin: 0 auto; padding: 12px 12px 24px; }
+  .j-inbox-list > .j-empty { flex: 1; }
+  .j-notice.is-unread { border-color: rgb(var(--j-accent) / .45); }
+  .j-unread-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: rgb(var(--j-accent)); }
+  .j-notice-body { max-height: 12em; overflow-y: auto; font-size: 14px; line-height: 1.6; color: rgb(var(--j-fg) / .9); overflow-wrap: anywhere; }
+  .j-notice-acted { font-size: 13px; color: rgb(var(--j-ok)); overflow-wrap: anywhere; }
+  .j-notice-foot { display: flex; align-items: center; gap: 8px; margin: -4px 0 -8px; font-size: 13px; }
+  .j-notice-link { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: rgb(var(--j-accent)); }
+  .j-notice-link .j-icon { width: 16px; height: 16px; }
+  .j-notice-read { margin-left: auto; min-height: 44px; padding: 0 12px; border-radius: 10px; font-weight: 550; color: rgb(var(--j-muted)); }
+  .j-notice-read:hover { background: rgb(var(--j-elev)); color: rgb(var(--j-fg)); }
+  .j-inbox .j-head .j-chip { flex: none; }
+  .j-inbox-close { font-size: 22px; }
+  @media (max-width: 767px) { .j-inbox-link, .j-inbox-close { display: none; } }
+  @media (min-width: 768px) {
+    .j-inbox { display: none; }
+    [data-pane="inbox"] .j-inbox { display: flex; }
+    [data-pane="inbox"] .j-main { display: none; }
+    .j-inbox-link[aria-current="page"] { background: rgb(var(--j-accent) / .14); color: rgb(var(--j-fg)); }
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .j-notice-link, .j-notice-read { min-height: 34px; }
+  }
+
   /* Tablet and desktop: all panes side by side; the rail is collapsible. */
   @media (min-width: 768px) {
     .j-app { grid-template: minmax(0, 1fr) / 280px minmax(0, 1fr) auto; }

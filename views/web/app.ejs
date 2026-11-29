@@ -38,6 +38,7 @@
         <%- include('icon', { name: 'search' }) %>
         <input id="thread-search" type="search" placeholder="Search threads" aria-label="Search threads" autocomplete="off" enterkeyhint="search">
       </div>
+      <%- include('inbox-link', inbox) %>
       <div class="j-scroll">
         <%- include('threads', locals) %>
       </div>
@@ -75,6 +76,8 @@
       <% } %>
     </main>
 
+    <%- include('inbox-pane', inbox) %>
+
     <aside class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
       <header class="j-head"><div class="j-head-title"><h1>Approvals <%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: false }) %></h1></div>
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
@@ -89,6 +92,7 @@
     <button type="button" data-pane-target="threads"><%- include('icon', { name: 'list' }) %><span>Threads</span></button>
     <button type="button" data-pane-target="chat"><%- include('icon', { name: 'chat' }) %><span>Chat</span></button>
     <button type="button" data-pane-target="approvals"><%- include('icon', { name: 'check' }) %><span>Approvals</span><%- include('approvals-count', { count: actions.length, oob: false }) %></button>
+    <button type="button" data-pane-target="inbox"><%- include('icon', { name: 'bell' }) %><span>Inbox</span><%- include('inbox-count', { count: inbox.unread, oob: false }) %></button>
   </nav>
 
   <div id="j-toast" class="j-toast" role="status" aria-live="polite"></div>

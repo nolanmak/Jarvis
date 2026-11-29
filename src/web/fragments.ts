@@ -10,6 +10,7 @@ import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
+import { createInboxFragments, inboxLocals } from "./inbox";
 import {
   cancelTurn,
   createThread,
@@ -47,6 +48,7 @@ const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   thread_not_found: "Thread not found.",
   turn_not_found: "That message no longer exists.",
   action_not_found: "That action no longer exists.",
+  notification_not_found: "That notification no longer exists.",
   thread_archived: "This thread is archived. Unarchive it to send.",
   turn_conflict: "That message was already sent with different text.",
   already_resolved: "Already resolved elsewhere.",
@@ -147,11 +149,13 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.get("/", handle((req, res) => {
     const requested = query(req, "thread");
     const thread = requested ? db().getThread(requested) : null;
-    const pane = query(req, "pane") === "approvals" ? "approvals" : requested ? "chat" : "threads";
+    const asked = query(req, "pane");
+    const pane = asked === "approvals" || asked === "inbox" ? asked : requested ? "chat" : "threads";
     res.render("web/app", {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
       ...approvalsLocals(),
+      inbox: inboxLocals(db(), shortTime),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -217,6 +221,8 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
     res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome: { ...outcome, link } });
   }));
+
+  router.use(createInboxFragments(db, shortTime, handle));
 
   router.get("/web/palette", handle((req, res) => {
     const threads = db().listThreads(false).map((t: WebThread) => ({ id: t.id, title: t.title, updatedAt: t.updated_at }));
