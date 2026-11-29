@@ -34,13 +34,17 @@ pub(super) struct Evidence {
     /// reader). Kept in [`IMMUTABLE`] for later observations.
     #[serde(default)]
     pub cache_updates: serde_json::Map<String, Value>,
+    /// #2909: a run of this commit is unfinished, so its verdict can still
+    /// change without a new run.
+    #[serde(default)]
+    pub active: bool,
 }
 
 impl Evidence {
     /// Evidence that was not read: deferred, never a verdict.
     pub(super) fn deferred(reason: &str) -> Self {
         Self { state: "unknown".into(), head: String::new(), failures: Vec::new(),
-            reason: reason.into(), receipts: Vec::new(), cache_updates: Default::default() }
+            reason: reason.into(), receipts: Vec::new(), cache_updates: Default::default(), active: false }
     }
 }
 
@@ -243,7 +247,8 @@ async fn observe_with(
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
     let private = tempfile::tempdir()?;
-    let request = serde_json::json!({"gh":gh,"repository":repository,"pr":pr,"head":head,
+    let request = serde_json::json!({"gh":gh,"repository":repository,
+        "aliases":repository_identity::repository_aliases(repository),"pr":pr,"head":head,
         "cache":immutable_snapshot(),
         "contract":serde_json::from_str::<Value>(CONTRACT)?,
         "policy_files":{"scripts/ci-contract.py":format!("{:x}",Sha256::digest(RUNNER)),
@@ -535,10 +540,103 @@ fn decide_main(observations: &[(String, String)]) -> MainVerdict {
 /// How many first-parent main commits to look back while the head is pending.
 const MAIN_LOOKBACK: usize = 8;
 
+/// #2909: what the worker remembers about `main` between ticks. A tick
+/// comes every ~30 s; while the head's CI was pending each one re-read the
+/// head and every recent commit from scratch (~200 REST calls a minute).
+///
+/// This lives in the worker, not in the reader: the reader is a stateless
+/// child that never persists a result, while the worker already owns the
+/// tick clock, the immutable-read cache and the request budget.
+#[derive(Default)]
+struct MainWatch {
+    /// The answer that stands until `retry_at`; no GitHub call is made.
+    held: Option<Held>,
+    retry_at: Option<std::time::Instant>,
+    delay: std::time::Duration,
+    /// Head and run state at the last read. A change restarts the backoff.
+    seen: String,
+    /// First-parent commits below a head: fixed for that head.
+    lineage: Option<(String, Vec<String>)>,
+    /// Older commits whose runs are all finished (or absent), with when they
+    /// were read. Only the head and commits with a live run are polled.
+    settled: std::collections::HashMap<String, (String, std::time::Instant)>,
+}
+
+enum Held {
+    /// The head is pending and a recent ancestor passed.
+    InheritedGreen,
+    Pending(String),
+}
+
+static MAIN_WATCH: tokio::sync::Mutex<Option<MainWatch>> = tokio::sync::Mutex::const_new(None);
+
+/// First wait after a read that found the head's CI unfinished; doubled on
+/// every further read that finds the same head in the same state.
+const MAIN_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(30);
+const MAIN_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(240);
+/// A settled older commit is read again after this long: a re-run can still
+/// turn it green, but it is not worth a read on every poll of the head.
+const MAIN_SETTLED_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+impl MainWatch {
+    fn hold(&mut self, held: Held, seen: String, now: std::time::Instant) {
+        self.delay = if self.seen == seen && !self.delay.is_zero() {
+            (self.delay * 2).min(MAIN_BACKOFF_CAP)
+        } else {
+            MAIN_BACKOFF_START
+        };
+        self.seen = seen;
+        self.held = Some(held);
+        self.retry_at = Some(now + self.delay);
+    }
+    fn release(&mut self) {
+        self.held = None;
+        self.retry_at = None;
+        self.delay = std::time::Duration::ZERO;
+        self.seen.clear();
+    }
+}
+
 pub(super) async fn main_status(root: &Path) -> Result<Option<RedMain>> {
+    let mut watch = MAIN_WATCH.lock().await;
+    let watch = watch.get_or_insert_with(Default::default);
+    let now = std::time::Instant::now();
+    // Inside a backoff window nothing is asked, not even the identity.
+    if let Some(answer) = held_answer(watch, now) {
+        return answer;
+    }
     let repository = workflow::canonical_repository(root).await?;
+    let remaining = gh_budget::remaining(root).await;
+    main_status_with(root, &gh_bin(), &repository, remaining, now, watch).await
+}
+
+fn held_answer(watch: &MainWatch, now: std::time::Instant) -> Option<Result<Option<RedMain>>> {
+    let wait = watch.retry_at?.checked_duration_since(now).filter(|wait| !wait.is_zero())?;
+    Some(match watch.held.as_ref()? {
+        Held::InheritedGreen => Ok(None),
+        Held::Pending(why) => Err(anyhow::anyhow!(
+            "GitHub main CI pending or unavailable: {why}; next read in {}s", wait.as_secs())),
+    })
+}
+
+async fn main_status_with(
+    root: &Path,
+    gh: &str,
+    repository: &str,
+    remaining: Option<u64>,
+    now: std::time::Instant,
+    watch: &mut MainWatch,
+) -> Result<Option<RedMain>> {
+    if let Some(answer) = held_answer(watch, now) {
+        return answer;
+    }
+    // #2909: never spend the last of a budget everything else shares.
+    if gh_budget::below_floor(remaining, gh_budget::main_ci_floor()) {
+        bail!("GitHub main CI pending or unavailable: GitHub REST budget low ({} left, floor {}); main read deferred",
+            remaining.unwrap_or_default(), gh_budget::main_ci_floor());
+    }
     let (ok, raw, _) = run(
-        &gh_bin(),
+        gh,
         &["api", &format!("repos/{repository}/branches/main")],
         root,
     )
@@ -548,42 +646,70 @@ pub(super) async fn main_status(root: &Path) -> Result<Option<RedMain>> {
     let head = branch["commit"]["sha"]
         .as_str()
         .context("main head unavailable")?;
-    let evidence = observe_with(root, &gh_bin(), &repository, None, Some(head)).await?;
+    let evidence = observe_with(root, gh, repository, None, Some(head)).await?;
     let mut observations = vec![(head.to_owned(), if evidence.head == head { evidence.state.clone() } else { "unknown".into() })];
     if !matches!(observations[0].1.as_str(), "passed" | "failed") {
-        let (ok, raw, _) = run(
-            &gh_bin(),
-            &["api", &format!("repos/{repository}/commits?sha={head}&per_page={}", MAIN_LOOKBACK + 1)],
-            root,
-        )
-        .await?;
-        if ok {
-            let commits: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            for sha in commits.as_array().into_iter().flatten().filter_map(|c| c["sha"].as_str()).skip(1) {
-                let older = observe_with(root, &gh_bin(), &repository, None, Some(sha)).await;
-                let state = match older {
-                    Ok(e) if e.head == sha => e.state,
-                    _ => "unknown".into(),
-                };
-                let done = matches!(state.as_str(), "passed" | "failed");
-                observations.push((sha.to_owned(), state));
-                if done { break; }
+        if watch.lineage.as_ref().is_none_or(|(of, _)| of != head) {
+            let (ok, raw, _) = run(
+                gh,
+                &["api", &format!("repos/{repository}/commits?sha={head}&per_page={}", MAIN_LOOKBACK + 1)],
+                root,
+            )
+            .await?;
+            let commits: Value = if ok { serde_json::from_str(&raw).unwrap_or(Value::Null) } else { Value::Null };
+            watch.lineage = commits.as_array().map(|commits| {
+                (head.to_owned(), commits.iter().filter_map(|c| c["sha"].as_str()).skip(1).map(str::to_owned).collect())
+            });
+            if let Some((_, older)) = &watch.lineage {
+                watch.settled.retain(|sha, _| older.contains(sha));
             }
         }
+        for sha in watch.lineage.iter().flat_map(|(_, older)| older) {
+            let known = watch.settled.get(sha)
+                .filter(|(_, at)| now.saturating_duration_since(*at) < MAIN_SETTLED_TTL)
+                .map(|(state, _)| state.clone());
+            let state = match known {
+                Some(state) => state,
+                None => {
+                    let older = observe_with(root, gh, repository, None, Some(sha)).await;
+                    let (state, settled) = match older {
+                        // A spent quota says nothing about the commit.
+                        Ok(e) if e.head == *sha => (e.state, !e.active),
+                        Ok(e) => ("unknown".into(), !e.reason.to_ascii_lowercase().contains("rate limit")),
+                        Err(_) => ("unknown".into(), false),
+                    };
+                    if settled {
+                        watch.settled.insert(sha.clone(), (state.clone(), now));
+                    }
+                    state
+                }
+            };
+            let done = matches!(state.as_str(), "passed" | "failed");
+            observations.push((sha.to_owned(), state));
+            if done { break; }
+        }
     }
+    // The head and what its runs (and its ancestors') currently say.
+    let seen = serde_json::json!([observations, evidence.active, evidence.receipts]).to_string();
     match decide_main(&observations) {
         MainVerdict::Green { observed } => {
             if observed != head {
                 info!(head, observed, "main head CI pending; newest completed main commit passed");
+                watch.hold(Held::InheritedGreen, seen, now);
+            } else {
+                watch.release();
             }
             return Ok(None);
         }
-        MainVerdict::Pending(why) => bail!("GitHub main CI pending or unavailable: {why}"),
-        MainVerdict::Red => {}
+        MainVerdict::Pending(why) => {
+            watch.hold(Held::Pending(why.clone()), seen, now);
+            bail!("GitHub main CI pending or unavailable: {why}")
+        }
+        MainVerdict::Red => watch.release(),
     }
     match evidence.state.as_str() {
         "failed" if evidence.head == head => {
-            Ok(Some(failed_main_diagnostics(root,&gh_bin(),&repository,head,&evidence.failures).await))
+            Ok(Some(failed_main_diagnostics(root,gh,repository,head,&evidence.failures).await))
         }
         _ => bail!("GitHub main CI pending or unavailable: {} {}", evidence.state, evidence.reason),
     }
@@ -784,6 +910,127 @@ else:
         ]);
         assert_eq!(failing_packages(&diagnostics), vec!["augmentagent-cli"]);
         assert_eq!(job_diagnostics("plain diagnostic\n"), "plain diagnostic\n");
+    }
+
+    /// #2909: a scripted `gh` for main observations. Every invocation is
+    /// logged; main's head is whatever `head` holds; no commit has a run.
+    fn pending_main_gh(dir: &Path) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("calls.log");
+        let gh = dir.join("gh");
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(r#"#!/usr/bin/env python3
+import base64, json, pathlib, sys
+args = sys.argv[1:]
+open({log:?}, 'a').write(' '.join(args) + '\n')
+here = pathlib.Path({log:?}).parent
+endpoint = args[1]
+if endpoint.endswith('/branches/main'):
+    print(json.dumps({{'commit': {{'sha': (here / 'head').read_text().strip()}}}}))
+elif '/commits?sha=' in endpoint:
+    print((here / 'lineage').read_text())
+elif '/commits/' in endpoint:
+    print(json.dumps({{'files': [{{'filename': 'src/a.rs'}}]}}))
+elif '/compare/' in endpoint:
+    print(json.dumps({{'status': 'ahead', 'behind_by': 0}}))
+elif '/contents/' in endpoint:
+    path = endpoint.split('/contents/', 1)[1].split('?', 1)[0]
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(open({repo:?} + '/' + path, 'rb').read()).decode()}}))
+elif '/actions/runs?' in endpoint:
+    print(json.dumps({{'total_count': 0, 'workflow_runs': []}}))
+else:
+    sys.exit(1)
+"#, log = log.to_str().unwrap());
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (gh.to_str().unwrap().to_owned(), log)
+    }
+
+    fn main_lineage(dir: &Path, head: char, older: &str) {
+        let shas = std::iter::once(head).chain(older.chars()).map(|c| serde_json::json!({"sha": c.to_string().repeat(40)})).collect::<Vec<_>>();
+        std::fs::write(dir.join("head"), head.to_string().repeat(40)).unwrap();
+        std::fs::write(dir.join("lineage"), serde_json::to_string(&shas).unwrap()).unwrap();
+    }
+
+    fn drain_calls(log: &Path) -> Vec<String> {
+        let calls = std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect();
+        std::fs::write(log, "").unwrap();
+        calls
+    }
+
+    /// #2909: with main's head pending and no completed ancestor, the worker
+    /// ticked every 30 s and re-read every recent commit each time. Twenty
+    /// ticks (ten minutes) must cost a bounded number of GitHub calls: the
+    /// head is re-read on a doubling backoff and settled ancestors once.
+    #[tokio::test]
+    async fn a_pending_main_head_costs_a_bounded_number_of_github_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), '1', "23456789");
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let tick = std::time::Duration::from_secs(30);
+        let mut per_tick = Vec::new();
+        for n in 0..20u32 {
+            let error = main_status_with(dir.path(), &gh, "quota/fixture", Some(5_000), start + tick * n, &mut watch)
+                .await.err().expect("a pending head with no completed ancestor yields");
+            assert!(format!("{error:#}").contains("pending"), "{error:#}");
+            per_tick.push(drain_calls(&log));
+        }
+        let counts = per_tick.iter().map(Vec::len).collect::<Vec<_>>();
+        eprintln!("GitHub calls per tick: {counts:?} (total {})", counts.iter().sum::<usize>());
+        // Reads happen at 0 s, then after 30, 60, 120 and 240 s of waiting.
+        let read = counts.iter().enumerate().filter(|(_, calls)| **calls > 0).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(read, vec![0, 1, 3, 7, 15], "backoff doubles from 30 s to the cap: {counts:?}");
+        // After the first read only the head is polled: no ancestor is
+        // compared or has its run inventory read again.
+        for calls in &per_tick[1..] {
+            assert!(calls.len() <= 4, "a head re-read stays small: {calls:?}");
+            assert!(calls.iter().all(|c| !c.contains("/compare/") && !c.contains("commits?sha=")), "{calls:?}");
+            assert!(calls.iter().filter(|c| c.contains("/actions/runs?")).all(|c| c.contains(&"1".repeat(40))), "{calls:?}");
+        }
+        // The first read also fills the immutable cache (policy bytes and
+        // changed paths per commit). The nineteen ticks after it used to
+        // cost 45 calls each (855); now four head re-reads share 16.
+        assert!(counts[1..].iter().sum::<usize>() <= 16, "ten pending minutes cost {counts:?}");
+    }
+
+    /// #2909: a new head (or a change in its runs) restarts the backoff at
+    /// its first step, and the capped wait never exceeds a few minutes.
+    #[tokio::test]
+    async fn main_backoff_resets_when_the_head_moves_and_stops_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), 'a', "bc");
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+        let mut reads = Vec::new();
+        for second in (0..1_500).step_by(30) {
+            if second == 900 { main_lineage(dir.path(), 'd', "abc"); }
+            let _ = main_status_with(dir.path(), &gh, "quota/fixture", None, at(second), &mut watch).await.err().unwrap();
+            if !drain_calls(&log).is_empty() { reads.push(second); }
+        }
+        // 30, 60, 120, 240, 240 … then the head moves (seen at the next
+        // read, 930 s) and the wait starts again from 30 s.
+        assert_eq!(reads, vec![0, 30, 90, 210, 450, 690, 930, 960, 1020, 1140, 1380], "{reads:?}");
+    }
+
+    /// #2909: inside the reserved budget the main read is not made at all.
+    #[tokio::test]
+    async fn a_low_github_budget_defers_the_main_read_without_spending_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), 'e', "f");
+        let mut watch = MainWatch::default();
+        let now = std::time::Instant::now();
+        let error = main_status_with(dir.path(), &gh, "quota/fixture", Some(gh_budget::DEFAULT_MAIN_CI_FLOOR - 1), now, &mut watch).await.err().unwrap();
+        assert!(format!("{error:#}").contains("budget"), "{error:#}");
+        assert_eq!(drain_calls(&log), Vec::<String>::new(), "a low budget spends nothing");
+        // An unknown budget never blocks, and a low one left no backoff behind.
+        let error = main_status_with(dir.path(), &gh, "quota/fixture", None, now, &mut watch).await.err().unwrap();
+        assert!(format!("{error:#}").contains("pending"), "{error:#}");
+        assert!(!drain_calls(&log).is_empty());
     }
 
     fn obs(v: &[(&str, &str)]) -> Vec<(String, String)> {

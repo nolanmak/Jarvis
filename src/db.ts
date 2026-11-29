@@ -4,6 +4,7 @@ import path from "path";
 import type {
   ActionRecord,
   ActionStatus,
+  ScheduledActionRecord,
   ChannelSubscription,
   DashboardStats,
   Sender,
@@ -493,6 +494,23 @@ export function getActions(opts: {
     .prepare(`${baseSelect}${whereClause} ORDER BY a.createdAt DESC LIMIT ? OFFSET ?`)
     .all(...params, limit, offset) as CompactableAction[];
   return rows.map(withBody);
+}
+
+// #2816 — armed scheduled sends, soonest first. `scheduledAtMs` is added by
+// the Rust daemon's migration; before it runs there is nothing scheduled.
+export function getScheduledActions(limit: number): ScheduledActionRecord[] {
+  const db = getDb();
+  const columns = db.prepare("PRAGMA table_info(actions)").all() as { name: string }[];
+  if (!columns.some((c) => c.name === "scheduledAtMs")) return [];
+  const rows = db
+    .prepare(
+      `SELECT a.*, e.platform AS platform, e.kind AS kind, ${COMPACTED_BODY_SQL} AS compactedBody
+       FROM actions a LEFT JOIN emails e ON a.messageId = e.messageId
+       WHERE a.status = 'scheduled' AND a.scheduledAtMs IS NOT NULL
+       ORDER BY a.scheduledAtMs ASC LIMIT ?`
+    )
+    .all(limit) as (ScheduledActionRecord & { compactedBody?: string | null })[];
+  return rows.map((row) => withBody(row) as ScheduledActionRecord);
 }
 
 export function getActionById(id: string): ActionRecord | undefined {

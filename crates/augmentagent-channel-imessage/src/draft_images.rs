@@ -59,7 +59,13 @@ pub async fn fetch(email: &Email) -> PromptImages {
     if refs.is_empty() {
         return images;
     }
-    let source = match AttachmentSource::from_env() {
+    // WhatsApp cards share this drafter; their media lives under its own
+    // prefix (WhatsAppSync #5), which the iMessage source refuses.
+    let source = match if email.platform == "whatsapp" {
+        AttachmentSource::from_whatsapp_env()
+    } else {
+        AttachmentSource::from_env()
+    } {
         Ok(source) => source,
         Err(error) => {
             debug!("image attachments not fetched: {error}");
@@ -102,6 +108,20 @@ mod tests {
             platform: "imessage".into(),
             kind: "dm".into(),
         }
+    }
+
+    /// WhatsAppSync #5 writes the same line shape under `whatsapp/`.
+    #[test]
+    fn whatsapp_media_lines_parse_like_imessage_ones() {
+        let refs = image_refs(&email(&[
+            "[attachment: image/jpeg IMG 1.jpg s3://bucket/whatsapp/conversations/Jane/attachments/5-IMG_1.jpg]",
+            "[attachment: whatsapp-media voice]",
+            "[attachment: video/mp4 clip.mp4 s3://bucket/whatsapp/conversations/Jane/attachments/6-clip.mp4]",
+        ]));
+        assert_eq!(refs, vec![ImageRef {
+            uri: "s3://bucket/whatsapp/conversations/Jane/attachments/5-IMG_1.jpg".into(),
+            ext: "jpg".into(),
+        }]);
     }
 
     #[test]
