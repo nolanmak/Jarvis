@@ -6,7 +6,7 @@
   <form class="j-card" data-action-id="<%= a.id %>" hx-post="/web/approvals/<%= id %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
     <div class="j-card-head">
       <span class="j-tag"><%= platformLabel(a.platform) %></span>
-      <span class="j-card-to">To <%= a.recipientEmail || a.fromEmail %></span>
+      <% const to = cardRecipients(a); %><span class="j-card-to" title="<%= to %>"><%= to %></span>
       <time class="j-card-time" datetime="<%= new Date(a.createdAt).toISOString() %>"><%= shortTime(a.createdAt, now) %></time>
     </div>
     <p class="j-card-subject"><%= a.subject %></p>

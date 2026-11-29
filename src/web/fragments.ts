@@ -7,6 +7,7 @@ import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
@@ -95,7 +96,7 @@ const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
 function approvalsLocals() {
   const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel, cardRecipients };
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */

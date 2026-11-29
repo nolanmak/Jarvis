@@ -29,6 +29,10 @@ export interface ActionRecord {
   fromEmail: string;
   /// #36: Operator-editable "To:" override. NULL → fall back to fromEmail on send.
   recipientEmail?: string | null;
+  // #473 envelope, added by the daemon's store; present on composed drafts.
+  toEmails?: string | null;
+  ccEmails?: string | null;
+  bccEmails?: string | null;
   subject: string;
   originalBody?: string;
   draftBody?: string;
