@@ -12,6 +12,8 @@ augmentagent-store = { path = "../augmentagent-store" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
+# #2391 — one canonical phone form on both sides of a provenance comparison.
+augmentagent-channel-contacts = { path = "../augmentagent-channel-contacts" }
 # #1573 — the direct Google client keeps each mailbox's refresh token in the
 # same credential store every other channel uses.
 augmentagent-auth = { path = "../augmentagent-auth" }

@@ -15,6 +15,8 @@ pub mod outbound;
 pub mod owner_alerts;
 pub mod owner_alert_gate;
 pub mod prefilter;
+// #2391 — PII in a draft must be traceable to a stored identity record.
+pub mod provenance;
 pub mod scheduled;
 // #1833 D12 — Gmail-direct sender authentication.
 pub mod sender_auth;
@@ -34,6 +36,7 @@ pub use outbound::{
     classify_outbound, parse_rfc2822_or_ms, Classification, OutboundEvent, OutboundObserver,
     ACTION_ID_HEADER,
 };
+pub use provenance::{AccountIdentifier, PiiField, Provenance, ProvenanceEvaluator};
 pub use scheduled::{
     missed_window_from, record_self_send, PlatformFire, ScheduledPlatformSender,
     ScheduledSendEngine, TickSummary, DEFAULT_MISSED_WINDOW, MISSED_WINDOW_ENV,
