@@ -552,6 +552,11 @@ pub trait QueryHandler: Send + Sync {
     fn autoship_progress_status_lost(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<()> {Ok(())}
     async fn answer(&self, ctx: &AuditCtx, question: &str) -> anyhow::Result<String>;
 
+    /// #2812 — whether the native provider named `provider` ("claude",
+    /// "codex") can serve an owner turn right now (not on a cooldown).
+    /// A surface falls back down the chain when it cannot.
+    fn native_provider_ready(&self, _provider: &str) -> bool { true }
+
     /// Attach the private voice-tool endpoint after the Discord gateway has
     /// connected. Non-voice query handlers keep the default no-op behavior.
     fn attach_voice_tools(&self, _service: std::sync::Arc<voice_tool::VoiceToolService>) {}

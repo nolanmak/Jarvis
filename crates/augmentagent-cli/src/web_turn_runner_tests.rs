@@ -522,3 +522,74 @@ async fn web_failures_are_classified_by_store_probe() {
     );
     assert!(reply(&store, "p1").is_none(), "failures are not messages");
 }
+
+struct PromptCapture(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Reasoner for PromptCapture {
+    async fn call(&self, _opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+        self.0.lock().unwrap().push(prompt.to_string());
+        Ok("codex answered".into())
+    }
+}
+
+/// #2812: a latched Claude must not fail a web turn. Like a Discord owner
+/// turn, it falls back down the chain (here to codex), which never resumes
+/// the Claude session: it gets the thread's fallback history instead, and
+/// the binding is dropped so the next turn starts a new session with it.
+#[tokio::test]
+async fn web_turn_falls_back_to_codex_when_claude_is_latched() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turn_falls_back_to_codex_when_claude_is_latched",
+        "WEB_TURN_FALLBACK_ROOT",
+    ) else {
+        return;
+    };
+    let claude = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let latch_path = root.join("cooldowns-fallback.json");
+    let mut handler = querier(&root, &claude);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (
+                ProviderKind::Codex,
+                Arc::new(PromptCapture(Arc::clone(&codex_prompts))) as Arc<dyn Reasoner>,
+            ),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()),
+    ));
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    runner.submit(&thread, "f1", "first question").unwrap();
+    assert_eq!(terminal(&store, "f1").await.status, WebTurnStatus::Done);
+    let chat = web_conversation(&thread);
+    assert!(store.surface_conversation(&chat).unwrap().is_some(), "claude bound the thread");
+
+    augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()).latch(
+        "claude",
+        chrono::Utc::now() + chrono::Duration::minutes(5),
+        "native executable unavailable",
+    );
+    runner.submit(&thread, "f2", "second question").unwrap();
+    let done = terminal(&store, "f2").await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+    assert_eq!(reply(&store, "f2").as_deref(), Some("codex answered"));
+    assert_eq!(claude.calls().len(), 1, "a latched claude is never called");
+    let prompts = codex_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("Owner: first question") && prompts[0].contains("second question"),
+        "codex gets the fallback history: {}",
+        prompts[0]
+    );
+    assert!(
+        store.surface_conversation(&chat).unwrap().is_none(),
+        "the claude session is not resumed after another provider answered"
+    );
+}
