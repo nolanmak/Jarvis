@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,6 +16,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "4caf3942414a3f499fcd2b4be539ee788cea1a65"
 LIVE_BASE = "3f71452c4619503766eb78ad33b586d388457e8a"
+SUMMARY = re.compile(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out;")
+
+
+def validate_output(output, returncode, required=1):
+    """Return the passed count, rejecting a failed command or an unusable summary."""
+    if returncode != 0:
+        raise ValueError(f"phase command exited with status {returncode}")
+    summaries = SUMMARY.findall(output)
+    if len(summaries) != 1:
+        raise ValueError("phase has no unique required-test summary")
+    status, passed, failed, ignored, measured, filtered = summaries[0]
+    if status != "ok" or int(passed) != required or any(int(n) for n in (failed, ignored, measured, filtered)):
+        raise ValueError("phase has missing, failed, skipped or filtered cases")
+    return int(passed)
 
 
 def main():
@@ -60,10 +75,14 @@ def main():
                                          CARGO_TARGET_DIR=target_dir),
                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 (output / f"{phase}.log").write_text(run.stdout)
-                passed = run.returncode == 0 and "1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out" in run.stdout
-                receipt["phases"].append({"phase": phase, "source_commit": base if cwd == old else receipt["commit"], "exit_status": run.returncode, "passed": passed})
-                if not passed:
-                    raise RuntimeError(f"{phase} failed; inspect {output / (phase + '.log')}")
+                item = {"phase": phase, "source_commit": base if cwd == old else receipt["commit"], "exit_status": run.returncode, "passed": False}
+                receipt["phases"].append(item)
+                try:
+                    item["tests"] = validate_output(run.stdout, run.returncode)
+                    item["passed"] = True
+                except ValueError as error:
+                    item["error"] = str(error)
+                    raise RuntimeError(f"{phase} failed: {error}; inspect {output / (phase + '.log')}") from error
             receipt["passed"] = True
         finally:
             (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
