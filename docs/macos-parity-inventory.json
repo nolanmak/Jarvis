@@ -4134,5 +4134,48 @@
     "test_plan": "Run scripts/cargo-managed.sh test -p augmentagent-cli --test team_coverage_cli and scripts/cargo-managed.sh test -p augmentagent-store --test team_coverage_store on both hosts. Native verification remains unrecorded.",
     "status": "unverified",
     "evidence": null
+  },
+  {
+    "id": "cli:stale-pr-sweep",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "Linux runs augmentagent stale-pr-sweep from an hourly systemd timer; it finishes and merges stale pull requests independently of the auto-ship worker.",
+    "macos_target": "Mac exposes the same command; a launchd schedule is not installed, so it runs by hand only.",
+    "prerequisites": [
+      "Rust CLI",
+      "GitHub CLI",
+      "Reasoner CLI"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Run augmentagent stale-pr-sweep --dry-run true on both hosts; add a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "installer:install-stale-prs.sh",
+    "source": "scripts/install-stale-prs.sh",
+    "linux_baseline": "Linux install-stale-prs.sh installs the hourly augmentagent-stale-prs systemd timer.",
+    "macos_target": "Mac install-stale-prs.sh installs nothing and says so; a launchd equivalent is not implemented.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
+    "test_plan": "Run install-stale-prs.sh against stubbed systemd in a disposable home; implement and verify a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "installer:uninstall-stale-prs.sh",
+    "source": "scripts/uninstall-stale-prs.sh",
+    "linux_baseline": "Linux uninstall-stale-prs.sh removes the augmentagent-stale-prs systemd timer and service.",
+    "macos_target": "Mac uninstall-stale-prs.sh is a no-op because nothing is installed there.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1245",
+    "test_plan": "Run uninstall-stale-prs.sh against stubbed systemd in a disposable home; check the units are removed and unrelated services are untouched.",
+    "status": "gap",
+    "evidence": null
   }
 ]
