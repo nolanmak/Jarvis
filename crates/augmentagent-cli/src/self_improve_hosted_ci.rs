@@ -247,7 +247,8 @@ async fn observe_with(
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
     let private = tempfile::tempdir()?;
-    let request = serde_json::json!({"gh":gh,"repository":repository,"pr":pr,"head":head,
+    let request = serde_json::json!({"gh":gh,"repository":repository,
+        "aliases":repository_identity::repository_aliases(repository),"pr":pr,"head":head,
         "cache":immutable_snapshot(),
         "contract":serde_json::from_str::<Value>(CONTRACT)?,
         "policy_files":{"scripts/ci-contract.py":format!("{:x}",Sha256::digest(RUNNER)),

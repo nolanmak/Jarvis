@@ -4,7 +4,7 @@ name: Platform (Linux + macOS)
 # builds and tests the host-dependent surface on both so neither side can
 # silently regress: service/status/logs/installers/doctor probes, the
 # process walker, sidecar socket paths, and the updater's restart library.
-# The macOS leg runs in macos.yml (`platform (macos-latest)`): every push to
+# The macOS leg runs in macos.yml (`platform (macos-latest)`): batched on
 # main, nightly, on demand, and PRs touching macOS-sensitive paths.
 
 on:

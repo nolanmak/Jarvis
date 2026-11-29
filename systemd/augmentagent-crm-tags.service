@@ -14,5 +14,6 @@ Type=oneshot
 WorkingDirectory=%h/AugmentAgent
 ExecStart=%h/AugmentAgent/target/release/augmentagent --wiki-dir %h/AugmentAgent/wiki crm tags --apply --limit 25
 Environment=AUGMENTAGENT_DB=%h/AugmentAgent/data.db
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 StandardOutput=append:%h/.local/state/augmentagent/crm-tags.log
 StandardError=append:%h/.local/state/augmentagent/crm-tags.log

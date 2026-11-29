@@ -119,9 +119,10 @@ pub(super) async fn pass_with(path: &Path, repository: &str, now: i64, caps: Cap
         if !issues.is_open(number) {
             continue; // the closed-target sweep retires it
         }
-        // A manually routed issue is a person's; its paid claims are already
-        // refused, and the terminal routing check would refuse the comment.
-        if issues.get(number).is_some_and(|row| has_label(row, MANUAL_ENGINEERING_LABEL)) {
+        // A manually routed issue is a person's and a CI agent issue is that
+        // agent's; their paid claims are already refused, and the terminal
+        // routing check would refuse the comment.
+        if issues.get(number).is_some_and(|row| agent_claims::routed_away(row).is_some()) {
             continue;
         }
         let give_up = store.decide_give_up(&workflow, &reason, issues.request(number).as_deref(), now)?;
