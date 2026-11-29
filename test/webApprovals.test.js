@@ -203,3 +203,61 @@ test("card subjects: email keeps its subject, a chat compose hides its first dra
   );
   assert.equal(cardSubject({ platform: "whatsapp", subject: "" }), null);
 });
+
+test("a card created in a web turn shows under that turn with a link to the rail", async (t) => {
+  const db = getDb();
+  const now = Date.now();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS web_threads(id TEXT PRIMARY KEY, title TEXT NOT NULL,
+      title_set INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, changed_at INTEGER NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS web_chat_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+      created_at INTEGER NOT NULL, UNIQUE(turn_id, role));
+    CREATE TABLE IF NOT EXISTS web_turns(turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text_sha256 TEXT NOT NULL,
+      status TEXT NOT NULL, error_code TEXT NULL, error TEXT NULL, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, finished_at INTEGER NULL);`);
+  db.prepare("INSERT INTO web_threads(id,title,created_at,updated_at,changed_at,archived) VALUES (?,?,?,?,?,?)")
+    .run("th-1", "reply to charlotte", now, now, now, 0);
+  db.prepare("INSERT INTO web_turns(turn_id,thread_id,text_sha256,status,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("tu-1", "th-1", "x", "done", now, now);
+  const msg = db.prepare("INSERT INTO web_chat_messages(thread_id,turn_id,role,text,created_at) VALUES (?,?,?,?,?)");
+  msg.run("th-1", "tu-1", "owner", "reply to charlotte", now);
+  msg.run("th-1", "tu-1", "jarvis", "Drafted it.", now + 1);
+  db.prepare("INSERT INTO emails(messageId,threadId,fromEmail,subject,firstSeenAt,platform,kind) VALUES (?,?,?,?,?,?,?)")
+    .run("ic-1", "imessage:+15555550100", "Synthetic Jane <+15555550100>", "hi", now, "imessage", "compose");
+  db.prepare(`INSERT INTO actions(id,messageId,threadId,fromEmail,subject,draftBody,status,createdAt,updatedAt)
+              VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run("a-web", "ic-1", "imessage:+15555550100", "Synthetic Jane <+15555550100>", "hi", "Hi Jane", "superseded", now, now);
+  db.prepare("INSERT INTO action_origins(action_id,session,created_at) VALUES (?,?,?)").run("a-web", "web:th-1:tu-1", now);
+  const call = await startApp(t);
+  const html = (await call("GET", "/web/threads/th-1/log")).html;
+  assert.match(html, /data-approval-id="a-web"/);
+  assert.match(html, /Draft to Synthetic Jane/);
+  assert.match(html, /Replaced by a newer draft/);
+  assert.ok(!html.includes('data-action="open-approval" data-id="a-web"'), "a resolved card has no open link");
+  db.prepare("UPDATE actions SET status='pending' WHERE id='a-web'").run();
+  const open = (await call("GET", "/web/threads/th-1/log")).html;
+  assert.match(open, /data-action="open-approval" data-id="a-web"[^>]*>Open in approvals</);
+  db.prepare("UPDATE actions SET status='superseded' WHERE id='a-web'").run();
+});
+
+test("an approval's conversation lists its thread oldest first and marks the owner", async (t) => {
+  const db = getDb();
+  const email = db.prepare("INSERT INTO emails(messageId,threadId,fromEmail,subject,body,receivedAt,firstSeenAt,platform,kind) VALUES (?,?,?,?,?,?,?,?,?)");
+  email.run("cv-1", "imessage:+15555550111", "+15555550111", "x", "how was thanksgiving?", "2026-11-27T10:00:00-05:00", 1, "imessage", "dm");
+  email.run("cv-2", "imessage:+15555550111", "me", "x", "great, <hosted> 12 people", "2026-11-27T11:00:00-05:00", 2, "imessage", "dm");
+  email.run("cv-3", "imessage:+15555550111", "+15555550111", "x", "wow nice", "2026-11-27T12:00:00-05:00", 3, "imessage", "dm");
+  db.prepare(`INSERT INTO actions(id,messageId,threadId,fromEmail,subject,draftBody,status,createdAt,updatedAt)
+              VALUES (?,?,?,?,?,?,?,?,?)`)
+    .run("a-cv", "cv-3", "imessage:+15555550111", "+15555550111", "x", "thanks!", "superseded", 1, 1);
+  const call = await startApp(t);
+  const res = await call("GET", "/web/approvals/a-cv/conversation");
+  assert.equal(res.status, 200);
+  const order = ["how was thanksgiving?", "great, &lt;hosted&gt; 12 people", "wow nice"].map((s) => res.html.indexOf(s));
+  assert.ok(order.every((i) => i >= 0) && order[0] < order[1] && order[1] < order[2], "oldest first, escaped");
+  assert.match(res.html, /j-convo-msg is-mine[\s\S]*?You/);
+  const missing = await call("GET", "/web/approvals/nope/conversation");
+  assert.notEqual(missing.status, 200);
+});

@@ -12095,6 +12095,13 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        // Dashboard approval links: a card created during a web turn records
+        // which turn made it (`action_origins`), so the session shows it with
+        // a link to the approvals rail. Only web turns carry it.
+        if ctx.session_id.starts_with("web:") {
+            opts.env.push(("AUGMENTAGENT_ORIGIN_SESSION".into(), ctx.session_id.clone()));
+        }
+
         // #1288 — per-turn environment from the surface running this turn
         // (Slack's inbound file directory, which the scope guard and the
         // Codex bridge grant read-only). Empty for Discord turns.

@@ -2317,6 +2317,23 @@ impl Store {
             [],
         )?;
 
+        // Dashboard approval links: which web chat turn created a card, so the
+        // session shows it with a link to the approvals rail. Written by the
+        // card-creating process when it runs inside a web turn
+        // (`AUGMENTAGENT_ORIGIN_SESSION=web:<thread>:<turn>`).
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS action_origins (\
+                 action_id  TEXT PRIMARY KEY,\
+                 session    TEXT NOT NULL,\
+                 created_at INTEGER NOT NULL\
+             )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_action_origins_session ON action_origins(session)",
+            [],
+        )?;
+
         // #2608 — threads whose bundle exporter says the source store is
         // missing messages it counted (disappearing-message chats). Replaced
         // wholesale per platform on every poll, so a chat that catches up
@@ -3563,6 +3580,7 @@ impl Store {
                 nz(bcc),
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -3635,6 +3653,7 @@ impl Store {
                 trace_json_param,
             ],
         )?;
+        record_action_origin(&tx, &id, now)?;
         crate::triage_calibration::attach(&tx,&id,message_id)?;
         tx.commit()?;
         Ok(id)
@@ -4994,6 +5013,7 @@ impl Store {
         tx.execute("INSERT INTO actions(id,messageId,threadId,fromEmail,subject,originalBody,draftBody,status,createdAt,updatedAt,nudgeCount,nextNudgeAtMs)
             VALUES(?1,?2,?3,?4,?5,NULL,?6,'pending',?7,?7,1,?7+60000)",
             params![id,email.message_id,thread,email.from,email.subject,redact::mask(body).as_ref(),now])?;
+        record_action_origin(&tx, &id, now)?;
         tx.commit()?;
         Ok((id,superseded))
     }
@@ -13629,3 +13649,25 @@ fn close_discord_turn_interrupted(
     )?;
     Ok(true)
 }
+
+/// The web chat turn this process is running for, when a dashboard turn
+/// spawned it: `web:<thread>:<turn>`. Anything else is ignored.
+pub fn origin_session_from_env() -> Option<String> {
+    std::env::var("AUGMENTAGENT_ORIGIN_SESSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.starts_with("web:") && v.len() <= 200 && v.split(':').count() == 3)
+}
+
+/// Link a newly created card to the web turn that created it, in the same
+/// transaction as the insert. A no-op outside a web turn.
+fn record_action_origin(conn: &rusqlite::Connection, action_id: &str, now: i64) -> rusqlite::Result<()> {
+    if let Some(session) = origin_session_from_env() {
+        conn.execute(
+            "INSERT OR IGNORE INTO action_origins (action_id, session, created_at) VALUES (?1, ?2, ?3)",
+            params![action_id, session, now],
+        )?;
+    }
+    Ok(())
+}
+

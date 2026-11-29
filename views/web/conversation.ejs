@@ -1,0 +1,10 @@
+<div class="j-convo-log" role="log" aria-label="Conversation">
+<% if (locals.truncated) { %><p class="j-convo-more">Earlier messages not shown.</p><% } %>
+<% if (!messages.length) { %><p class="j-convo-empty">No earlier messages in this conversation.</p><% } %>
+<% messages.forEach((m) => { %>
+  <div class="j-convo-msg<%= m.mine ? ' is-mine' : '' %>">
+    <div class="j-convo-meta"><span class="j-convo-from"><%= m.mine ? 'You' : m.from %></span><% if (m.at) { %> <time datetime="<%= new Date(m.at).toISOString() %>"><%= new Date(m.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) %></time><% } %></div>
+    <div class="j-convo-body"><%- renderPlainText(m.body) %></div>
+  </div>
+<% }) %>
+</div>

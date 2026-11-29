@@ -13,7 +13,9 @@
     <% if (fresh) { %><p class="j-card-fresh" role="status">Revised just now</p><% } %>
     <% if (subject) { %><p class="j-card-subject"><%= subject %></p><% } %>
     <% if (a.draftBody) { %><div class="j-card-preview" data-action="expand"><%- renderPlainText(stripDraftAnnotations(a.draftBody)) %></div><% } %>
+    <div class="j-convo" id="convo-<%= a.id %>" hidden></div>
     <div class="j-card-actions">
+      <button type="button" class="j-btn-text j-btn-link" data-action="conversation" hx-get="/web/approvals/<%= id %>/conversation" hx-target="#convo-<%= a.id %>" hx-swap="innerHTML" hx-trigger="load-convo">Conversation</button>
       <button type="submit" name="verb" value="approve" class="j-btn-text j-btn-solid" data-busy-label="Sending…">Approve</button>
       <button type="submit" name="verb" value="skip" class="j-btn-text" data-busy-label="Skipping…">Skip</button>
       <button type="button" class="j-btn-text" data-action="revise">Revise</button>

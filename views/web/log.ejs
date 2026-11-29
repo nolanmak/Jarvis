@@ -24,6 +24,14 @@
     </div>
   </div>
   <% } %>
+  <% ((locals.approvalsByTurn && approvalsByTurn.get(r.turnId)) || []).forEach((ap) => { const open = ap.status === 'pending' || ap.status === 'dry_run'; %>
+  <div class="j-approval-link" data-approval-id="<%= ap.id %>">
+    <span class="j-tag"><%= platformLabel(ap.platform) %></span>
+    <span class="j-approval-link-to">Draft to <%= ap.recipient || 'contact' %></span>
+    <span class="j-approval-link-status<%= open ? ' is-open' : '' %>"><%= approvalStatusLabel(ap.status) %></span>
+    <% if (open) { %><button type="button" class="j-chip" data-action="open-approval" data-id="<%= ap.id %>">Open in approvals</button><% } %>
+  </div>
+  <% }) %>
   <% if (r.turn) { %>
   <div class="j-turn" data-status="<%= r.turn.status %>">
     <span class="j-mark j-avatar" aria-hidden="true">J</span>
