@@ -28,6 +28,23 @@ impl Poster for FakeDiscord {
     }
 }
 
+#[derive(Default)]
+struct FakeWeb {
+    posts: Mutex<Vec<(String, String)>>,
+    fail: bool,
+}
+
+#[async_trait]
+impl WebPoster for FakeWeb {
+    async fn post(&self, thread: &str, text: &str) -> Result<()> {
+        if self.fail {
+            anyhow::bail!("synthetic web store failure");
+        }
+        self.posts.lock().unwrap().push((thread.to_string(), text.to_string()));
+        Ok(())
+    }
+}
+
 fn target() -> Target {
     Target {
         default: 10,
@@ -43,6 +60,7 @@ fn start_body(url: Option<&str>) -> serde_json::Value {
 struct Running {
     port: u16,
     discord: Arc<FakeDiscord>,
+    web: Arc<FakeWeb>,
     route: PathBuf,
     _dir: tempfile::TempDir,
     shutdown: CancellationToken,
@@ -55,23 +73,30 @@ impl Drop for Running {
 }
 
 async fn running(discord: FakeDiscord) -> Running {
+    running_with_web(discord, FakeWeb::default()).await
+}
+
+async fn running_with_web(discord: FakeDiscord, web: FakeWeb) -> Running {
     let dir = tempfile::tempdir().unwrap();
     let route = dir.path().join("tabagent-handoff-route.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let discord = Arc::new(discord);
+    let web = Arc::new(web);
     let hook = Arc::new(Webhook {
         secret: SECRET.into(),
         port,
         target: target(),
         route: Some(route.clone()),
         poster: discord.clone(),
+        web: Some(web.clone()),
     });
     let shutdown = CancellationToken::new();
     tokio::spawn(serve(listener, hook, shutdown.clone()));
     Running {
         port,
         discord,
+        web,
         route,
         _dir: dir,
         shutdown,
@@ -217,7 +242,7 @@ fn stale_or_malformed_routes_are_ignored_and_consumed() {
     let path = dir.path().join("route.json");
     write_route(&path, 11).unwrap();
     let written = now_ms();
-    assert_eq!(take_route(&path, written + 1000), Some(11));
+    assert_eq!(take_route(&path, written + 1000), Some(Route::Discord(11)));
     write_route(&path, 11).unwrap();
     assert_eq!(take_route(&path, written + ROUTE_FRESH_MS + 60_000), None);
     assert!(!path.exists());
@@ -277,6 +302,101 @@ fn secret_is_created_private_once_and_reused() {
         webhook_url(47625, &first),
         format!("http://127.0.0.1:47625/tabagent/handoff/{first}")
     );
+}
+
+#[tokio::test]
+async fn a_web_route_posts_the_link_into_that_web_thread_not_discord() {
+    let hook = running(FakeDiscord::default()).await;
+    let path = format!("{PATH_PREFIX}{SECRET}");
+    let thread = "0190c0de-0000-7000-8000-000000000001";
+    write_web_route(&hook.route, thread).unwrap();
+    assert_eq!(
+        std::fs::metadata(&hook.route).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        send(hook.port, &path, None, &start_body(Some(LINK))).await,
+        204
+    );
+    assert!(hook.discord.posts.lock().unwrap().is_empty(), "web origin never posts to Discord");
+    let posts = hook.web.posts.lock().unwrap().clone();
+    assert_eq!(posts.len(), 1);
+    let (posted_thread, text) = &posts[0];
+    assert_eq!(posted_thread, thread);
+    assert!(text.contains(&format!("[Take over in browser]({LINK})")), "{text}");
+    assert!(text.contains("https://accounts.example.com") && text.contains("Verify your ID"), "{text}");
+    assert!(text.contains("expires 3:30 PM PT"), "{text}");
+    assert!(!text.contains("TabAgent"), "no outside product names in the dashboard: {text}");
+    assert!(!hook.route.exists(), "a route is used once");
+
+    // A Discord route right after is unchanged.
+    write_route(&hook.route, 11).unwrap();
+    assert_eq!(
+        send(hook.port, &path, None, &start_body(Some(LINK))).await,
+        204
+    );
+    assert_eq!(hook.discord.posts.lock().unwrap().clone()[0].0, 11);
+    assert_eq!(hook.web.posts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_web_post_falls_back_to_the_owner_discord_channel() {
+    let hook = running_with_web(
+        FakeDiscord::default(),
+        FakeWeb {
+            fail: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let path = format!("{PATH_PREFIX}{SECRET}");
+    write_web_route(&hook.route, "0190c0de-0000-7000-8000-000000000001").unwrap();
+    assert_eq!(
+        send(hook.port, &path, None, &start_body(Some(LINK))).await,
+        204
+    );
+    let posts = hook.discord.posts.lock().unwrap().clone();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].0, 10, "fallback is the owner's default channel");
+}
+
+#[test]
+fn web_routes_carry_only_a_plain_thread_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("route.json");
+    let thread = "0190c0de-0000-7000-8000-000000000001";
+    write_web_route(&path, thread).unwrap();
+    assert_eq!(take_route(&path, now_ms()), Some(Route::Web(thread.into())));
+    for bad in ["", "../etc", "a b", &"x".repeat(200)] {
+        assert!(write_web_route(&path, bad).is_err(), "{bad:?}");
+        std::fs::write(
+            &path,
+            json!({"webThread": bad, "atMs": now_ms()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(take_route(&path, now_ms()), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn web_message_keeps_the_link_clickable_and_the_fields_inert() {
+    let start = Start {
+        event: "handoff.start".into(),
+        origin: "https://accounts.example.com".into(),
+        reason: "see [this](https://evil.example) `now`".into(),
+        url: Some("https://100.101.102.103/handoff/h1?t=a(b)c".into()),
+        expires_at: None,
+    };
+    let text = web_message(&start);
+    assert!(
+        text.contains("[Take over in browser](https://100.101.102.103/handoff/h1?t=a%28b%29c)"),
+        "{text}"
+    );
+    // The reason sits in a code span, so its markdown never renders.
+    assert!(text.contains("`see [this](https://evil.example) now`"), "{text}");
+    let local = web_message(&Start { url: None, ..start });
+    assert!(!local.contains("Take over in browser"), "{local}");
+    assert!(local.contains("press Done"), "{local}");
 }
 
 #[test]

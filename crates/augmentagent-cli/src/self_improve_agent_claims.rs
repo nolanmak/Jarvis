@@ -4,6 +4,9 @@
 //! convention, and autoship follows it in both directions:
 //!
 //! - `ci-agent` / `ci-agent-fixing` belong to CI-Agent. Autoship never takes them.
+//!   That covers its pull requests too: one that carries the label, sits on a
+//!   `ci-agent/` head branch or closes such an issue is never adopted, resumed
+//!   or swept. [`routed_away`] is the one check for this and `autoship-manual`.
 //! - `qa-agent` issues are QA-Agent's. Autoship takes one only when it also
 //!   carries the explicit opt-in label `autoship`.
 //! - An issue assigned to anyone but the autoship account is taken.
@@ -27,6 +30,8 @@ const WORKING_LABEL_DESCRIPTION: &str = "Autoship is working on this issue";
 /// The explicit opt-in that lets autoship take a QA-Agent issue.
 pub(super) const OPT_IN_LABEL: &str = "autoship";
 const CI_AGENT_LABELS: &[&str] = &["ci-agent", "ci-agent-fixing"];
+/// Head branches CI-Agent pushes its own fixes to.
+const CI_AGENT_BRANCH_PREFIX: &str = "ci-agent/";
 const QA_AGENT_LABEL: &str = "qa-agent";
 /// Same-repository head branches autoship creates itself.
 const AUTOSHIP_BRANCH_PREFIXES: &[&str] =
@@ -47,9 +52,31 @@ fn labelled(row: &serde_json::Value, label: &str) -> bool {
         })
 }
 
+/// Why automatic routing leaves an issue or PR alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoutedAway {
+    /// `autoship-manual`: a person's work. The stale PR sweep may hand it back.
+    Manual,
+    /// CI-Agent's own issue or PR. Nothing in autoship hands it over.
+    CiAgent,
+}
+
+/// Is this issue or PR row routed away from autoship, and why? A PR row is
+/// CI-Agent's by its head branch (`headRefName`) as well, so taking the label
+/// off its PR does not hand the PR over. CI-Agent wins over manual.
+pub(super) fn routed_away(row: &serde_json::Value) -> Option<RoutedAway> {
+    let branch = row.get("headRefName").and_then(serde_json::Value::as_str);
+    if CI_AGENT_LABELS.iter().any(|label| labelled(row, label))
+        || branch.is_some_and(|branch| branch.starts_with(CI_AGENT_BRANCH_PREFIX))
+    {
+        return Some(RoutedAway::CiAgent);
+    }
+    labelled(row, MANUAL_ENGINEERING_LABEL).then_some(RoutedAway::Manual)
+}
+
 /// Why another agent's label keeps autoship off this issue row, if it does.
 pub(super) fn label_skip(row: &serde_json::Value) -> Option<&'static str> {
-    if CI_AGENT_LABELS.iter().any(|label| labelled(row, label)) {
+    if routed_away(row) == Some(RoutedAway::CiAgent) {
         return Some("skip: CI-Agent owns this issue (ci-agent label)");
     }
     if labelled(row, QA_AGENT_LABEL) && !labelled(row, OPT_IN_LABEL) {
@@ -238,7 +265,10 @@ pub(super) async fn claimed_by_pr(
 static AUTOSHIP_LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The GitHub account autoship acts as (the `gh` login), cached once known.
-/// `None` when it cannot be read; callers then treat every assignee as foreign.
+/// The one lookup of the controller identity: every caller shares it, so
+/// `gh api user` runs at most once per process after a success. A failure is
+/// not cached. `None` when it cannot be read; claim callers then treat every
+/// assignee as foreign.
 pub(super) async fn autoship_login(root: &Path) -> Option<String> {
     if let Some(login) = AUTOSHIP_LOGIN.get() {
         return Some(login.clone());

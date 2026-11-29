@@ -1,6 +1,7 @@
 // Jarvis Dashboard browser glue (spec D9, D12, §5.4). Everything else is
 // server-rendered HTML driven by htmx attributes. This file only handles
-// shortcuts, pane switching, turn_id minting, SSE filtering and reloads.
+// shortcuts, pane switching, turn_id minting, SSE filtering, reloads and
+// mounting the browser replay player.
 (function () {
   "use strict";
   var body = document.body;
@@ -67,6 +68,19 @@
   }
   if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
   fit();
+
+  // Message times: the server renders its own zone as a fallback; show the
+  // viewer's local time instead, with the full date and time on hover.
+  function localTimes() {
+    document.querySelectorAll("time.j-msg-time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      t.setAttribute("title", d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    });
+  }
+  localTimes();
+  body.addEventListener("htmx:afterSwap", localTimes);
 
   // Panes (phones): one at a time; hidden panes are inert but stay mounted.
   function showPane(name) {
@@ -164,6 +178,48 @@
     if (e.detail.target.id === "log" && stick) scrollToEnd();
   });
 
+  // Browser replay (#2845). A log refresh keeps only settled replay slots
+  // (data-final; the slots in log.ejs are hx-preserve), so an open player
+  // survives and the other slots load again.
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log") return;
+    document.querySelectorAll(".j-replay-slot:not([data-final])").forEach(function (s) { s.removeAttribute("id"); });
+  });
+  // The player mounts when a replay is first opened.
+  function mountReplay(d) {
+    if (d.replayPlayer) return d.replayPlayer;
+    var el = d.querySelector("[data-replay-player]");
+    var data = null;
+    try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
+    if (!el || !data || !window.TabAgentReplay) {
+      if (el) el.textContent = "The replay player is not available.";
+      return (d.replayPlayer = Promise.resolve(null));
+    }
+    var base = d.dataset.replayBase;
+    d.replayPlayer = window.TabAgentReplay.mount(el, {
+      manifest: data.manifest,
+      steps: data.steps,
+      frameUrl: function (name) { return base + name.slice("frames/".length); },
+    }).catch(function () { return null; });
+    return d.replayPlayer;
+  }
+  document.addEventListener("toggle", function (e) {
+    var d = e.target;
+    if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
+  }, true);
+  function seekReplay(el) {
+    var d = el.closest("details.j-replay");
+    var index = Number(el.dataset.index);
+    d.open = true;
+    mountReplay(d).then(function (player) {
+      if (!player) return;
+      player.pause();
+      player.seek(index);
+      var view = d.querySelector("[data-replay-player]");
+      if (view.scrollIntoView) view.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }
+
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
     if (composer && e.detail.elt === composer) {
@@ -187,14 +243,53 @@
     if (dialog && e.detail.successful) dialog.close();
   });
 
+  // The header (refreshed out of band after an auto-title or rename) carries
+  // the current title; the tab title and the rename box follow it.
+  function syncTitle() {
+    var header = document.getElementById("thread-header");
+    var title = header && header.dataset.title;
+    if (!title) return;
+    document.title = title + " \u00b7 Jarvis";
+    var dialog = document.getElementById("rename-dialog");
+    var input = document.getElementById("rename-title");
+    if (input && !(dialog && dialog.open)) input.value = title;
+  }
+  body.addEventListener("htmx:afterSwap", syncTitle);
+  body.addEventListener("htmx:oobAfterSwap", syncTitle);
+
   // Approvals: the 20 s refetch waits while a card is being worked on, a failed
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
+  });
+  // A revise redraft takes several seconds: show which button is working so
+  // the card does not look frozen, and restore it if the request fails.
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    var card = e.detail.elt;
+    if (!card.classList || !card.classList.contains("j-card")) return;
+    var ev = e.detail.requestConfig && e.detail.requestConfig.triggeringEvent;
+    var btn = ev && ev.submitter;
+    card.classList.add("is-busy");
+    if (btn && btn.dataset.busyLabel) {
+      btn.dataset.idleLabel = btn.textContent;
+      btn.textContent = btn.dataset.busyLabel;
+    }
   });
   body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+    // Schedule chips sit inside the card, so find the card from the element.
+    var card = e.detail.elt.closest && e.detail.elt.closest(".j-card");
+    if (!card) return;
+    card.classList.remove("is-busy");
+    card.querySelectorAll("[data-idle-label]").forEach(function (b) {
+      b.textContent = b.dataset.idleLabel;
+      delete b.dataset.idleLabel;
+    });
+    if (!e.detail.successful) refresh("#approvals");
+  });
+  body.addEventListener("htmx:afterSwap", function (e) {
+    var fresh = e.detail.target && e.detail.target.querySelector && e.detail.target.querySelector(".j-card.is-fresh");
+    if (fresh) fresh.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
   // The count badges and the thread header are swapped in by htmx; keep the
   // header toggle's badge and aria-expanded in step.
@@ -297,10 +392,19 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
+      case "replay-seek": return seekReplay(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
+        el.closest("form").querySelector(".j-schedule").hidden = true;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "schedule": {
+        // No autofocus: on a phone the presets are the point, not the keyboard.
+        var picker = el.closest("form").querySelector(".j-schedule");
+        el.closest("form").querySelector(".j-revise").hidden = true;
+        picker.hidden = !picker.hidden;
         return;
       }
       case "copy": {
@@ -317,6 +421,12 @@
     if (e.key === "Escape" && drawer.matches && railVisible() && !document.querySelector("dialog[open]")) {
       setRail("closed");
       if (headerToggle()) headerToggle().focus();
+      return;
+    }
+    // Enter in the custom send time schedules; the form's default button is Approve.
+    if (e.key === "Enter" && e.target.name === "when_text") {
+      e.preventDefault();
+      e.target.closest(".j-schedule").querySelector('button[value="schedule"]').click();
       return;
     }
     var mod = e.metaKey || e.ctrlKey;

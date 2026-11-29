@@ -45,7 +45,7 @@ export function logRows(log: ThreadLog): LogRow[] {
   return [...rows.values()];
 }
 
-/** "9:41 AM" in the server's local time. */
+/** "9:41 AM" in the server's local time; the fallback until web.js shows the viewer's time. */
 export function clockTime(ms: number): string {
   return new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 }

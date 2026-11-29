@@ -70,6 +70,9 @@ def _check_path(path, what):
 class AgentCli:
     """Runs `augmentagent imessage …` on the agent host."""
 
+    # The CLI command group; the WhatsApp sender reuses this transport.
+    GROUP = "imessage"
+
     def __init__(self, agent_dir, binary="target/release/augmentagent", remote=None,
                  runner=subprocess.run, timeout=60):
         _check_path(agent_dir, "agent directory")
@@ -87,10 +90,10 @@ class AgentCli:
         if self.remote is None:
             binary = self.binary if self.binary.startswith("/") else \
                 f"{self.agent_dir}/{self.binary}"
-            return [binary, "imessage", *args], self.agent_dir
+            return [binary, self.GROUP, *args], self.agent_dir
         binary = self.binary if self.binary.startswith("/") else f"./{self.binary}"
         remote_cmd = f"cd {shlex.quote(self.agent_dir)} && " + " ".join(
-            shlex.quote(a) for a in [binary, "imessage", *args])
+            shlex.quote(a) for a in [binary, self.GROUP, *args])
         control = str(Path.home() / ".ssh" / "aa-imessage-%C")
         return [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
