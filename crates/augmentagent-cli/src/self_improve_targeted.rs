@@ -170,7 +170,7 @@ pub(crate) async fn published_pr_head(repo: &Path, repository: &str, pr: u64) ->
     let value:serde_json::Value=serde_json::from_str(&raw)?;
     let head=value["headRefOid"].as_str().context("published head missing")?;
     anyhow::ensure!(value["number"].as_u64()==Some(pr)
-        && value["url"].as_str().is_some_and(|url|url.eq_ignore_ascii_case(&format!("https://github.com/{repository}/pull/{pr}")))
+        && value["url"].as_str().is_some_and(|url|repository_identity::same_repository_url(url,repository,"pull",pr))
         && matches!(head.len(),40|64) && head.bytes().all(|b|b.is_ascii_hexdigit()),"published PR identity differs");
     Ok(head.to_ascii_lowercase())
 }
@@ -282,8 +282,8 @@ async fn target_lifecycle(repo: &Path, repository: &str, target: Target) -> Resu
             anyhow::ensure!(
                 value["number"].as_u64() == Some(number)
                     && value.get("pull_request").is_none_or(|v| v.is_null())
-                    && value["html_url"].as_str().is_some_and(|url| url
-                        .eq_ignore_ascii_case(&format!("https://github.com/{repository}/issues/{number}"))),
+                    && value["html_url"].as_str().is_some_and(|url|
+                        repository_identity::same_repository_url(url, repository, "issues", number)),
                 "issue repository/target identity differs"
             );
             match value["state"].as_str() {
@@ -298,8 +298,8 @@ async fn target_lifecycle(repo: &Path, repository: &str, target: Target) -> Resu
             let value: serde_json::Value = serde_json::from_str(&raw)?;
             anyhow::ensure!(
                 value["number"].as_u64() == Some(number)
-                    && value["url"].as_str().is_some_and(|url| url
-                        .eq_ignore_ascii_case(&format!("https://github.com/{repository}/pull/{number}"))),
+                    && value["url"].as_str().is_some_and(|url|
+                        repository_identity::same_repository_url(url, repository, "pull", number)),
                 "PR repository/target identity differs"
             );
             match value["state"].as_str() {

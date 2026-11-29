@@ -178,6 +178,53 @@ class EvidenceTests(unittest.TestCase):
   for compare in [{'status':'diverged','ahead_by':1,'behind_by':1},{'status':'behind','ahead_by':0,'behind_by':3}]:
    self.compare=compare;self.calls=[]
    with self.assertRaisesRegex(ValueError,'main source moved'):self.evaluate()
+ def test_main_ancestry_between_exact_commits_is_read_once(self):
+  # #2909: whether one exact commit is a first-parent ancestor of another
+  # never changes, so the comparison is made once per (commit, main tip).
+  self.request.update(pr=None,head=self.head)
+  self.runs[0].update(event='push',head_branch='main')
+  self.main_tip='d'*40;self.compare={'status':'ahead','ahead_by':2,'behind_by':0}
+  cache=hosted.Cache({})
+  self.assertEqual(self.evaluate(cache)['state'],'passed')
+  self.assertEqual(sum('/compare/' in c for c in self.calls),1,self.calls)
+  known=dict(cache.updates);self.calls=[]
+  self.assertEqual(self.evaluate(hosted.Cache(known))['state'],'passed')
+  self.assertFalse([c for c in self.calls if '/compare/' in c],self.calls)
+  # The tip is still read fresh, and a moved tip is compared again.
+  self.assertEqual(sum(c.endswith('/branches/main') for c in self.calls),2)
+  self.main_tip='e'*40;self.calls=[]
+  self.evaluate(hosted.Cache(known))
+  self.assertEqual(sum('/compare/' in c for c in self.calls),1,self.calls)
+  # A commit that is not on main is never remembered as one.
+  self.compare={'status':'diverged','ahead_by':1,'behind_by':1};self.main_tip='f'*40
+  refused=hosted.Cache({})
+  with self.assertRaisesRegex(ValueError,'main source moved'):self.evaluate(refused)
+  self.assertFalse([k for k in refused.updates if k.startswith('onmain:')])
+ def test_pending_main_commit_costs_a_bounded_number_of_reads_per_observation(self):
+  # #2909: observing the same pending main commit again re-reads only what
+  # can change: main's tip (before and after), its runs and their jobs.
+  self.request.update(pr=None,head=self.head)
+  self.runs[0].update(event='push',head_branch='main');self.jobs[0]['status']='in_progress'
+  self.main_tip='d'*40;self.compare={'status':'ahead','ahead_by':2,'behind_by':0}
+  known={};counts=[]
+  for _ in range(6):
+   self.calls=[];cache=hosted.Cache(known)
+   self.assertEqual(self.evaluate(cache)['state'],'pending')
+   known.update(cache.updates);counts.append(len(self.calls))
+  self.assertTrue(all(count<=4 for count in counts[1:]),counts)
+ def test_evidence_reports_whether_a_run_can_still_change(self):
+  # #2909: the controller re-polls a commit only while a run is unfinished.
+  self.request.update(pr=None,head=self.head)
+  self.runs[0].update(event='push',head_branch='main')
+  self.assertIs(self.evaluate()['active'],True)
+  self.runs[0]['status']='completed'
+  self.assertIs(self.evaluate()['active'],False)
+  self.jobs[0]['conclusion']='cancelled'
+  cancelled=self.evaluate()
+  self.assertEqual((cancelled['state'],cancelled['active']),('pending',False))
+  self.runs=[]
+  absent=self.evaluate()
+  self.assertEqual((absent['state'],absent['active']),('pending',False))
  def test_main_path_filtered_workflow_can_be_absent(self):
   self.request.update(pr=None,head=self.head)
   self.runs[0].update(event='push',head_branch='main')
