@@ -29,6 +29,17 @@ async fn read(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(out)
 }
 
+/// A moved repository may be named by its current GitHub name or by any
+/// operator alias; command state stays keyed by the canonical name, the same
+/// identity the worker resolves from the checkout. Unaliased names pass
+/// through unchanged, so a foreign repository is still refused by
+/// authorization.
+pub(crate) fn canonical_request(request: &Request) -> Result<Request> {
+    let mut request = request.normalized()?;
+    request.repository = repository_identity::canonical_name(&request.repository)?;
+    Ok(request)
+}
+
 async fn authorized_repository(repo: &Path, request: &Request) -> Result<String> {
     let request = request.normalized()?;
     authorized_repository_name(repo,&request.repository).await
@@ -43,7 +54,7 @@ async fn authorized_repository_name(repo:&Path,requested:&str)->Result<String> {
     .await
     .context("repository identity lookup timed out")??;
     anyhow::ensure!(
-        repository.eq_ignore_ascii_case(&requested),
+        repository_identity::same_repository(&requested, &repository),
         "requested repository differs from checkout"
     );
     let permission = read(
@@ -186,6 +197,9 @@ pub(super) async fn resolve_for_recovery(repo:&Path,request:&Request)->Result<Re
 async fn resolve_mode(repo: &Path, request: &Request,recovery:bool) -> Result<Resolved> {
     let request = request.normalized()?;
     let repository = authorized_repository(repo, &request).await?;
+    // After a transfer GitHub reports the current name; requests address it
+    // and identity checks accept any alias of the canonical repository.
+    let api = gh_budget::api_repository(&repository);
     let mut allowed = trusted_authors(repo).await;
     if let Some(owner) = repository.split('/').next() {
         allowed.push(owner.into());
@@ -196,7 +210,7 @@ async fn resolve_mode(repo: &Path, request: &Request,recovery:bool) -> Result<Re
                 repo,
                 &[
                     "api",
-                    &format!("repos/{}/issues/{number}", request.repository),
+                    &format!("repos/{api}/issues/{number}"),
                 ],
             )
             .await?;
@@ -205,12 +219,8 @@ async fn resolve_mode(repo: &Path, request: &Request,recovery:bool) -> Result<Re
                 value["number"].as_u64() == Some(number)
                     && value["state"] == "open"
                     && value.get("pull_request").is_none_or(|v| v.is_null())
-                    && value["html_url"]
-                        .as_str()
-                        .is_some_and(|url| url.eq_ignore_ascii_case(&format!(
-                            "https://github.com/{}/issues/{number}",
-                            request.repository
-                        ))),
+                    && value["html_url"].as_str().is_some_and(|url|
+                        repository_identity::same_repository_url(url, &repository, "issues", number)),
                 "issue is closed or its repository/target identity differs"
             );
             let author = value["user"]["login"].as_str().unwrap_or("");
@@ -237,22 +247,18 @@ async fn resolve_mode(repo: &Path, request: &Request,recovery:bool) -> Result<Re
             }))
         }
         Target::Pr(number) => {
-            let raw=read(repo,&["pr","view",&number.to_string(),"--repo",&request.repository,"--json",
+            let raw=read(repo,&["pr","view",&number.to_string(),"--repo",&api,"--json",
                 "number,state,url,headRefName,headRefOid,baseRefName,isCrossRepository,author,title,body,closingIssuesReferences"]).await?;
             let value: serde_json::Value = serde_json::from_str(&raw)?;
             anyhow::ensure!(
                 value["number"].as_u64() == Some(number)
                     && value["state"] == "OPEN"
-                    && value["url"]
-                        .as_str()
-                        .is_some_and(|url| url.eq_ignore_ascii_case(&format!(
-                            "https://github.com/{}/pull/{number}",
-                            request.repository
-                        ))),
+                    && value["url"].as_str().is_some_and(|url|
+                        repository_identity::same_repository_url(url, &repository, "pull", number)),
                 "PR is closed or its repository/target identity differs"
             );
             let mut candidates =
-                adoption::authorized(&serde_json::json!([value]), &request.repository, &allowed);
+                adoption::authorized(&serde_json::json!([value]), &repository, &allowed);
             let pr = candidates
                 .pop()
                 .context("PR author or source repository is not authorized for autoship")?;
@@ -277,7 +283,8 @@ enum Lifecycle {
 async fn target_lifecycle(repo: &Path, repository: &str, target: Target) -> Result<Lifecycle> {
     match target {
         Target::Issue(number) => {
-            let raw = read(repo, &["api", &format!("repos/{repository}/issues/{number}")]).await?;
+            let api = gh_budget::api_repository(repository);
+            let raw = read(repo, &["api", &format!("repos/{api}/issues/{number}")]).await?;
             let value: serde_json::Value = serde_json::from_str(&raw)?;
             anyhow::ensure!(
                 value["number"].as_u64() == Some(number)
@@ -293,7 +300,8 @@ async fn target_lifecycle(repo: &Path, repository: &str, target: Target) -> Resu
             }
         }
         Target::Pr(number) => {
-            let raw = read(repo, &["pr", "view", &number.to_string(), "--repo", repository,
+            let api = gh_budget::api_repository(repository);
+            let raw = read(repo, &["pr", "view", &number.to_string(), "--repo", &api,
                 "--json", "number,state,url,mergeCommit"]).await?;
             let value: serde_json::Value = serde_json::from_str(&raw)?;
             anyhow::ensure!(
@@ -1179,5 +1187,84 @@ else: raise Exception('unexpected request '+repr(a))
             })
             .await;
         assert_eq!(lane_from_env(), original);
+    }
+
+    /// After a repository transfer the alias policy keeps the old canonical
+    /// name while GitHub reports the new one. `autopr run` must admit the
+    /// moved repository under either name, keyed canonically, and still refuse
+    /// a genuinely different repository.
+    #[tokio::test]
+    async fn moved_repository_commands_accept_either_name_and_refuse_foreign() {
+        const CHILD: &str = "AUTOSHIP_MOVED_REPOSITORY_FIXTURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            #[derive(clap::Parser)]
+            struct Cli {
+                #[command(flatten)]
+                run: crate::autoship_commands::run_command::RunArgs,
+            }
+            let dry_run = |repository: &str, target: &str| {
+                use clap::Parser;
+                let (flag, number) = target.split_once('=').unwrap();
+                Cli::parse_from(["autopr", "--repo", repository, flag, number, "--dry-run"]).run
+            };
+            let db = workflow::path();
+            for name in ["fixture-old/repo", "Fixture-Old/Repo", "fixture-new/repo", "Fixture-New/Repo"] {
+                for target in ["--issue=7", "--pr=42"] {
+                    let (code, body) = crate::autoship_commands::run_command::submit(&root, &db, &dry_run(name, target)).await;
+                    assert_eq!(code, 0, "{name} {target}: {body}");
+                    assert_eq!(body["reason"], "target-validated", "{name} {target}: {body}");
+                    assert_eq!(body["repository"], "fixture-old/repo", "state must stay keyed by the canonical name");
+                }
+                let request = canonical_request(&Request {repository: name.into(), target: Target::Issue(7),
+                    provider: None, until: Milestone::Merged}).unwrap();
+                assert_eq!(request.repository, "fixture-old/repo");
+                assert!(matches!(resolve(&root, &request).await.unwrap(), Resolved::Issue(_)));
+                assert_eq!(target_lifecycle(&root, &request.repository, Target::Issue(7)).await.unwrap(), Lifecycle::Open);
+            }
+            for target in ["--issue=7", "--pr=42"] {
+                let (code, body) = crate::autoship_commands::run_command::submit(&root, &db, &dry_run("fixture-other/repo", target)).await;
+                assert_eq!(code, 2, "{body}");
+                assert_eq!(body["reason"], "target-authorization-failed", "{body}");
+            }
+            let foreign = Request {repository: "fixture-other/repo".into(), target: Target::Issue(7), provider: None, until: Milestone::Merged};
+            assert_eq!(canonical_request(&foreign).unwrap().repository, "fixture-other/repo");
+            assert!(authorize_command(&root, &foreign).await.is_err());
+            assert!(resolve(&root, &foreign).await.is_err());
+            assert!(!db.exists(), "dry runs created workflow state");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", "https://github.com/Fixture-New/Repo.git"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(root).output().unwrap().status.success());
+        }
+        let gh = root.join("gh.py");
+        // Only the name GitHub serves now answers; the old name would need a
+        // redirect, and its URLs come back under the new owner.
+        augmentagent_test_support::write_executable(&gh, r#"#!/usr/bin/env python3
+import json,sys
+a=sys.argv[1:]
+issue={'number':7,'state':'open','html_url':'https://github.com/Fixture-New/Repo/issues/7','title':'Fix addition',
+ 'body':'Correct arithmetic','user':{'login':'owner'},'author_association':'OWNER'}
+pr={'number':42,'state':'OPEN','url':'https://github.com/Fixture-New/Repo/pull/42','headRefName':'repair','headRefOid':'a'*40,
+ 'baseRefName':'main','isCrossRepository':False,'author':{'login':'owner'},'title':'Repair addition','body':'Fix arithmetic',
+ 'closingIssuesReferences':[{'number':7,'url':'https://github.com/Fixture-New/Repo/issues/7'}]}
+if a[:2]==['repo','view']: print('WRITE' if 'viewerPermission' in a else 'Fixture-New/Repo')
+elif a[:2]==['api','graphql']: print(json.dumps({'data':{'viewer':{'login':'owner'}}}))
+elif a[:2]==['pr','list']: print('[]')
+elif a[:2]==['api','repos/Fixture-New/Repo/issues/7']: print(json.dumps(issue))
+elif a[:3]==['pr','view','42'] and a[a.index('--repo')+1]=='Fixture-New/Repo': print(json.dumps(pr))
+else: print('unexpected request '+repr(a),file=sys.stderr);sys.exit(1)
+"#).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "self_improve::targeted::tests::moved_repository_commands_accept_either_name_and_refuse_foreign", "--nocapture"])
+            .env_remove("AUGMENTAGENT_NATIVE_VM_POLICY")
+            .env(CHILD, root).env("GH_BIN", gh).env("AUGMENTAGENT_SELFIMPROVE_TRUSTED_AUTHORS", "owner")
+            .env("AUGMENTAGENT_REPOSITORY_ALIASES", r#"{"fixture-old/repo":["https://github.com/Fixture-New/Repo.git"]}"#)
+            .env("XDG_STATE_HOME", root.join("state")).env("AUGMENTAGENT_AUTOPR_WORKFLOW_DB", root.join("state/workflow.db"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     }
 }
