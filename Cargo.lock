@@ -288,6 +288,7 @@ dependencies = [
  "augmentagent-loops",
  "augmentagent-phone",
  "augmentagent-store",
+ "augmentagent-wiki",
  "chrono",
  "chrono-tz",
  "cron",
@@ -1368,8 +1369,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "augmentagent-store",
+ "chrono",
  "dashmap 6.1.0",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "thiserror 2.0.18",
