@@ -43,6 +43,10 @@ const IMESSAGE_ENV_PREFIX: &str = "AUGMENTAGENT_IMESSAGE_S3";
 /// #2914 — owner uploads (Discord images) are archived under this fixed prefix.
 pub const OWNER_UPLOAD_PREFIX: &str = "owner-uploads/";
 const OWNER_IMAGE_ENV_PREFIX: &str = "AUGMENTAGENT_OWNER_IMAGE_S3";
+/// WhatsApp media (WhatsAppSync #5): its own env prefix, falling back to the
+/// iMessage bucket, always confined to the `whatsapp/conversations/` prefix.
+pub const WHATSAPP_ENV_PREFIX: &str = "AUGMENTAGENT_WHATSAPP_S3";
+pub const WHATSAPP_DEFAULT_PREFIX: &str = "whatsapp/conversations/";
 
 #[derive(Debug, Error)]
 pub enum S3FetchError {
@@ -183,6 +187,22 @@ impl AttachmentSource {
     /// The iMessage bundle's attachments (#888).
     pub fn from_env() -> Result<Self, S3FetchError> {
         Self::from_env_prefixed(IMESSAGE_ENV_PREFIX, DEFAULT_PREFIX)
+    }
+
+    /// WhatsApp media uploaded by WhatsAppSync. Uses `AUGMENTAGENT_WHATSAPP_S3_*`
+    /// when set; otherwise the iMessage bucket (WhatsAppSync shares it), with
+    /// the key prefix still `whatsapp/conversations/` so an iMessage key can
+    /// never be fetched through it.
+    pub fn from_whatsapp_env() -> Result<Self, S3FetchError> {
+        match Self::from_env_prefixed(WHATSAPP_ENV_PREFIX, WHATSAPP_DEFAULT_PREFIX) {
+            Err(S3FetchError::NotConfigured(_)) => {
+                let mut src = Self::from_env_prefixed(IMESSAGE_ENV_PREFIX, WHATSAPP_DEFAULT_PREFIX)
+                    .map_err(|_| S3FetchError::NotConfigured(WHATSAPP_ENV_PREFIX.into()))?;
+                src.prefix = WHATSAPP_DEFAULT_PREFIX.into();
+                Ok(src)
+            }
+            other => other,
+        }
     }
 
     /// The Apple Notes bundle's attachments (#1061) — same machinery, own bucket.
@@ -441,6 +461,36 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"jpegbytes");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// WhatsAppSync #5 — WhatsApp media rides the iMessage bucket unless its own is set,
+    /// but only under `whatsapp/conversations/`; iMessage keys stay out of reach.
+    #[test]
+    fn whatsapp_source_falls_back_to_the_imessage_bucket_under_its_own_prefix() {
+        let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for k in ["AUGMENTAGENT_WHATSAPP_S3_BUCKET", "AUGMENTAGENT_WHATSAPP_S3_PREFIX",
+                  "AUGMENTAGENT_IMESSAGE_S3_BUCKET", "AUGMENTAGENT_IMESSAGE_S3_PREFIX"] {
+            std::env::remove_var(k);
+        }
+        let err = AttachmentSource::from_whatsapp_env().unwrap_err();
+        assert!(matches!(&err, S3FetchError::NotConfigured(p) if p == WHATSAPP_ENV_PREFIX), "{err}");
+
+        std::env::set_var("AUGMENTAGENT_IMESSAGE_S3_BUCKET", "shared");
+        let source = AttachmentSource::from_whatsapp_env().expect("falls back");
+        assert_eq!(source.prefix, WHATSAPP_DEFAULT_PREFIX);
+        let good = "s3://shared/whatsapp/conversations/Jane/attachments/5-IMG_1.jpg";
+        assert_eq!(source.resolve_key(good).unwrap(), "whatsapp/conversations/Jane/attachments/5-IMG_1.jpg");
+        assert!(source.resolve_key("s3://shared/conversations/Jane/attachments/5-IMG_1.jpg").is_err());
+        let imessage = AttachmentSource::from_env().unwrap();
+        assert!(imessage.resolve_key(good).is_err(), "the iMessage source must not reach WhatsApp keys");
+
+        std::env::set_var("AUGMENTAGENT_WHATSAPP_S3_BUCKET", "wa-only");
+        let own = AttachmentSource::from_whatsapp_env().unwrap();
+        assert!(own.resolve_key("s3://wa-only/whatsapp/conversations/J/attachments/1-a.jpg").is_ok());
+        assert!(own.resolve_key(good).is_err(), "its own bucket wins once set");
+        for k in ["AUGMENTAGENT_WHATSAPP_S3_BUCKET", "AUGMENTAGENT_IMESSAGE_S3_BUCKET"] {
+            std::env::remove_var(k);
+        }
     }
 
     /// #1061 — the Apple Notes channel reads its own env prefix and defaults to `notes/`;
