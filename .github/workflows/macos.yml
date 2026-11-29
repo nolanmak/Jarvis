@@ -2,7 +2,8 @@ name: macOS suites
 
 # The macOS legs of `channels` (rust.yml, with its `phone` job) and
 # `platform` (platform.yml). They queue for the account's small hosted macOS
-# concurrency cap, so they run on every push to main, nightly, on demand
+# concurrency cap, so they run batched on main (one run in progress, the
+# newest push waiting; docs/ci/macos-batching.md), nightly, on demand
 # (`gh workflow run macos.yml --ref <branch>`), and on pull requests only
 # when macOS-sensitive paths change. Every PR still gets the macOS compile
 # gate (`check (macos-latest)` in rust.yml).
@@ -52,9 +53,12 @@ on:
 permissions:
   contents: read
 
-# Superseded PR heads cancel; non-PR runs retain distinct queue slots.
+# macOS batching (docs/ci/macos-batching.md). Superseded PR heads cancel. On
+# main (pushes, the nightly run, dispatches) one run is in progress and at
+# most one waits; a newer run replaces the waiting one and never cancels the
+# running one, so each main commit is covered by a run on it or a descendant.
 concurrency:
-  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}"
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
   cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
 
 jobs:
