@@ -254,7 +254,7 @@
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); animation: j-fade .2s ease-out; }
   .j-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: rgb(var(--j-muted)); }
   .j-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; background: rgb(var(--j-elev)); color: rgb(var(--j-fg)); }
-  .j-card-to { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .j-card-to { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .j-card-time { flex: none; font-size: 12px; color: rgb(var(--j-faint)); }
   .j-card-subject { font-weight: 600; overflow-wrap: anywhere; }
   .j-card-preview { position: relative; max-height: 9.6em; overflow: hidden; padding: 10px 12px; border-radius: 10px; cursor: pointer;
