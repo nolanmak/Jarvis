@@ -235,6 +235,7 @@
       ],
       "provider_conformance": "verified",
       "imessage_compose": "imessage compose --to --body --post creates an approval card only; imessage allowlist is read-only. No approve, allow-outbound, alerts, or outbox mutation permission.",
+      "whatsapp_compose": "whatsapp compose --to --body --post creates an approval card only; Approve hands the owner the text and a WhatsApp link (no automated send). No whatsapp or whatsapp-history policy, login, or allow-outbound permission.",
       "draft_context": "messages context --message-id --request invokes shared read-only evidence recovery and stores a private receipt; never sends or changes contact policy. Request and evidence output are omitted from ordinary tool audit notices."
     },
     {
