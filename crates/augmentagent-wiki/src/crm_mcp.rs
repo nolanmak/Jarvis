@@ -20,6 +20,7 @@ use crate::crm_contacts::{
     self, append_interaction, append_note, drifting, load_contacts, parse_contact, search,
     set_tags_user, Audience, CrmError, SearchQuery, STRONG_STRENGTH, TAG_VOCABULARY,
 };
+use crate::roles::ROLE_VOCABULARY;
 
 const FRAME_LIMIT: u64 = 1 << 20;
 const DEFAULT_LIMIT: usize = 25;
@@ -37,17 +38,18 @@ pub fn tool_schemas(audience: Audience) -> Vec<Value> {
     vec![
         json!({
             "name": "search_people",
-            "description": "Search CRM contacts by name, slug, topic, identity or tag. Results are strongest relationship first.",
+            "description": "Search CRM contacts by name, slug, topic, identity, tag or role. Results are strongest relationship first.",
             "inputSchema": {"type":"object","properties":{
                 "query": {"type":"string","description":"Text to match; empty string lists everyone."},
                 "tags": tag_array,
+                "role": {"type":"string","enum":ROLE_VOCABULARY,"description":"What the person does (roles:), independent of relationship tags."},
                 "min_strength": {"type":"number","minimum":0,"maximum":100,"description":"Minimum relationship strength (0-100)."},
                 "limit": {"type":"integer","minimum":1,"maximum":MAX_LIMIT}
             },"required":["query"]}
         }),
         json!({
             "name": "get_person",
-            "description": "Full CRM record for one person: tags, strength, cadence, identities, events, notes, interactions and the page text.",
+            "description": "Full CRM record for one person: tags, roles, strength, cadence, identities, events, notes, interactions and the page text.",
             "inputSchema": {"type":"object","properties":{"slug": slug},"required":["slug"]}
         }),
         json!({
@@ -155,6 +157,7 @@ impl CrmServer {
                 let q = SearchQuery {
                     text: str_arg(args, "query").unwrap_or_default(),
                     tags: string_array(&args["tags"]),
+                    role: str_arg(args, "role"),
                     min_strength: args["min_strength"].as_f64(),
                 };
                 let all = load_contacts(&dir);
