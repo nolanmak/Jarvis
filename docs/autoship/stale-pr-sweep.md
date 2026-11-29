@@ -30,6 +30,7 @@ Each run takes the single next step for each PR it is working:
 | Conflicts with `main` | Merge `main`; the builder resolves the conflicts; push. |
 | Required checks failing | The builder fixes them from the failed CI logs; push. |
 | Required checks running | Wait. |
+| Required checks cancelled | Re-run the cancelled runs. |
 | Required checks green | A reviewer reads the diff. On approve, merge. On reject, the builder fixes the finding next run. |
 
 When a PR that is conflicting or failing is first picked up, a triage reviewer

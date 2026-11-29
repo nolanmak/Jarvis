@@ -58,7 +58,7 @@ request's intent, and do not add unrelated changes. When you are done, reply wit
 you changed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Checks { Green, Red, Pending }
+pub(super) enum Checks { Green, Red, Pending, Cancelled }
 
 /// One open PR as the sweep sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +100,8 @@ pub(super) enum Step {
     UpdateBranch,
     ResolveConflicts,
     FixChecks,
+    /// Re-run check runs that were cancelled.
+    RerunChecks,
     Review,
     Wait(String),
     GiveUp(String),
@@ -171,7 +173,10 @@ fn checks(row: &serde_json::Value) -> Checks {
         matches!(text("conclusion"), "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED")
             || matches!(text("state"), "FAILURE" | "ERROR")
     });
-    if failed { Checks::Red } else { Checks::Pending }
+    // A cancelled run never finishes: nothing re-triggers it unless the head moves.
+    let cancelled = row["statusCheckRollup"].as_array().into_iter().flatten()
+        .any(|check| check["conclusion"].as_str() == Some("CANCELLED"));
+    if failed { Checks::Red } else if cancelled { Checks::Cancelled } else { Checks::Pending }
 }
 
 /// Every open PR the sweep may touch: same repository (GitHub's own flag), a
@@ -256,10 +261,23 @@ pub(super) fn next_step(pr: &Pr, ahead: u64, base: &Base, tracked: &Tracked) -> 
         "BLOCKED" => match pr.checks {
             Checks::Red => Step::FixChecks,
             Checks::Pending => Step::Wait("required checks are still running".into()),
+            Checks::Cancelled => Step::RerunChecks,
             Checks::Green => Step::GiveUp("every check is green but a branch rule still blocks the merge".into()),
         },
         other => Step::Wait(format!("GitHub has not computed mergeability yet ({other})")),
     }
+}
+
+/// The workflow runs behind a PR's cancelled checks, from `gh pr checks --json bucket,link`.
+pub(super) fn cancelled_runs(raw: &str) -> Vec<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap_or_default();
+    let runs: std::collections::BTreeSet<String> = rows.iter()
+        .filter(|row| row["bucket"].as_str() == Some("cancel"))
+        // https://github.com/<owner>/<repo>/actions/runs/<run>/job/<job>
+        .filter_map(|row| row["link"].as_str()?.split("/runs/").nth(1)?.split('/').next().map(str::to_string))
+        .filter(|run| !run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit()))
+        .collect();
+    runs.into_iter().collect()
 }
 
 /// The model calls and the checkout work, separable from the decision logic.
@@ -523,6 +541,13 @@ impl Sweep<'_> {
                 self.gh(&["pr", "update-branch", &number]).await?;
                 report.advanced.push(pr.number);
             }
+            Step::RerunChecks => {
+                let raw = self.gh(&["pr", "checks", &number, "--json", "bucket,link"]).await?;
+                for run_id in cancelled_runs(&raw) {
+                    self.gh(&["run", "rerun", &run_id, "--failed"]).await?;
+                }
+                report.advanced.push(pr.number);
+            }
             Step::ResolveConflicts | Step::FixChecks => {
                 self.builds_left -= 1;
                 state.prs.entry(pr.number).or_default().rounds += 1;
@@ -762,6 +787,18 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_checks_name_each_run_once() {
+        let raw = serde_json::json!([
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/11/job/1"},
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/11/job/2"},
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/12/job/3"},
+            {"bucket": "pass", "link": "https://github.com/o/r/actions/runs/13/job/4"},
+            {"bucket": "cancel", "link": "https://example.com/external"},
+        ]).to_string();
+        assert_eq!(cancelled_runs(&raw), ["11", "12"]);
+    }
+
+    #[test]
     fn verdict_line_is_parsed() {
         assert_eq!(parse_verdict("thinking\n- VERDICT: approve | reads fine"), Some(("APPROVE".into(), "reads fine".into())));
         assert_eq!(parse_verdict("VERDICT: CLOSE"), Some(("CLOSE".into(), String::new())));
@@ -787,7 +824,9 @@ mod tests {
         red["statusCheckRollup"][0]["conclusion"] = "FAILURE".into();
         assert_eq!(next_step(&one(red.clone()), 3, &Base::Main, &fresh), Step::FixChecks);
         red["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "IN_PROGRESS"});
-        assert!(matches!(next_step(&one(red), 3, &Base::Main, &fresh), Step::Wait(_)));
+        assert!(matches!(next_step(&one(red.clone()), 3, &Base::Main, &fresh), Step::Wait(_)));
+        red["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "CANCELLED"});
+        assert_eq!(next_step(&one(red), 3, &Base::Main, &fresh), Step::RerunChecks);
         assert_eq!(next_step(&one(with(row(1, OLD), "isDraft", true.into())), 3, &Base::Main, &fresh), Step::MarkReady);
         let conflicting = one(with(row(1, OLD), "mergeable", "CONFLICTING".into()));
         assert_eq!(next_step(&conflicting, 3, &Base::Main, &fresh), Step::ResolveConflicts);
