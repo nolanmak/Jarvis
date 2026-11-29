@@ -619,7 +619,11 @@ pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist:
     let mut state = State::load(state_path);
     let mut report = Report::default();
     // A tracked PR that is no longer open (merged or closed by someone) is done.
+    let tracked = state.prs.len();
     state.prs.retain(|number, _| all.iter().any(|pr| pr.number == *number));
+    if state.prs.len() != tracked && !dry_run {
+        state.save(state_path)?;
+    }
 
     if only.is_some() || scan_due(now, &state, days) {
         for pr in &all {
@@ -883,6 +887,18 @@ mod tests {
         let state = State::load(&dir.path().join("state.json"));
         assert_eq!(state.prs.len(), 2);
         assert!(state.last_scan_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pr_closed_by_someone_else_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), serde_json::json!([]));
+        let mut state = State { last_scan_ms: Some(now().timestamp_millis()), ..State::default() };
+        state.prs.insert(9, Tracked::default());
+        state.save(&dir.path().join("state.json")).unwrap();
+        let report = pass(dir.path(), &gh, &agent("VERDICT: APPROVE | ok")).await;
+        assert_eq!(report, Report::default());
+        assert!(State::load(&dir.path().join("state.json")).prs.is_empty(), "the closed PR no longer holds a slot on disk");
     }
 
     #[tokio::test]
