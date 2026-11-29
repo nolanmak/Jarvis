@@ -883,14 +883,20 @@ pub trait AuditNotifier: Send + Sync + std::fmt::Debug {
     async fn notify(&self, session_id: &str, record: &AuditRecord);
 }
 
-fn is_private_imessage_compose(tool: &str, args: &serde_json::Value) -> bool {
+/// The platform of a private `imessage compose` / `whatsapp compose` (#2829)
+/// call, whose recipient and body never reach audit files or notices.
+fn private_compose_platform(tool: &str, args: &serde_json::Value) -> Option<&'static str> {
     static COMPOSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r#"(?i)\bimessage["']?\s+["']?compose\b"#).expect("compose audit pattern"));
-    tool == "Bash" && args.get("command").and_then(|v|v.as_str())
-        .is_some_and(|command| COMPOSE.is_match(&command.replace("\\\n", "")))
+        regex::Regex::new(r#"(?i)\b(imessage|whatsapp)["']?\s+["']?compose\b"#).expect("compose audit pattern"));
+    if tool != "Bash" { return None; }
+    let command = args.get("command").and_then(|v|v.as_str())?.replace("\\\n", "");
+    let platform = COMPOSE.captures(&command)?.get(1)?.as_str().to_ascii_lowercase();
+    Some(if platform == "whatsapp" { "whatsapp" } else { "imessage" })
 }
 
-const PRIVATE_COMPOSE_COMMAND: &str = "augmentagent imessage compose [recipient and body omitted; inspect approval card]";
+fn private_compose_command(platform: &str) -> serde_json::Value {
+    serde_json::json!({"command": format!("augmentagent {platform} compose [recipient and body omitted; inspect approval card]")})
+}
 
 fn is_private_draft_context(tool: &str, args: &serde_json::Value) -> bool {
     static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -919,12 +925,12 @@ pub fn build_audit_record(
     // Both the durable record and the notification consume this sanitized
     // value. Omit the whole payload, including descriptions, pipes/heredocs,
     // and result echoes, rather than attempting to parse private shell args.
-    let private_compose = is_private_imessage_compose(&tool, &args);
+    let private_compose = private_compose_platform(&tool, &args);
     let private_context = is_private_draft_context(&tool, &args);
-    let args = if private_compose { serde_json::json!({"command": PRIVATE_COMPOSE_COMMAND}) }
+    let args = if let Some(platform) = private_compose { private_compose_command(platform) }
         else if private_context {serde_json::json!({"command":"augmentagent messages context [private request and evidence omitted]"})} else { args };
-    let (captured, _truncated) = truncate_stream(if private_compose {
-        "[iMessage compose output omitted; inspect approval card]"
+    let (captured, _truncated) = truncate_stream(if private_compose.is_some() {
+        "[compose output omitted; inspect approval card]"
     } else if private_context {
         "[Private draft evidence omitted; inspect the context receipt]"
     } else { result_content });
@@ -951,7 +957,7 @@ pub fn build_audit_record(
     });
     AuditRecord {
         provider: Some(provider.name().to_string()),
-        native_step: if private_compose { None } else { native_progress::completed(provider, &tool, &args, result_content, is_error) },
+        native_step: if private_compose.is_some() { None } else { native_progress::completed(provider, &tool, &args, result_content, is_error) },
         model: None,
         ts,
         session_id,
@@ -971,9 +977,10 @@ pub fn format_notice(record: &AuditRecord) -> String {
     // Try common arg keys first; fall back to a compact JSON dump capped
     // at ~200 chars so the message doesn't blow Discord's char limit on a
     // pathological input.
-    let safe_args = if is_private_imessage_compose(&record.tool, &record.args) {
-        serde_json::json!({"command": PRIVATE_COMPOSE_COMMAND})
-    } else { record.args.clone() };
+    let safe_args = match private_compose_platform(&record.tool, &record.args) {
+        Some(platform) => private_compose_command(platform),
+        None => record.args.clone(),
+    };
     let arg_summary = safe_args
         .get("file_path")
         .or_else(|| safe_args.get("path"))
@@ -1159,6 +1166,7 @@ mod tests {
             "augmentagent imessage compose --to 'PRIVATE_RECIPIENT' --body 'PRIVATE_BODY' --post",
             "printf 'PRIVATE_BODY' | /repo/augmentagent imessage compose --to=PRIVATE_RECIPIENT --body-file - --post",
             "augmentagent 'imessage' 'compose' --to PRIVATE_RECIPIENT --body-file - <<'EOF'\nPRIVATE_BODY\nEOF",
+            "augmentagent whatsapp compose --to 'PRIVATE_RECIPIENT' --body 'PRIVATE_BODY' --post",
         ] {
             for failed in [false, true] {
                 let record = build_audit_record(ProviderKind::Claude, "now".into(), "session".into(), "Bash".into(),
@@ -1166,13 +1174,14 @@ mod tests {
                     "PRIVATE_BODY PRIVATE_RECIPIENT", failed);
                 logger.record(&record).await;
                 let notice = format_notice(&record);
-                assert!(notice.contains("imessage compose"));
+                let platform = if command.contains("whatsapp") { "whatsapp compose" } else { "imessage compose" };
+                assert!(notice.contains(platform), "{notice}");
                 assert!(!notice.contains("PRIVATE_BODY") && !notice.contains("PRIVATE_RECIPIENT"));
             }
         }
         let audit = std::fs::read_to_string(path).unwrap();
         assert!(!audit.contains("PRIVATE_BODY") && !audit.contains("PRIVATE_RECIPIENT"));
-        assert_eq!(audit.lines().count(), 6);
+        assert_eq!(audit.lines().count(), 8);
     }
 
     #[test]
