@@ -125,6 +125,7 @@ impl WhatsappReplier {
             config: ImessageReplyConfig {
                 skill_dir: "skills/whatsapp-triage".into(),
                 wiki_root,
+                phone_services: false,
             },
             max_age: max_age(),
             manual_send_window: manual_send_window(),
@@ -404,7 +405,7 @@ mod tests {
             store: Arc::clone(&f.store),
             reasoner: r,
             approvals: f.broker.clone(),
-            config: ImessageReplyConfig { skill_dir: "skills/whatsapp-triage".into(), wiki_root: None },
+            config: ImessageReplyConfig { skill_dir: "skills/whatsapp-triage".into(), wiki_root: None, phone_services: false },
             max_age: DEFAULT_MAX_AGE,
             manual_send_window: DEFAULT_MANUAL_SEND_WINDOW,
         }

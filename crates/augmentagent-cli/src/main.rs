@@ -18641,6 +18641,7 @@ async fn imessage_poll_loop(
         approvals: Arc::clone(&broker),
         config: augmentagent_channel_imessage::ImessageReplyConfig {
             wiki_root: wiki_root.clone(),
+            phone_services: augmentagent_channel_imessage::sms_enabled(),
             ..Default::default()
         },
     };
