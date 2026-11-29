@@ -35,6 +35,8 @@ export const LEGACY_PAGES: readonly PaletteAction[] = [
   { id: "audit", label: "Activity", href: "/audit" },
   { id: "resume", label: "Resume", href: "/resume" },
   { id: "settings", label: "Settings", href: "/settings" },
+  { id: "people", label: "People", href: "/people" },
+  { id: "people-stats", label: "Relationship stats", href: "/people/stats" },
 ];
 
 const PALETTE_ACTIONS: readonly PaletteAction[] = [
