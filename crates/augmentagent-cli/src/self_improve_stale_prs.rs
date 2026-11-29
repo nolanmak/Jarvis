@@ -120,7 +120,8 @@ pub(super) struct Tracked {
     pub rounds: u32,
     #[serde(default)]
     pub gave_up: bool,
-    /// The reviewer's finding for the builder to address, bound to a head.
+    /// The reviewer's finding for the builder to address, with the head it was
+    /// raised on. It stays until the builder has had a round at it.
     #[serde(default)]
     pub rework: Option<(String, String)>,
     /// The change the reviewer approved, as (diff fingerprint, reason). It is
@@ -594,8 +595,11 @@ impl Sweep<'_> {
                 Ok(Some(reason))
             }
             Some((word, reason)) if word == "REJECT" => {
+                info!(pr = pr.number, %reason, "stale PR sweep: reviewer rejected");
                 entry.approved = None;
-                entry.rework = Some((pr.head.clone(), reason));
+                entry.rework = Some((pr.head.clone(), reason.clone()));
+                self.comment(pr, &format!("the reviewer will not approve this yet: {reason}\n\nThe builder \
+                    addresses it on the next run.")).await;
                 Ok(None)
             }
             _ => anyhow::bail!("unparseable review verdict"),
@@ -614,7 +618,9 @@ impl Sweep<'_> {
             return Ok(());
         }
         let number = pr.number.to_string();
-        let rework = tracked.rework.clone().filter(|(head, _)| head == &pr.head).map(|(_, finding)| finding);
+        // A finding outlives the head it was raised on: merging `main` in
+        // moves the head without touching the defect.
+        let rework = tracked.rework.clone().map(|(_, finding)| finding);
         let needs_builder = matches!(step, Step::ResolveConflicts | Step::FixChecks)
             || (step == Step::Review && rework.is_some());
         if needs_builder && self.builds_left == 0 {
@@ -645,7 +651,8 @@ impl Sweep<'_> {
             Step::RerunChecks => {
                 let raw = self.gh(&["pr", "checks", &number, "--json", "bucket,link"]).await?;
                 for run_id in cancelled_runs(&raw) {
-                    self.gh(&["run", "rerun", &run_id, "--failed"]).await?;
+                    // The whole run, not `--failed`: that flag leaves cancelled jobs cancelled.
+                    self.gh(&["run", "rerun", &run_id]).await?;
                 }
                 report.advanced.push(pr.number);
             }
