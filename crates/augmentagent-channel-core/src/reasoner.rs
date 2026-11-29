@@ -2310,6 +2310,7 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 ///   `calendar` list-events/create-event/rsvp/reschedule; `loop`; `loops`; `meetup events`;
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `imessage fetch-attachment`, `imessage compose`,
+///   `whatsapp compose`,
 ///   and read-only `imessage allowlist`) and
 ///   `aa-gh issue` create/list/view/comment.
 ///
@@ -2433,6 +2434,12 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // lets the agent explain a refusal instead of guessing.
     let bash_imessage_compose_abs = format!("Bash({} imessage compose *)", bin.display());
     let bash_imessage_compose_bare = "Bash(augmentagent imessage compose *)".to_string();
+    // #2829 — `whatsapp compose --to … --body … --post`: the same card-only
+    // verb for WhatsApp. Approve hands the owner the text to send; nothing is
+    // sent automatically. Deliberately NOT `whatsapp *` or `whatsapp-history
+    // *`: those hold owner-only policy (allow-outbound, contact-defaults).
+    let bash_whatsapp_compose_abs = format!("Bash({} whatsapp compose *)", bin.display());
+    let bash_whatsapp_compose_bare = "Bash(augmentagent whatsapp compose *)".to_string();
     let bash_imessage_allowlist_abs = format!("Bash({} imessage allowlist)", bin.display());
     let bash_imessage_allowlist_bare = "Bash(augmentagent imessage allowlist)".to_string();
     let bash_message_context_abs = format!("Bash({} messages context *)", bin.display());
@@ -2702,6 +2709,8 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             bash_imessage_fetch_bare,
             bash_imessage_compose_abs,
             bash_imessage_compose_bare,
+            bash_whatsapp_compose_abs,
+            bash_whatsapp_compose_bare,
             bash_message_context_abs,
             bash_message_context_bare,
             bash_message_context_attach_abs,
@@ -4152,6 +4161,7 @@ mod tests {
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_REPO_DIR".into(),"/synthetic/imessage-bundle".into())));
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_SEND_ENABLED".into(),"1".into())));
         assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage compose *)".into()));
+        assert!(opts.allowed_tools.contains(&"Bash(augmentagent whatsapp compose *)".into()));
         assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage alerts priority *)".into()));
         assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage alerts *") || t.contains("imessage alerts configure")));
         assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage approve") || t.contains("imessage *")));
