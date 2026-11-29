@@ -33,6 +33,31 @@ fn qa_agent_issues_need_the_autoship_opt_in() {
 }
 
 #[test]
+fn both_routing_labels_and_the_ci_agent_branch_route_away() {
+    let pr = |labels: &[&str], branch: &str| {
+        let mut row = issue(1, labels, &[]);
+        row["headRefName"] = branch.into();
+        row
+    };
+    assert_eq!(routed_away(&issue(1, &["bug"], &[])), None);
+    assert_eq!(routed_away(&pr(&[], "feat/ci-agent/x")), None);
+    assert_eq!(
+        routed_away(&issue(1, &["Autoship-Manual"], &[])),
+        Some(RoutedAway::Manual)
+    );
+    for owned in [
+        issue(1, &["ci-agent"], &[]),
+        pr(&["CI-Agent"], "feat/x"),
+        pr(&[], "ci-agent/issue-7-1"),
+        // The CI agent's claim is never weakened by the manual label.
+        pr(&["autoship-manual"], "ci-agent/issue-7-1"),
+        issue(1, &["autoship-manual", "ci-agent-fixing"], &[]),
+    ] {
+        assert_eq!(routed_away(&owned), Some(RoutedAway::CiAgent), "{owned}");
+    }
+}
+
+#[test]
 fn ordinary_issues_have_no_label_skip() {
     assert_eq!(label_skip(&issue(1, &[], &[])), None);
     assert_eq!(label_skip(&issue(1, &["bug", "autoship"], &[])), None);

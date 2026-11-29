@@ -239,6 +239,20 @@ no repository access and cannot clear an owner pause. Labels are remote routing
 observations, not a linearizable stop signal for an already-active turn: use the
 supported pause command to stop active repair work.
 
+The `ci-agent` label means "owned by another agent": the CI agent files those
+issues from CI failures and fixes them through its own pull requests. It goes
+through the same routing check as `autoship-manual`, at every point above:
+both fresh selectors skip the issue and continue to ordinary peers, and a PR
+that carries the label, or whose linked source issue does, is not adopted,
+resumed, retargeted, published to or merged automatically. A PR on a
+`ci-agent/` head branch counts as the CI agent's even without the label. The
+skip is silent: no comment, no label change, no `agent-gave-up`, and the
+attempt cap does not close such an issue out. `autopr readopt --issue` refuses
+a `ci-agent` issue; other explicit authorized targeting keeps its own route, as
+for `autoship-manual`. Removing the label restores normal eligibility.
+Unlike an `autoship-manual` PR, which the [stale PR sweep](stale-pr-sweep.md)
+picks up and finishes once it sits idle, a CI agent PR is never swept.
+
 Reviewer stand-down and completed-source retirement recheck routing before
 dispatching labels or a PR close. A label already dispatched remains observed
 state; a later manual/unknown route stops the close. Source retirement also

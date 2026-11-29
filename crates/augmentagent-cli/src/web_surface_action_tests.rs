@@ -194,7 +194,7 @@ fn web_outcome_json_covers_every_outcome_variant() {
                 email,
                 draft: "new".into(),
             },
-            json!({"kind": "revised", "summary": "Revised: a new draft is waiting for approval."}),
+            json!({"kind": "revised", "summary": "Draft revised: the card shows the new version, still waiting for your approval."}),
         ),
         (
             O::Scheduled {
