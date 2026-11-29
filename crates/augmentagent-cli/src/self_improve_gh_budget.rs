@@ -488,18 +488,18 @@ mod tests {
         let limits = Limits { hour: 100, tick: 40, floor: 150 };
         let t0 = 1_800_000_000_000_i64;
         let mut spend = Spend::open(Some(path.clone()));
-        assert_eq!(spend.refusal(limits, Some(4_000, true), 0, t0), None);
+        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0, true), None);
         assert_eq!(spend.refusal(limits, None, 0, t0, true), None, "an unreadable quota does not block");
-        assert!(spend.refusal(limits, Some(149, true), 0, t0).unwrap().contains("floor 150"));
-        assert!(spend.refusal(limits, Some(4_000, true), 40, t0).unwrap().contains("this tick"));
+        assert!(spend.refusal(limits, Some(149), 0, t0, true).unwrap().contains("floor 150"));
+        assert!(spend.refusal(limits, Some(4_000), 40, t0, true).unwrap().contains("this tick"));
         spend.add(99, t0 + 1_000, true);
-        assert_eq!(spend.refusal(limits, Some(4_000, true), 0, t0 + 2_000), None);
+        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0 + 2_000, true), None);
         spend.add(1, t0 + 3_000, true);
-        assert!(spend.refusal(limits, Some(4_000, true), 0, t0 + 4_000).unwrap().contains("100 of 100 requests this hour"));
+        assert!(spend.refusal(limits, Some(4_000), 0, t0 + 4_000, true).unwrap().contains("100 of 100 requests this hour"));
         // A restart inside the hour keeps the count; the next hour is new.
         let mut restarted = Spend::open(Some(path.clone()));
-        assert!(restarted.refusal(limits, Some(4_000, true), 0, t0 + 5_000).is_some(), "a restart is not a new allowance");
-        assert_eq!(restarted.refusal(limits, Some(4_000, true), 0, t0 + HOUR_MS), None);
+        assert!(restarted.refusal(limits, Some(4_000), 0, t0 + 5_000, true).is_some(), "a restart is not a new allowance");
+        assert_eq!(restarted.refusal(limits, Some(4_000), 0, t0 + HOUR_MS, true), None);
         // Outside a worker tick nothing is written, not even the directory.
         let untouched = dir.path().join("state").join("spend.json");
         let mut one_shot = Spend::open(Some(untouched.clone()));
@@ -507,7 +507,7 @@ mod tests {
         assert!(one_shot.refusal(limits, Some(4_000), 0, t0 + 1, false).is_some(), "it still counts in memory");
         assert!(!untouched.parent().unwrap().exists(), "a one-shot command leaves no state behind");
         std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(Spend::open(Some(path)).refusal(limits, Some(4_000, true), 0, t0), None);
+        assert_eq!(Spend::open(Some(path)).refusal(limits, Some(4_000), 0, t0, true), None);
     }
 
     #[test]
