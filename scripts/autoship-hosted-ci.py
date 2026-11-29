@@ -7,6 +7,7 @@ import base64
 import hashlib
 import itertools
 import json
+import os
 import re
 import subprocess
 import sys
@@ -234,6 +235,64 @@ def policy_blobs(github, cache, prefix, repository, ref, paths):
     return blobs
 
 
+class LocalGit:
+    """Policy file bytes at an exact commit from the controller's own
+    checkout, the way the publication preflight reads them. Git objects are
+    content addressed, so these are the bytes GitHub would serve, at no API
+    cost. A commit missing locally gets one quiet `git fetch` (git transport,
+    not the REST quota); still missing, the caller reads through the API.
+    Only object reads run: no hooks, filters or repository code."""
+    def __init__(self, root):
+        self.root = root if isinstance(root, str) and os.path.isabs(root) else None
+        self.fetched = set()
+
+    def git(self, args, data=None, timeout=30):
+        # The ceiling keeps git from adopting a repository above the root.
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0',
+                   GIT_CEILING_DIRECTORIES=os.path.dirname(self.root.rstrip('/')))
+        return subprocess.run(['git', '-C', self.root, *args], input=data, capture_output=True,
+                              timeout=timeout, env=env)
+
+    def has(self, ref):
+        return self.git(['cat-file', '-e', f'{ref}^{{commit}}']).returncode == 0
+
+    def files(self, ref, paths):
+        """Bytes of each path at `ref`, or None when this checkout cannot
+        answer for every path; the caller then reads through the API, which
+        refuses a missing file exactly as before."""
+        if not self.root or not re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', str(ref)):
+            return None
+        paths = sorted(paths)
+        try:
+            if not self.has(ref):
+                if ref in self.fetched:
+                    return None
+                self.fetched.add(ref)
+                self.git(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', 'origin', ref], timeout=60)
+                if not self.has(ref):
+                    return None
+            done = self.git(['cat-file', '--batch'], ''.join(f'{ref}:{p}\n' for p in paths).encode())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if done.returncode:
+            return None
+        out, at, found = done.stdout, 0, {}
+        for path in paths:
+            end = out.find(b'\n', at)
+            if end < 0:
+                return None
+            header = out[at:end].split(b' ')
+            at = end + 1
+            if len(header) != 3 or header[1] != b'blob' or not header[2].isdigit():
+                return None
+            size = int(header[2])
+            if len(out) < at + size + 1:
+                return None
+            found[path] = out[at:at + size]
+            at += size + 1
+        return found
+
+
 def evaluate(request, github, cache=None):
     cache = cache if cache is not None else Cache()
     repository = request['repository']
@@ -298,9 +357,15 @@ def evaluate(request, github, cache=None):
     refs = {head}
     if pull:
         refs.add(pull['base']['sha'])
+    local = LocalGit(request.get('git_dir'))
     for ref in sorted(refs):
         blobs = None
+        files = local.files(ref, policy)
         for path, expected in policy.items():
+            if files is not None:
+                if hashlib.sha256(files[path]).hexdigest() != expected:
+                    raise ValueError('CI policy changed; reviewed controller rollout required')
+                continue
             key = cache.key('contents', repository, ref, path)
             digest = cache.get(key)
             if not isinstance(digest, str):
