@@ -215,6 +215,18 @@ test("submit, cancel and reset call the daemon and return the log", async (t) =>
   assert.equal(requests[2].op, "thread.reset_session");
 });
 
+// #2860: the rename box and the tab title stayed stale after an auto-title or
+// rename. The out-of-band header carries the current title for web.js.
+test("out-of-band headers carry the current title for the rename box and tab", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t-empty/log");
+  assert.match(html, /<header id="thread-header" class="j-head" data-title="Fresh thread" hx-swap-oob="true">/);
+  const page = await call("GET", "/?thread=t-empty");
+  assert.match(page.html, /<header id="thread-header" class="j-head" data-title="Fresh thread">/);
+  const none = await call("GET", "/");
+  assert.match(none.html, /<header id="thread-header" class="j-head">/);
+});
+
 test("composer errors render inline with the code for the turn_id retention rule", async (t) => {
   await fakeDaemon(t, () => ({ ok: false, code: "thread_busy", error: "busy" }));
   const call = await startApp(t);
@@ -235,7 +247,7 @@ test("composer errors render inline with the code for the turn_id retention rule
 test("a log refresh also refreshes the thread header out of band", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/web/threads/t-empty/log");
-  assert.match(html, /<header id="thread-header" class="j-head" hx-swap-oob="true">/);
+  assert.match(html, /<header id="thread-header" class="j-head"[^>]* hx-swap-oob="true">/);
   assert.match(html, /<h1 id="thread-title">[^<]+<\/h1>/);
 });
 
@@ -243,4 +255,18 @@ test("the full page renders exactly one thread header", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/?thread=t-empty");
   assert.equal((html.match(/id="thread-header"/g) || []).length, 1);
+});
+
+// #2857: message times were formatted on the server, in its time zone. They
+// carry an ISO instant so the browser can show the viewer's local time.
+test("message times carry an ISO datetime with a server-rendered fallback", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t1/log");
+  const times = [...html.matchAll(/<time class="j-msg-time" datetime="([^"]+)">([^<]+)<\/time>/g)];
+  assert.ok(times.length >= 6, `expected message times, got ${times.length}`);
+  for (const [, iso, text] of times) {
+    assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.match(text, /^\d{1,2}:\d\d\s?[AP]M$/);
+  }
+  assert.doesNotMatch(html, /<time class="j-msg-time">/);
 });

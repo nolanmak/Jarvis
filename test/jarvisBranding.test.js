@@ -39,6 +39,13 @@ test('no view says AugmentAgent outside comments and technical identifiers', () 
   assert.deepEqual(bad, []);
 });
 
+test('no page script in public/js says AugmentAgent outside comments and technical identifiers', () => {
+  const jsDir = path.join(publicDir, 'js');
+  const bad = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'))
+    .flatMap((f) => offenders(read(path.join(jsDir, f))).map((l) => `js/${f}: ${l}`));
+  assert.deepEqual(bad, []);
+});
+
 test('rendered legacy header is branded Jarvis and shows the logo', () => {
   const html = ejs.render(read(path.join(views, 'partials', 'header.ejs')), { page: 'dashboard' });
   assert.deepEqual(offenders(html), []);
