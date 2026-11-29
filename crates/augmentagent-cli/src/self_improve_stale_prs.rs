@@ -479,6 +479,10 @@ impl Sweep<'_> {
         if staged.trim().is_empty() && !merge_in_progress {
             return Ok(false);
         }
+        // A builder round takes minutes. If the PR was merged or closed in the
+        // meantime its branch may be gone, and a push would bring it back.
+        let state = self.gh(&["pr", "view", &pr.number.to_string(), "--json", "state", "--jq", ".state"]).await?;
+        anyhow::ensure!(state.trim() == "OPEN", "the PR is {} now; the builder's edit was not pushed", state.trim().to_lowercase());
         self.git(checkout, &["commit", "--quiet", "--no-verify", "-m", message]).await?;
         self.git(checkout, &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{}", pr.branch)]).await?;
         Ok(true)
@@ -619,7 +623,9 @@ impl Sweep<'_> {
         }
         let number = pr.number.to_string();
         // A finding outlives the head it was raised on: merging `main` in
-        // moves the head without touching the defect.
+        // moves the head without touching the defect. Every builder round
+        // clears it, so a round is spent on a finding once and the reviewer
+        // reads the result instead of the same finding being rebuilt.
         let rework = tracked.rework.clone().map(|(_, finding)| finding);
         let needs_builder = matches!(step, Step::ResolveConflicts | Step::FixChecks)
             || (step == Step::Review && rework.is_some());
@@ -658,7 +664,13 @@ impl Sweep<'_> {
             }
             Step::ResolveConflicts | Step::FixChecks => {
                 self.builds_left -= 1;
-                state.prs.entry(pr.number).or_default().rounds += 1;
+                let entry = state.prs.entry(pr.number).or_default();
+                entry.rounds += 1;
+                // This round rewrites the diff the finding was raised on, so
+                // the reviewer reads the new one rather than the builder
+                // rebuilding a finding that may no longer apply. A defect that
+                // survived is raised again: the approval was dropped with it.
+                entry.rework = None;
                 let pushed = if step == Step::ResolveConflicts { self.resolve_conflicts(pr).await? } else { self.fix_checks(pr).await? };
                 if pushed { report.advanced.push(pr.number); } else { report.waiting.push(pr.number); }
             }
