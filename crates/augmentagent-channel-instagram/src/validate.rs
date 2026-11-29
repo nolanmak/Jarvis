@@ -247,7 +247,7 @@ pub async fn run_validation<A: InstagramApi>(
             probe: "inbox".into(),
             status: ProbeStatus::Pass,
             detail: format!(
-                "{} thread(s), cursor {}",
+                "{} message(s), cursor {}",
                 dms.len(),
                 if cursor.is_some() { "present" } else { "absent" }
             ),
@@ -465,10 +465,12 @@ mod tests {
             thread_id: "t".into(),
             peer_name: "P".into(),
             peer_pk: "1".into(),
+            sender_name: "P".into(),
             sender_pk: "1".into(),
             text: "hi".into(),
             timestamp_ms: 1,
             media_only: false,
+            conversation_kind: Some(augmentagent_store::ConversationKind::OneToOne),
         }
     }
 

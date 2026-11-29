@@ -93,6 +93,11 @@ pub fn canonical(raw: &str) -> String {
     if let Some(id) = inner.strip_prefix("slack:") {
         return format!("slack:{}", id.trim());
     }
+    // #1721 — the Instagram channel stores `Name <instagram:PK>`; the
+    // socialapi-fronted form below collapses to the same namespace.
+    if let Some(id) = inner.strip_prefix("instagram:") {
+        return format!("instagram:{}", id.trim());
+    }
     if let Some(rest) = inner.strip_prefix("socialapi:") {
         // socialapi:<network>:<id>
         if let Some((network, id)) = rest.split_once(':') {
@@ -170,6 +175,10 @@ mod tests {
             "linkedin:urn:li:fsd_profile:ABC"
         );
         assert_eq!(canonical("pat <socialapi:instagram:777>"), "instagram:777");
+        // #1721 — the Instagram channel's own `Name <instagram:PK>` rows
+        // must land on the same key as the socialapi-fronted form.
+        assert_eq!(canonical("Pat <instagram:777>"), "instagram:777");
+        assert_eq!(canonical("instagram:777"), "instagram:777");
     }
 
     #[test]
