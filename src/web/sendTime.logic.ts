@@ -15,7 +15,7 @@ export const WEB_SCHEDULE_PRESETS: readonly { token: string; label: string }[] =
   { token: "next-1200", label: "Next noon" },
   { token: "next-1400", label: "Next 2pm" },
   { token: "next-1700", label: "Next 5pm" },
-  { token: "next-monday-0900", label: "Next Monday 9am" },
+  { token: "next-monday-0900", label: "Next Monday 9am" }, // pii-ok: schedule preset id, not a secret
 ];
 
 function isZone(name: string): boolean {
