@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use augmentagent_approval_discord::{ApprovalActionHandler, ApprovalActionOutcome};
+use augmentagent_approval_discord::{timeparse, ApprovalActionHandler, ApprovalActionOutcome};
 use augmentagent_store::web_chat::{WebChatError, WebThread};
 use augmentagent_store::Store;
+use chrono::{DateTime, TimeZone};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -51,6 +52,7 @@ enum Op {
         action_id: String,
         verb: String,
         note: Option<String>,
+        when: Option<String>,
     },
 }
 
@@ -133,24 +135,34 @@ impl WebOps for WebSurface {
             action_id,
             verb,
             note,
+            when,
         } = op
         {
             let Some(actions) = &self.actions else {
                 return Err(OpError::new("internal", "approvals are not available"));
             };
-            return resolve_action(actions.as_ref(), &action_id, &verb, note.as_deref()).await;
+            return resolve_action(
+                actions.as_ref(),
+                &action_id,
+                &verb,
+                note.as_deref(),
+                when.as_deref(),
+            )
+            .await;
         }
         self.run(op).map_err(refusal)
     }
 }
 
 /// `action.resolve` (§5.2.2): approve, skip or revise (with a non-empty
-/// note) through the real handler; exactly-once is the store's CAS.
+/// note), and (#2816) schedule (with a `when`), send now, cancel schedule or
+/// back to queue, through the real handler; exactly-once is the store's CAS.
 pub async fn resolve_action(
     actions: &dyn ApprovalActionHandler,
     action_id: &str,
     verb: &str,
     note: Option<&str>,
+    when: Option<&str>,
 ) -> Result<Value, OpError> {
     if action_id.is_empty() {
         return Err(OpError::new("bad_request", "action_id is required"));
@@ -162,14 +174,46 @@ pub async fn resolve_action(
             Some(note) => actions.revise(action_id, note).await,
             None => return Err(OpError::new("bad_request", "revise needs a note")),
         },
+        "schedule" => {
+            let Some(when) = when.map(str::trim).filter(|w| !w.is_empty()) else {
+                return Err(OpError::new("bad_request", "schedule needs a send time"));
+            };
+            let now = chrono::Utc::now().with_timezone(&timeparse::owner_zone());
+            let at_ms = web_send_at(when, now).map_err(|m| OpError::new("bad_request", m))?;
+            actions.schedule(action_id, at_ms).await
+        }
+        "send_now" => actions.send_now(action_id).await,
+        "cancel_schedule" => actions.cancel_schedule(action_id).await,
+        "back_to_queue" => actions.back_to_queue(action_id).await,
         _ => {
             return Err(OpError::new(
                 "bad_request",
-                "verb must be approve, skip or revise",
+                "verb must be approve, skip, revise, schedule, send_now, cancel_schedule or \
+                 back_to_queue",
             ))
         }
     };
     web_outcome_json(&outcome).map(|outcome| json!({ "outcome": outcome }))
+}
+
+/// #2816 — a web `when` as epoch-ms, read in `now`'s zone (the owner's): a
+/// Schedule preset token resolves exactly like Discord's select, anything
+/// else is free text in the grammar Slack's custom time uses. Unreadable,
+/// ambiguous, too soon or too far out is refused with the parser's message.
+pub fn web_send_at<Tz: TimeZone>(when: &str, now: DateTime<Tz>) -> Result<i64, String> {
+    let when = when.trim();
+    if timeparse::SCHEDULE_PRESETS
+        .iter()
+        .any(|(_, token)| *token == when)
+    {
+        let now_ms = now.timestamp_millis();
+        let at_ms = timeparse::resolve_token_in(when, now)?;
+        timeparse::validate_send_at(at_ms, now_ms)?;
+        return Ok(at_ms);
+    }
+    timeparse::resolve_send_at_in(when, now)
+        .map(|resolved| resolved.at_ms)
+        .map_err(|e| e.message().to_string())
 }
 
 /// The one mapping from a handler outcome to the dashboard's
@@ -224,7 +268,7 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Skipped => plain("skipped", "Skipped.".into()),
         O::Revised { .. } => plain(
             "revised",
-            "Revised: a new draft is waiting for approval.".into(),
+            "Draft revised: the card shows the new version, still waiting for your approval.".into(),
         ),
         O::Scheduled { local, .. } => Ok(json!({
             "kind": "scheduled",
@@ -234,6 +278,14 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Unscheduled => plain("unscheduled", "Back in the queue.".into()),
         O::CancelledSchedule => plain("cancelled_schedule", "Scheduled send cancelled.".into()),
         O::Recomposed => plain("recomposed", "Draft restored for approval.".into()),
+        // #2816 — another click's operation is in flight (or already
+        // recorded); nothing ran here, so this is not a failure.
+        O::Failed { message } if message == crate::approval_context::IN_FLIGHT_GUARD_MESSAGE => {
+            plain(
+                "already_in_progress",
+                "Already being handled elsewhere — no duplicate was sent.".into(),
+            )
+        }
         O::Failed { message } => Ok(json!({
             "kind": "failed",
             "summary": "Failed: the action is still pending.",

@@ -10,7 +10,7 @@
         hx-get="/api/actions/<%= action.id %>/preview"
         hx-target="#preview-modal-content"
         hx-swap="innerHTML"
-        onclick="document.getElementById('preview-modal').classList.remove('hidden')">
+        data-preview-open>
       <td class="px-4 py-3 text-sm text-gray-400">
         <%= new Date(action.createdAt).toLocaleString() %>
       </td>

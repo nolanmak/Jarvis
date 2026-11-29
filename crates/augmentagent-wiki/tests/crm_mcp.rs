@@ -92,6 +92,12 @@ fn tag_enum_offers_romantic_only_with_owner_flag() {
         .as_array()
         .unwrap()
         .contains(&json!("romantic")));
+    for a in [Audience::Shared, Audience::Owner] {
+        let e = enum_of(a);
+        let e = e.as_array().unwrap();
+        assert!(e.contains(&json!("family")), "{a:?}");
+        assert!(e.contains(&json!("tech-friend")), "{a:?}");
+    }
 }
 
 #[test]
@@ -220,4 +226,40 @@ fn serve_io_answers_requests_and_skips_notifications() {
     assert_eq!(lines.len(), 1);
     let v: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(v["id"], 1);
+}
+
+#[test]
+fn roles_show_in_results_and_filter_search_people() {
+    let (d, s) = server(Audience::Shared);
+    std::fs::write(
+        d.path().join("people/sky-fixture.md"),
+        "---\nkind: person\ntags: [friend, tech-friend]\nroles: [engineer, founder, ninja]\n---\n# Sky Fixture\n",
+    )
+    .unwrap();
+    let schema = tool_schemas(Audience::Shared);
+    let search_tool = schema
+        .iter()
+        .find(|t| t["name"] == "search_people")
+        .unwrap();
+    let roles = search_tool["inputSchema"]["properties"]["role"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(roles.len(), 13);
+    assert!(roles.contains(&json!("sales-gtm")));
+
+    let body = |r: &Value| -> Value { serde_json::from_str(&text(r)).unwrap() };
+    let r = call(&s, "get_person", json!({"slug":"sky-fixture"}));
+    assert_eq!(body(&r)["roles"], json!(["engineer", "founder"]));
+
+    let r = call(&s, "search_people", json!({"query":"","role":"founder"}));
+    let v = body(&r);
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["results"][0]["slug"], "sky-fixture");
+    assert_eq!(v["results"][0]["roles"], json!(["engineer", "founder"]));
+
+    let r = call(&s, "search_people", json!({"query":"","role":"designer"}));
+    assert_eq!(body(&r)["total"], 0);
+    let r = call(&s, "search_people", json!({"query":"","role":"ninja"}));
+    assert!(is_error(&r));
+    assert!(text(&r).contains("unknown role"), "{r}");
 }

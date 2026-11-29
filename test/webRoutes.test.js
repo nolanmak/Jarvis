@@ -295,6 +295,12 @@ test("Node rejects bad turn input before calling the socket", async (t) => {
   assert.equal(badVerb.status, 400);
   const reviseNoNote = await call("POST", "/api/web/approvals/a1", { verb: "revise" });
   assert.equal(reviseNoNote.status, 400);
+  const scheduleNoWhen = await call("POST", "/api/web/approvals/a1", { verb: "schedule" });
+  assert.equal(scheduleNoWhen.status, 400);
+  const scheduleBlank = await call("POST", "/api/web/approvals/a1", { verb: "schedule", when: "  " });
+  assert.equal(scheduleBlank.status, 400);
+  const scheduleTooLong = await call("POST", "/api/web/approvals/a1", { verb: "schedule", when: "x".repeat(201) });
+  assert.equal(scheduleTooLong.status, 400);
   assert.equal((await call("PATCH", "/api/web/threads/t1", {})).status, 400);
   assert.equal(daemon.requests.length, 0);
 });
@@ -379,6 +385,50 @@ test("approvals list pending actions newest first and resolve through the daemon
   assert.deepEqual(resolved.body, { outcome: { kind: "sent", summary: "Sent to b" } });
   const { v, ...req } = daemon.requests[0];
   assert.deepEqual(req, { op: "action.resolve", action_id: "act-new", verb: "revise", note: "shorter" });
+});
+
+// #2816 — scheduled sends are their own group with their send time, soonest
+// first; the daemon adds actions.scheduledAtMs, so before it migrates the
+// group reads as empty.
+test("approvals list scheduled sends separately with their send time", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, outcome: { kind: "scheduled", summary: "s" } }));
+  const { call } = await startApp(t);
+  const before = await call("GET", "/api/web/approvals");
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.body.scheduled, []);
+
+  const db = getDb();
+  db.exec("ALTER TABLE actions ADD COLUMN scheduledAtMs INTEGER");
+  const insert = db.prepare(
+    `INSERT INTO actions(id,messageId,fromEmail,subject,draftBody,status,createdAt,updatedAt,scheduledAtMs)
+     VALUES (?,?,?,?,?,?,?,?,?)`,
+  );
+  insert.run("sch-late", "m-sl", "d@example.com", "Late", "d", "scheduled", 4000, 4000, 9_000_000);
+  insert.run("sch-soon", "m-ss", "e@example.com", "Soon", "d", "scheduled", 5000, 5000, 8_000_000);
+  insert.run("sch-firing", "m-sf", "f@example.com", "Firing", "d", "sending", 6000, 6000, 7_000_000);
+  const list = (await call("GET", "/api/web/approvals")).body;
+  assert.deepEqual(list.scheduled.map((a) => [a.id, a.scheduledAtMs]), [["sch-soon", 8_000_000], ["sch-late", 9_000_000]]);
+  assert.ok(!list.actions.some((a) => a.id.startsWith("sch-")), "scheduled sends are not in the pending queue");
+});
+
+test("schedule verbs proxy to action.resolve, with when only on schedule", async (t) => {
+  const daemon = await fakeDaemon(t, () => ({ ok: true, outcome: { kind: "scheduled", summary: "Scheduled for Mon 9:00 AM.", local: "Mon 9:00 AM" } }));
+  const { call } = await startApp(t);
+  const scheduled = await call("POST", "/api/web/approvals/a1", { verb: "schedule", when: " next-0900 " });
+  assert.equal(scheduled.status, 200);
+  assert.equal(scheduled.body.outcome.local, "Mon 9:00 AM");
+  for (const verb of ["send_now", "cancel_schedule", "back_to_queue"]) {
+    assert.equal((await call("POST", "/api/web/approvals/a1", { verb, when: "ignored" })).status, 200, verb);
+  }
+  assert.deepEqual(
+    daemon.requests.map(({ v, ...r }) => r),
+    [
+      { op: "action.resolve", action_id: "a1", verb: "schedule", when: "next-0900" },
+      { op: "action.resolve", action_id: "a1", verb: "send_now" },
+      { op: "action.resolve", action_id: "a1", verb: "cancel_schedule" },
+      { op: "action.resolve", action_id: "a1", verb: "back_to_queue" },
+    ],
+  );
 });
 
 test("watcher re-emits the boundary row only after a new commit", async (t) => {

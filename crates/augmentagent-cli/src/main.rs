@@ -1574,6 +1574,12 @@ enum WhatsappOp {
     /// or a number) as an approval card. Nothing is sent automatically:
     /// Approve hands you the text and a WhatsApp link to send it.
     Compose(whatsapp_compose::ComposeArgs),
+    /// #2838 — the Mac sender's queue for WhatsApp Desktop sends
+    /// (`scripts/whatsapp/send.py`). Sender-only.
+    Outbox {
+        #[command(subcommand)]
+        op: whatsapp_history::OutboxOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4145,7 +4151,7 @@ async fn main() -> Result<()> {
 
             // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
             if !dry_run {
-                if let Some(webhook) = tabagent_handoff::start(shutdown.clone()).await {
+                if let Some(webhook) = tabagent_handoff::start(shutdown.clone(), Arc::clone(&store)).await {
                     tasks.push(webhook);
                 }
             }
@@ -5385,6 +5391,7 @@ async fn main() -> Result<()> {
             WhatsappOp::Compose(args) => {
                 whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
             }
+            WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -14970,12 +14977,16 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        // A redraft takes seconds; the card may have been approved, skipped
+        // or superseded by a newer compose meanwhile. Only a still-pending
+        // card takes the new text — never resurrect a resolved one.
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist revision: {error}"),
+            },
+        }
         tracing::info!(action_id, platform = %action.email.platform, "revise: new draft persisted");
         ApprovalActionOutcome::Revised {
             email: action.email,
@@ -15236,12 +15247,13 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist GitHub revision: {error}"),
+            },
+        }
         let _ = self.store.reset_nudge_schedule(action_id);
         tracing::info!(action_id, "github revise: new draft persisted");
         ApprovalActionOutcome::Revised {

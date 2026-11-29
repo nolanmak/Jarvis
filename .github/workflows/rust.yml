@@ -468,6 +468,12 @@ jobs:
     # rust-cache.yml warm job runs the same check.
     name: check (macos-latest)
     runs-on: macos-latest
+    # macOS batching (docs/ci/macos-batching.md): on main one run of this job
+    # is in progress and at most one waits; a newer push replaces the waiting
+    # one. The workflow-level policy cancels a pull request's superseded runs.
+    concurrency:
+      group: "${{ github.workflow }}-macos-check-${{ github.event.pull_request.number || github.ref }}"
+      cancel-in-progress: false
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
