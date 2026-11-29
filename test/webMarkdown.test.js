@@ -75,7 +75,7 @@ test('GFM pipe tables render as a scrollable table', () => {
       '<tr><td>Apple</td><td>Red</td></tr>' +
       '<tr><td><strong>Lime</strong></td><td><a href="https://example.com" rel="noopener noreferrer" target="_blank">green</a></td></tr>'));
   // Outer pipes are optional; alignment comes from the delimiter row.
-  assert.equal(renderMarkdown('a | b | c\n:-- | :-: | --:\n1 | 2 | 3'),
+  assert.equal(renderMarkdown('a | b | c\n:--- | :---: | ---:\n1 | 2 | 3'),
     TABLE('<th>a</th><th class="align-center">b</th><th class="align-right">c</th>',
       '<tr><td>1</td><td class="align-center">2</td><td class="align-right">3</td></tr>'));
   // Short rows are padded, long rows are cut, \| is a literal pipe, a header-only table is fine.
