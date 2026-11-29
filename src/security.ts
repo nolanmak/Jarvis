@@ -307,7 +307,7 @@ export function loginPageHandler(req: Request, res: Response): void {
     .send(
       "<!doctype html><meta charset=utf-8>" +
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'\">" +
-        "<title>AugmentAgent login</title>" +
+        "<title>Jarvis login</title>" +
         "<form method=post action=/login>" +
         "<p>Dashboard API key:</p>" +
         "<input name=key type=password autofocus style='width:24rem'>" +
