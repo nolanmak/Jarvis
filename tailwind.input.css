@@ -88,6 +88,13 @@
   .j-mark::after { content: ""; position: absolute; right: 4px; bottom: 5px; width: 5px; height: 5px; border-radius: 50%; background: #4f8cff; }
   .j-mark-lg { width: 48px; height: 48px; border-radius: 14px; font-size: 24px; }
   .j-mark-lg::after { right: 7px; bottom: 9px; width: 7px; height: 7px; }
+  .j-logo { flex: none; width: 28px; height: 28px; }
+  .j-logo-lg { width: 48px; height: 48px; }
+
+  /* Legacy nav: one sideways-scrolling row so phones never get a wide page. */
+  .j-navscroll { overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch; }
+  .j-navscroll::-webkit-scrollbar { display: none; }
+  .j-navscroll > a { flex: none; display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; scroll-snap-align: start; }
 
   .j-btn { display: inline-grid; place-items: center; min-width: 44px; height: 44px; padding: 0 10px; border-radius: 10px;
     color: rgb(var(--j-muted)); cursor: pointer; list-style: none; transition: background .12s, color .12s, transform .08s; }
@@ -141,7 +148,7 @@
 
   .j-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 100%;
     padding: 32px 24px; text-align: center; color: rgb(var(--j-muted)); animation: j-fade .3s ease-out; }
-  .j-empty .j-mark { margin-bottom: 10px; }
+  .j-empty .j-mark, .j-empty .j-logo { margin-bottom: 10px; }
   .j-empty .j-btn-text { margin-top: 14px; }
   .j-empty-title { font-size: 17px; font-weight: 600; color: rgb(var(--j-fg)); letter-spacing: -0.01em; }
 
@@ -216,6 +223,18 @@
   .j-prose pre { overflow-x: auto; padding: 12px 14px; border-radius: 10px; background: rgb(var(--j-panel)); border: 1px solid rgb(var(--j-line)); }
   .j-prose pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
   .j-prose .attachment { font-size: 14px; color: rgb(var(--j-muted)); font-style: italic; }
+  .j-prose h3, .j-prose h4, .j-prose h5, .j-prose h6 { font-weight: 650; line-height: 1.3; }
+  .j-prose h3 { font-size: 1.2em; } .j-prose h4 { font-size: 1.1em; } .j-prose h5 { font-size: 1em; }
+  .j-prose h6 { font-size: .9em; color: rgb(var(--j-muted)); }
+  .j-prose * + :is(h3, h4, h5, h6) { margin-top: 1.1em; }
+  .j-prose .j-table { max-width: 100%; overflow-x: auto; border: 1px solid rgb(var(--j-line)); border-radius: 10px; }
+  .j-prose table { border-collapse: collapse; font-size: .94em; width: max-content; min-width: 100%; overflow-wrap: break-word; }
+  .j-prose th, .j-prose td { padding: 6px 12px; text-align: left; vertical-align: top; overflow-wrap: normal; border-bottom: 1px solid rgb(var(--j-line)); }
+  .j-prose th { font-weight: 650; background: rgb(var(--j-panel)); white-space: nowrap; }
+  .j-prose td { min-width: 6em; max-width: 20em; }
+  .j-prose tbody tr:last-child td { border-bottom: 0; }
+  .j-prose th + th, .j-prose td + td { border-left: 1px solid rgb(var(--j-line)); }
+  .j-prose .align-center { text-align: center; } .j-prose .align-right { text-align: right; }
 
   /* Composer: pinned to the bottom of the chat pane inside the dvh layout. */
   .j-composer-wrap { flex: none; padding: 8px 12px 10px; background: linear-gradient(to bottom, rgb(var(--j-bg) / 0), rgb(var(--j-bg)) 30%); }
@@ -247,7 +266,7 @@
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); animation: j-fade .2s ease-out; }
   .j-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: rgb(var(--j-muted)); }
   .j-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; background: rgb(var(--j-elev)); color: rgb(var(--j-fg)); }
-  .j-card-to { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .j-card-to { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .j-card-time { flex: none; font-size: 12px; color: rgb(var(--j-faint)); }
   .j-card-subject { font-weight: 600; overflow-wrap: anywhere; }
   .j-card-preview { position: relative; max-height: 9.6em; overflow: hidden; padding: 10px 12px; border-radius: 10px; cursor: pointer;
@@ -261,12 +280,32 @@
   .j-revise { display: flex; flex-direction: column; gap: 8px; }
   .j-revise[hidden] { display: none; }
   .j-revise .j-btn-text { justify-content: center; }
+  /* #2816 — Schedule picker, proposed send time, Scheduled section */
+  .j-schedule { display: flex; flex-direction: column; gap: 8px; }
+  .j-schedule[hidden] { display: none; }
+  .j-schedule-label { font-size: 13px; color: rgb(var(--j-muted)); }
+  .j-schedule-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .j-schedule-presets .j-chip { justify-content: center; border-radius: 10px; }
+  .j-schedule-custom { display: flex; gap: 8px; }
+  .j-schedule-custom .j-input { flex: 1; min-width: 0; }
+  .j-card-sends, .j-card-when { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; color: rgb(var(--j-warn)); }
+  .j-card-when { font-size: 15px; color: rgb(var(--j-fg)); }
+  .j-card-sends .j-icon, .j-card-when .j-icon { width: 16px; height: 16px; flex: none; }
+  .j-scheduled { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+  .j-scheduled .j-section { padding: 6px 2px 0; }
+  .j-card-scheduled { border-style: dashed; }
+  .j-badge.j-badge-quiet { background: rgb(var(--j-elev)); color: rgb(var(--j-muted)); }
+  .j-card-scheduled .j-card-actions .j-btn-solid { flex-basis: 100%; }
+  .j-btn-danger { color: rgb(var(--j-danger)); }
   .j-body .j-input:focus-visible, .j-body .j-search input:focus-visible { outline: none; }
   .j-note, .j-copy-text { height: auto; padding: 10px 12px; resize: vertical; line-height: 1.5; }
   .j-badge { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
     font-size: 11px; font-weight: 700; vertical-align: middle; background: rgb(var(--j-solid)); color: #fff; }
   .j-badge:empty { display: none; }
   .j-rail .j-rail-toggle { font-size: 22px; }
+  .j-rail-toggle { position: relative; }
+  .j-toggle-badge { position: absolute; top: 2px; right: 0; pointer-events: none; }
+  .j-rail-backdrop { display: none; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / .45); animation: j-dim .16s ease-out; }
   .j-tabbar .j-badge { position: absolute; top: 6px; left: calc(50% + 6px); }
   .j-outcome { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 14px; overflow-wrap: anywhere;
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); border-left: 3px solid rgb(var(--j-ok)); animation: j-pop .16s ease-out; }
@@ -290,9 +329,15 @@
     .j-composer-wrap { padding: 8px 24px 14px; }
     .j-log { padding: 28px 24px 8px; gap: 16px; }
   }
+  /* Small laptops, split screen, tablets in landscape: the sidebar narrows and
+     the rail becomes an overlay drawer, closed until the header toggle opens
+     it, so the chat column keeps at least 480 px. Esc or the backdrop closes it. */
   @media (min-width: 768px) and (max-width: 1199px) {
-    [data-rail="auto"] .j-rail { display: none; }
-    [data-rail="open"] .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; box-shadow: var(--j-shadow); }
+    .j-app { grid-template-columns: clamp(220px, 24vw, 280px) minmax(0, 1fr); }
+    .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; display: none; width: min(360px, calc(100vw - 64px));
+      box-shadow: var(--j-shadow); animation: j-drawer .16s ease-out; }
+    [data-rail="open"] .j-rail { display: flex; }
+    [data-rail="open"] .j-rail-backdrop { display: block; }
   }
   @media (max-width: 767px) { .j-rail-toggle { display: none; } }
   @media (hover: hover) and (pointer: fine) {
@@ -303,7 +348,7 @@
     .j-body { font-size: 14px; }
     .j-composer-hint { display: block; }
     .j-chip { min-height: 32px; padding: 0 12px; font-size: 13px; }
-    .j-card-actions .j-btn-text, .j-revise .j-btn-text { min-height: 34px; font-size: 13px; }
+    .j-card-actions .j-btn-text, .j-revise .j-btn-text, .j-schedule .j-btn-text { min-height: 34px; font-size: 13px; }
     .j-menu-panel > *, .j-option, .j-link-btn { min-height: 38px; font-size: 14px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -312,4 +357,6 @@
 }
 @keyframes j-pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
 @keyframes j-pulse { 50% { opacity: .35; } }
+@keyframes j-dim { from { opacity: 0; } }
+@keyframes j-drawer { from { transform: translateX(24px); opacity: 0; } }
 @keyframes j-fade { from { opacity: 0; transform: translateY(4px); } }

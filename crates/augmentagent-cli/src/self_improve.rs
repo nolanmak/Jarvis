@@ -61,6 +61,8 @@ mod adoption_acceptance;
 mod adopted_execution;
 #[path = "self_improve_adoption.rs"]
 mod adoption;
+#[path = "self_improve_agent_claims.rs"]
+mod agent_claims;
 #[path = "self_improve_linked_claims.rs"]
 mod linked_claims;
 #[cfg(test)]
@@ -94,6 +96,10 @@ mod review_recovery;
 mod nightly_review;
 #[path = "self_improve_stale_prs.rs"]
 mod stale_prs;
+/// `augmentagent stale-pr-sweep`: finish pull requests nobody is working.
+pub async fn stale_pr_sweep(repo_root: &Path, dry_run: bool, only: Option<u64>) -> Result<()> {
+    stale_prs::run_command(repo_root, dry_run, only).await.map(|_| ())
+}
 #[cfg(test)]
 #[path = "self_improve_manual_pr_routing_tests.rs"]
 mod manual_pr_routing_tests;
@@ -178,6 +184,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
@@ -500,6 +507,10 @@ fn rest_issue_candidates(v: &serde_json::Value) -> Vec<RestIssue> {
             if has_gave_up_label(iss) || has_label(iss, SLICED_LABEL) || has_label(iss,MANUAL_ENGINEERING_LABEL) {
                 // #2373: never drop a candidate silently.
                 tracing::debug!(issue=number,"skip: excluded by gave-up, sliced or manual-engineering label");
+                return None;
+            }
+            if let Some(reason)=agent_claims::label_skip(iss) {
+                info!(issue=number,"{reason}");
                 return None;
             }
             if epics::is_epic(iss) {
@@ -1121,6 +1132,9 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
     let due_retries=crate::autoship_workflow::retry_recovery::due_issues(&workflow::path(),&repository,chrono::Utc::now().timestamp_millis())?;
     if let Some(rows)=issues.as_array() {epics::flag_childless_epics(repo_root,rows).await;}
     let rest_issues=rest_issue_candidates(&issues);
+    // Claims shared with the other agents: an assignee other than autoship.
+    let autoship_login=agent_claims::autoship_login(repo_root).await;
+    let assigned=agent_claims::foreign_assigned(&issues,autoship_login.as_deref());
     qualification_retries.extend(picker_fairness::publish_retries(&rest_issues,&owner_controls,&repository));
     let candidates=picker_fairness::candidates(rest_issues,
         &qualification_retries,&owner_controls,&repository,chrono::Utc::now().timestamp_millis())?;
@@ -1168,6 +1182,18 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
         let retry_due=qualification_retries.contains(&iss.number) || due_retries.contains(&iss.number);
         if owner_controls.daily_ledger_holds(&ledger, today, &repository, iss.number, retry_due) {
             info!(issue = iss.number, "skip: already attempted today (#851 ledger)");
+            continue;
+        }
+        // Another agent's claim is a selection skip: no comment, label,
+        // ledger row or attempt.
+        if let Some(who)=assigned.get(&iss.number) {
+            info!(issue=iss.number,assignees=?who,"skip: assigned to another account; claimed");
+            continue;
+        }
+        let own_pr=owner_controls.selection_snapshot(&repository,iss.number).ok().flatten().and_then(|snapshot|snapshot.pr);
+        let closing=agent_claims::claimed_by_pr(repo_root,&repository,iss.number,own_pr).await?;
+        if !closing.is_empty() {
+            info!(issue=iss.number,prs=?closing,"skip: an open PR from another branch closes this issue; claimed");
             continue;
         }
         let RestIssue {
@@ -1232,6 +1258,8 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
         owner_controls.require_current_history()?;
         if !dry_run && owner_recoveries.contains(&number) && !owner_requalification::reserve(&workflow::path(),&repository,number,chrono::Utc::now().timestamp_millis())
             .map_err(|error|error.context(RecoveryHistoryUnavailable))? {continue;}
+        // Tell the other agents before any work starts; the sweep repairs it.
+        if !dry_run {agent_claims::mark(repo_root,&repository,number).await;}
         return Ok(Some(candidate));
     }
     // #955 — nothing to build, so this is the tick that can afford to give
@@ -11548,8 +11576,9 @@ async fn pick_issue_for_repo(
     repo_dir: &Path,
     store: &Store,
 ) -> Result<Option<Issue>> {
-    let stdout = complete_repository_inventory(repo_dir,"issue",Some(&repo.full_name),"number,title,body,labels,author").await?;
+    let stdout = complete_repository_inventory(repo_dir,"issue",Some(&repo.full_name),"number,title,body,labels,author,assignees").await?;
     let issues = serde_json::Value::Array(filter_inventory_label(&stdout,FIXABLE_LABEL)?);
+    let autoship_login=agent_claims::autoship_login(repo_dir).await;
     if let Ok(rows)=serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {epics::flag_childless_epics(repo_dir,&rows).await;}
     let owner_controls=workflow::FreshIssueControls::open()?;
     let mut unavailable_history=None;
@@ -11560,6 +11589,15 @@ async fn pick_issue_for_repo(
         }
         if has_label(&iss,MANUAL_ENGINEERING_LABEL) {
             info!(repo=%repo.full_name,issue=number,"skip: manual engineering routing");
+            continue;
+        }
+        if let Some(reason)=agent_claims::label_skip(&iss) {
+            info!(repo=%repo.full_name,issue=number,"{reason}");
+            continue;
+        }
+        let assignees=agent_claims::foreign_assignees(&iss,autoship_login.as_deref());
+        if !assignees.is_empty() {
+            info!(repo=%repo.full_name,issue=number,?assignees,"skip: assigned to another account; claimed");
             continue;
         }
         if epics::is_epic(&iss) {
@@ -11619,6 +11657,11 @@ async fn pick_issue_for_repo(
         // gh-side dedup: an open PR on our per-issue branch already exists.
         if has_open_agent_pr_remote(&repo.full_name, repo_dir, number).await? {
             info!(repo = %repo.full_name, issue = number, "skip: open agent PR (dedup)");
+            continue;
+        }
+        let closing=agent_claims::claimed_by_pr(repo_dir,&repo.full_name,number,None).await?;
+        if !closing.is_empty() {
+            info!(repo=%repo.full_name,issue=number,prs=?closing,"skip: an open PR from another branch closes this issue; claimed");
             continue;
         }
         let author = iss
@@ -13150,35 +13193,6 @@ impl AutoPrLoop {
                         }
                     }
                 }
-                // PRs idle for two days get a merge / continue / close
-                // verdict on the same hourly scheduler.
-                tokio::select! {
-                    _ = canary_stop.cancelled() => return Ok(()),
-                    result = stale_prs::run_if_due(&canary_root) => {
-                        if let Err(error) = result {
-                            warn!("autoship stale PR sweep incomplete: {error:#}");
-                        }
-                    }
-                }
-                // The reviewer lease is refused while a shipping workflow holds
-                // one, which at the top of a busy hour is always. A due pass
-                // retries between ticks until the next hourly turn.
-                for _ in 0..stale_prs::RETRIES_PER_HOUR {
-                    if !stale_prs::pending() { break; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(stale_prs::RETRY_INTERVAL) => {}
-                    }
-                    if gh_budget::low(&canary_root, "stale PR sweep").await { continue; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        result = stale_prs::run_if_due(&canary_root) => {
-                            if let Err(error) = result {
-                                warn!("autoship stale PR sweep incomplete: {error:#}");
-                            }
-                        }
-                    }
-                }
             }
         };
         let shipping = self.run_with(shutdown, move || {
@@ -13212,6 +13226,9 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // `autoship-working` follows the store, so a crash or an
+                    // ending outside the builder cannot leave it on an issue.
+                    if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}
                 }
                 merged
             })

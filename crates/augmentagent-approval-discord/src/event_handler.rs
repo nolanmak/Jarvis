@@ -419,6 +419,28 @@ impl EventHandler for Handler {
             }
         }
 
+        // #2798 — `/crm` in the private Jarvis server and in the servers of
+        // the extra conversation channels (where its output is shared-view).
+        if self.state.wiki_root.is_some() && self.state.allowed_user_id.is_some() {
+            let channels = self.state.conversation_channels();
+            let http = Arc::clone(&ctx.http);
+            tokio::spawn(async move {
+                let mut guilds = Vec::new();
+                for channel in channels {
+                    if let Ok(Channel::Guild(c)) = channel.to_channel(&http).await {
+                        if !guilds.contains(&c.guild_id) {
+                            guilds.push(c.guild_id);
+                        }
+                    }
+                }
+                for guild in guilds {
+                    if let Err(error) = guild.create_command(&http, crate::crm_cmd::crm_command()).await {
+                        warn!("could not register Discord /crm command: {error}");
+                    }
+                }
+            });
+        }
+
         // #1396 — tell the owner about turns the previous process died on.
         // They are already closed in the store; drained so a re-identify
         // does not repeat the notice.
@@ -1065,6 +1087,49 @@ impl EventHandler for Handler {
                 match command.edit_response(&ctx.http,EditInteractionResponse::new().content(reply)).await {
                     Ok(posted)=>mirror_interaction_output(&ctx,posted,command.user.id,command.guild_id).await,
                     Err(error)=>warn!("could not post Discord voice command result: {error}"),
+                }
+            }
+            Interaction::Command(command) if command.data.name == "crm" => {
+                let surface = crate::crm_cmd::CrmSurface {
+                    is_owner: is_authorized(self.state.allowed_user_id, command.user.id),
+                    is_direct_message: command.guild_id.is_none()
+                        && command.channel.as_ref().is_some_and(|c| c.kind == ChannelType::Private),
+                    channel_id: command.channel_id.get(),
+                    parent_id: command.channel.as_ref().and_then(|c| c.parent_id).map(|p| p.get()),
+                    private_channel_id: self.state.query_channel_id.map(|c| c.get()),
+                };
+                let audience = crate::crm_cmd::crm_audience(surface);
+                let private = audience == augmentagent_wiki::crm_contacts::Audience::Owner;
+                let defer = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(!private));
+                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                    warn!("could not acknowledge Discord /crm command: {error}");
+                    return;
+                }
+                let reply = if !surface.is_owner {
+                    "Only the configured owner can use /crm.".to_string()
+                } else {
+                    match (self.state.wiki_root.clone(), crate::crm_cmd::parse_crm(&command)) {
+                        (None, _) => "The CRM needs a wiki directory (--wiki-dir).".to_string(),
+                        (_, None) => "Use `/crm who`, `drifting`, `tag` or `stats`.".to_string(),
+                        (Some(root), Some(sub)) => {
+                            let today = chrono::Local::now().date_naive();
+                            // A tag edit holds the same per-page lock as wiki ingest.
+                            let lock = crate::crm_cmd::write_target(&root, &sub);
+                            let run = move || async move {
+                                tokio::task::spawn_blocking(move || crate::crm_cmd::run_crm(&root, &sub, audience, today))
+                                    .await
+                                    .map_err(|e| anyhow::anyhow!(e))
+                            };
+                            let out = match lock {
+                                Some(path) => augmentagent_wiki::with_page_lock(&path, run).await,
+                                None => run().await,
+                            };
+                            out.unwrap_or_else(|e| format!("The CRM command failed: {e}"))
+                        }
+                    }
+                };
+                if let Err(error) = command.edit_response(&ctx.http, EditInteractionResponse::new().content(reply)).await {
+                    warn!("could not post Discord /crm result: {error}");
                 }
             }
             Interaction::Component(comp) => {

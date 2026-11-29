@@ -195,6 +195,62 @@ reply. Teammate coverage (#1700) applies to group cards: a rostered teammate
 answering the asker retires the card. Configure teammates by phone number; a
 teammate seen only as an unmapped `@lid` never matches.
 
+## Start a new message (#2829)
+
+`augmentagent whatsapp compose --to <me|person|number> --body "…" --post`
+raises a card for a message nobody sent you. `me` is your own number (the
+handle of the iMessage owner binding); a person resolves through the wiki's
+`whatsapp:` identities, then their `phone:` numbers. Groups and `@lid` chats
+are refused. Approve works exactly as above: the text plus a `wa.me` link to
+paste, confirmed by the archive. A `deny-outbound` chat is refused at compose
+and at Approve. Without `--post` it only previews. Jarvis can raise these
+cards from chat.
+
+## Automatic send from the Mac (#2838)
+
+With the Mac sender installed and `AUGMENTAGENT_WHATSAPP_MAC_SEND_ENABLED=1` on
+the agent, Approve on a 1:1 WhatsApp card (reply or compose) queues the text
+instead of handing it to you. `scripts/whatsapp/send.py`, on the Mac where
+WhatsApp Desktop is signed in, claims it over the same SSH transport as the
+iMessage sender, opens `whatsapp://send?phone=<digits>&text=<text>`, and presses
+Return through System Events, only while WhatsApp is the frontmost app.
+
+Pressing Return is not proof. The action stays `approved` until the archive
+shows the message, then becomes `sent`. If it never shows up within
+`AUGMENTAGENT_WHATSAPP_MANUAL_SEND_WINDOW_MINS` it becomes `error` ("WhatsApp
+send not confirmed in the archive; check WhatsApp, nothing is resent"). If the
+sender could not send, the action becomes `error` with the reason ("… could not
+send this (…); nothing was sent. Send it by hand."). Each approved action is
+claimed once and journalled before WhatsApp opens; an interrupted send is
+reported `unknown`, never retyped.
+
+Approve falls back to the manual hand-off above when the flag is off, when the
+sender has not checked in for three minutes, when it reports an error, and for
+groups and `@lid` chats (the URL scheme needs a phone number). Outbound
+denials refuse Approve either way.
+
+**Accessibility.** Pressing Return needs the Accessibility permission for the
+Python that runs the job. Without it the sender reports "Accessibility
+permission missing for the WhatsApp sender" in its heartbeat, claims nothing,
+and approvals fall back to the manual hand-off. Grant it in System Settings →
+Privacy & Security → Accessibility (and allow it to control System Events the
+first time macOS asks); nothing works around it.
+
+Install on the Mac (same key-based SSH setup as the iMessage sender):
+
+```sh
+python3 scripts/whatsapp/send.py --remote agent@agent-host --agent-dir /home/agent/Jarvis   # once by hand, to accept prompts
+python3 scripts/whatsapp/schedule.py --job send -- --remote agent@agent-host --agent-dir /home/agent/Jarvis
+```
+
+The job runs every 15 seconds (`--every-seconds`), logs to
+`~/Library/Logs/augmentagent/whatsapp-send.log`, and prints the Python
+executable to grant. `--chat-wait` (default 4 s) is how long WhatsApp gets to
+open the chat. Update by pulling the Mac checkout (the iMessage `update` job
+does this); uninstall with `python3 scripts/whatsapp/schedule.py --job send
+--uninstall`. Then set `AUGMENTAGENT_WHATSAPP_MAC_SEND_ENABLED=1` on the agent
+and restart it.
+
 ## Ask Jarvis about a conversation
 
 Ask for a topic or contact, for example “What did we decide about the cabin on

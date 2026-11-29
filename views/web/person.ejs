@@ -1,0 +1,111 @@
+<%- include('people-head', { title: person.name, active }) %>
+<% const ago = (d) => d === null ? '—' : d === 0 ? 'today' : d + ' d ago'; %>
+<% const n = (v) => v === null || v === undefined ? '—' : v; %>
+<% const SOCIAL = { linkedin: (v) => /^https?:/.test(v) ? v : (/^urn:/.test(v) ? '' : 'https://www.linkedin.com/in/' + encodeURIComponent(v)), instagram: (v) => 'https://instagram.com/' + encodeURIComponent(v.replace(/^@/, '')), twitter: (v) => 'https://x.com/' + encodeURIComponent(v.replace(/^@/, '')), email: (v) => 'mailto:' + v }; %>
+<div class="mx-auto flex max-w-5xl flex-col gap-4 px-4 py-4">
+  <div class="flex flex-wrap items-center gap-3">
+    <a href="/people" class="text-sm text-j-muted hover:text-j-fg">← People</a>
+    <h1 class="text-xl font-semibold"><%= person.name %></h1>
+    <%- include('people-tags', { tags: person.tags }) %>
+    <%- include('people-roles', { roles: person.roles }) %>
+    <% if (person.drifting) { %><span class="j-tag text-j-warn">drifting · <%= person.daysSinceLast %> d (target <%= person.driftThreshold %> d)</span><% } %>
+    <% if (person.awaitingReplyDays) { %><span class="j-tag text-j-warn">awaiting reply <%= person.awaitingReplyDays %> d</span><% } %>
+  </div>
+
+  <div class="grid gap-4 md:grid-cols-3">
+    <section class="j-card md:col-span-1">
+      <h2 class="j-section" style="padding:0">Strength</h2>
+      <div class="flex items-baseline gap-2"><span class="text-3xl font-semibold tabular-nums"><%= person.score === null ? '—' : Math.round(person.score) %></span><span class="text-sm text-j-muted"><%= person.band %></span></div>
+      <%- meter(person.score, 'Strength score') %>
+      <dl class="grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
+        <dt class="text-j-muted">Messages, 365 d</dt><dd class="tabular-nums"><%= n(person.msgs365d) %></dd>
+        <dt class="text-j-muted">DMs</dt><dd class="tabular-nums"><%= n(person.breakdown.dm) %></dd>
+        <dt class="text-j-muted">Email</dt><dd class="tabular-nums"><%= n(person.breakdown.email) %></dd>
+        <dt class="text-j-muted">Group messages</dt><dd class="tabular-nums"><%= n(person.breakdown.groupMsgs) %></dd>
+        <dt class="text-j-muted">Shared groups</dt><dd class="tabular-nums"><%= n(person.breakdown.sharedGroups) %></dd>
+        <dt class="text-j-muted">Last from them</dt><dd><%= ago(person.daysSinceLast) %></dd>
+        <dt class="text-j-muted">Responsiveness</dt><dd><%= person.responsiveness === null ? '—' : Math.round(person.responsiveness * 100) + '%' %></dd>
+        <dt class="text-j-muted">Awaiting your reply</dt><dd><%= person.awaitingReplyDays ? person.awaitingReplyDays + ' d' : 'no' %></dd>
+        <dt class="text-j-muted">Channels</dt><dd><%= person.channels.map((c) => platformLabel(c)).join(', ') || '—' %></dd>
+        <dt class="text-j-muted">Computed</dt><dd><%= n(person.computed) %></dd>
+      </dl>
+      <p class="text-xs text-j-faint">Live from the message index: <%= activity.sent %> sent, <%= activity.received %> received (<%= activity.dmMessages %> DM, <%= activity.groupMessages %> group) in the last year.</p>
+    </section>
+
+    <section class="j-card md:col-span-2">
+      <h2 class="j-section" style="padding:0">Activity by week</h2>
+      <%- timelineChart %>
+      <p class="text-xs text-j-faint">Counts only. Message bodies are not shown here.</p>
+    </section>
+  </div>
+
+  <div class="grid gap-4 md:grid-cols-2">
+    <section class="j-card">
+      <h2 class="j-section" style="padding:0">Identities</h2>
+      <% const ids = Object.entries(person.identities); %>
+      <% if (!ids.length) { %><p class="text-sm text-j-faint">None recorded.</p><% } %>
+      <dl class="grid gap-x-3 gap-y-1 text-sm" style="grid-template-columns:auto 1fr">
+        <% ids.forEach(([k, v]) => { %>
+        <dt class="text-j-muted"><%= platformLabel(k) %></dt>
+        <dd class="break-all"><% [].concat(v).forEach((one, i) => { const href = SOCIAL[k] ? SOCIAL[k](String(one)) : ''; %><%= i ? ', ' : '' %><% if (href) { %><a class="underline" href="<%= href %>" rel="noopener noreferrer" target="_blank"><%= one %></a><% } else { %><%= one %><% } %><% }) %></dd>
+        <% }) %>
+      </dl>
+    </section>
+
+    <section class="j-card">
+      <h2 class="j-section" style="padding:0">Edit</h2>
+      <% if (saved) { %><p class="text-sm text-j-ok">Saved.</p><% } %>
+      <form method="post" action="/people/<%= encodeURIComponent(person.slug) %>" class="flex flex-col gap-3 text-sm">
+        <fieldset class="flex flex-col gap-2">
+          <legend class="mb-1 text-j-muted">Tags <span class="text-xs text-j-faint">(yours win over the classifier's: <% if (person.tagsClassifier.length) { %><%- person.tagsClassifier.map((t) => tagLabel(t)).join(', ') %><% } else { %>none<% } %>)</span></legend>
+          <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="user"<%= person.tagsUser ? ' checked' : '' %>> Use my tags</label>
+          <div class="flex flex-wrap gap-2 pl-6">
+            <% vocabulary.forEach((t) => { const on = (person.tagsUser || person.tagsClassifier).includes(t); %>
+            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="tags_user" value="<%= t %>"<%= on ? ' checked' : '' %><% if (ownerOnlyTags.includes(t)) { %> aria-label="<%= t %>" title="<%= t %>"<% } %>> <%- tagLabel(t) %><%= person.tagsSuggested.includes(t) ? ' (suggested)' : '' %></label>
+            <% }) %>
+          </div>
+          <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="classifier"<%= person.tagsUser ? '' : ' checked' %>> Use the classifier's tags</label>
+        </fieldset>
+        <fieldset class="flex flex-col gap-2">
+          <legend class="mb-1 text-j-muted">Roles <span class="text-xs text-j-faint">(what they do, separate from tags)</span></legend>
+          <div class="flex flex-wrap gap-2 pl-6">
+            <% roleVocabulary.forEach((r) => { %>
+            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="roles" value="<%= r %>"<%= person.roles.includes(r) ? ' checked' : '' %>> <%= r %></label>
+            <% }) %>
+          </div>
+        </fieldset>
+        <label class="flex flex-col gap-1"><span class="text-j-muted">Cadence (drifting after this long without hearing from them)</span>
+          <select name="cadence" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
+            <option value="">Not set (30 days)</option>
+            <% cadences.forEach((c) => { %><option value="<%= c %>"<%= person.cadence === c ? ' selected' : '' %>><%= c %></option><% }) %>
+          </select></label>
+        <label class="flex items-center gap-2"><input type="checkbox" name="close" value="on"<%= person.close ? ' checked' : '' %>> Close (LinkedIn engagement opt-in)</label>
+        <div><button type="submit" class="j-btn-text j-btn-solid" style="min-height:36px">Save</button></div>
+      </form>
+    </section>
+  </div>
+
+  <div class="grid gap-4 md:grid-cols-2">
+    <section class="j-card">
+      <h2 class="j-section" style="padding:0">Events</h2>
+      <% if (!person.events.length) { %><p class="text-sm text-j-faint">None recorded.</p><% } %>
+      <ul class="flex flex-col gap-1 text-sm">
+        <% person.events.forEach((e) => { %><li><span class="tabular-nums text-j-muted"><%= e.date || '' %></span> <%= e.kind || 'event' %><% if (e.source_message_id) { %> <code class="text-xs text-j-faint"><%= e.source_message_id %></code><% } %></li><% }) %>
+      </ul>
+    </section>
+    <section class="j-card">
+      <h2 class="j-section" style="padding:0">Tag evidence</h2>
+      <% const ev = Object.entries(person.tagEvidence); %>
+      <% if (!ev.length) { %><p class="text-sm text-j-faint">None recorded.</p><% } %>
+      <dl class="grid gap-x-3 gap-y-1 text-sm" style="grid-template-columns:auto 1fr">
+        <% ev.forEach(([tag, ids]) => { %><dt><%- include('people-tags', { tags: [tag] }) %></dt><dd class="break-all"><% ids.forEach((id) => { %><code class="mr-2 text-xs text-j-muted"><%= id %></code><% }) %></dd><% }) %>
+      </dl>
+      <% if (person.shipLead) { %>
+      <h2 class="j-section" style="padding:8px 0 0">Ship lead</h2>
+      <p class="text-sm"><%= person.shipLead.offering || '—' %><%= person.shipLead.fit !== null ? ' · fit ' + person.shipLead.fit : '' %><%= person.shipLead.stage ? ' · ' + person.shipLead.stage : '' %></p>
+      <% if (person.shipLead.why) { %><p class="text-sm text-j-muted"><%= person.shipLead.why %></p><% } %>
+      <% } %>
+    </section>
+  </div>
+</div>
+<%- include('people-foot') %>

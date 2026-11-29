@@ -52,6 +52,52 @@ test('ATTACH lines render as a Discord pointer and never leak the path', () => {
   assert.equal(renderMarkdown('- item\nATTACH: x'), `<ul><li>item</li></ul>\n${ATTACHMENT}`);
 });
 
+// #2856: headings and GFM pipe tables (live QA showed them as raw text).
+test('# to #### headings render as h3 to h6 inside the bubble', () => {
+  assert.equal(renderMarkdown('# One'), '<h3>One</h3>');
+  assert.equal(renderMarkdown('## QA heading'), '<h4>QA heading</h4>');
+  assert.equal(renderMarkdown('### Three ###'), '<h5>Three</h5>');
+  assert.equal(renderMarkdown('#### **Four** `x`'), '<h6><strong>Four</strong> <code>x</code></h6>');
+  assert.equal(renderMarkdown('intro\n## Next\nbody'), '<p>intro</p>\n<h4>Next</h4>\n<p>body</p>');
+  assert.equal(renderMarkdown('- a\n## H'), '<ul><li>a</li></ul>\n<h4>H</h4>');
+  // Not headings: no space, too many hashes, or inside a code fence.
+  assert.equal(renderMarkdown('#hashtag'), '<p>#hashtag</p>');
+  assert.equal(renderMarkdown('##### five'), '<p>##### five</p>');
+  assert.equal(renderMarkdown('```\n## code\n```'), '<pre><code>## code</code></pre>');
+  assert.equal(renderMarkdown('## <script>alert(1)</script>'), '<h4>&lt;script&gt;alert(1)&lt;/script&gt;</h4>');
+});
+
+const TABLE = (head, body) => `<div class="j-table"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+
+test('GFM pipe tables render as a scrollable table', () => {
+  assert.equal(renderMarkdown('| Fruit | Color |\n| --- | --- |\n| Apple | Red |\n| **Lime** | [green](https://example.com) |'),
+    TABLE('<th>Fruit</th><th>Color</th>',
+      '<tr><td>Apple</td><td>Red</td></tr>' +
+      '<tr><td><strong>Lime</strong></td><td><a href="https://example.com" rel="noopener noreferrer" target="_blank">green</a></td></tr>'));
+  // Outer pipes are optional; alignment comes from the delimiter row.
+  assert.equal(renderMarkdown('a | b | c\n:--- | :---: | ---:\n1 | 2 | 3'),
+    TABLE('<th>a</th><th class="align-center">b</th><th class="align-right">c</th>',
+      '<tr><td>1</td><td class="align-center">2</td><td class="align-right">3</td></tr>'));
+  // Short rows are padded, long rows are cut, \| is a literal pipe, a header-only table is fine.
+  assert.equal(renderMarkdown('| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | 3 |\n| x \\| y | z |'),
+    TABLE('<th>a</th><th>b</th>', '<tr><td>1</td><td></td></tr><tr><td>1</td><td>2</td></tr><tr><td>x | y</td><td>z</td></tr>'));
+  assert.equal(renderMarkdown('| a |\n| --- |'), TABLE('<th>a</th>', ''));
+  // The table ends at a blank line or a line without a pipe.
+  assert.equal(renderMarkdown('before\n| a |\n| --- |\n| 1 |\nafter'),
+    `<p>before</p>\n${TABLE('<th>a</th>', '<tr><td>1</td></tr>')}\n<p>after</p>`);
+});
+
+test('pipes without a delimiter row stay a paragraph', () => {
+  assert.equal(renderMarkdown('| a | b |\n| 1 | 2 |'), '<p>| a | b |<br>| 1 | 2 |</p>');
+  assert.equal(renderMarkdown('| a | b |\n| -- | -- |'), '<p>| a | b |<br>| -- | -- |</p>');
+  assert.equal(renderMarkdown('use a || b'), '<p>use a || b</p>');
+});
+
+test('table cells stay escaped', () => {
+  assert.equal(renderMarkdown('| <script>alert(1)</script> |\n| --- |\n| <img src=x onerror=alert(1)> |'),
+    TABLE('<th>&lt;script&gt;alert(1)&lt;/script&gt;</th>', '<tr><td>&lt;img src=x onerror=alert(1)&gt;</td></tr>'));
+});
+
 // XSS corpus: no output may contain a live tag outside the whitelist, an on* attribute,
 // or a non-http(s) href.
 const XSS_CORPUS = [
@@ -84,8 +130,13 @@ const XSS_CORPUS = [
   '1. <style>body{display:none}</style>',
   '<div style="background:url(javascript:alert(1))">',
   '"><svg onload=alert(1)>',
+  '## <img src=x onerror=alert(1)>',
+  '# [x](javascript:alert(1))',
+  '| <script>alert(1)</script> | b |\n| --- | --- |\n| <img src=x onerror=alert(1)> | [x](javascript:alert(1)) |',
+  '| a" onmouseover="alert(1) |\n| :---: |\n| <svg/onload=alert(1)> |',
+  '| a |\n| --- |\n| ```<script>alert(1)</script>``` |',
 ];
-const ALLOWED_TAG = /^<\/?(p|br|strong|em|code|pre|ul|ol|li|a)(\s|>|$)/;
+const ALLOWED_TAG = /^<\/?(p|br|strong|em|code|pre|ul|ol|li|a|h[3-6]|div|table|thead|tbody|tr|th|td)(\s|>|$)/;
 
 for (const input of XSS_CORPUS) {
   test(`XSS corpus: ${JSON.stringify(input).slice(0, 60)}`, () => {
@@ -101,6 +152,10 @@ for (const input of XSS_CORPUS) {
         assert.match(attrs, /^class="language-[\w+-]+"$/, tag);
       } else if (tag.startsWith('<p ')) {
         assert.equal(attrs, 'class="attachment"');
+      } else if (tag.startsWith('<div ')) {
+        assert.equal(attrs, 'class="j-table"');
+      } else if (tag.startsWith('<th ') || tag.startsWith('<td ')) {
+        assert.match(attrs, /^class="align-(center|right)"$/, tag);
       } else {
         assert.equal(attrs, '', `unexpected attributes in ${tag}`);
       }
@@ -119,4 +174,14 @@ test('XSS corpus specifics: fences, entities and attach payloads stay inert', ()
   assert.equal(renderMarkdown('&lt;script&gt;'), '<p>&amp;lt;script&amp;gt;</p>');
   assert.equal(renderMarkdown('ATTACH: <script>alert(1)</script>'), ATTACHMENT);
   assert.equal(renderMarkdown('[x](javascript:alert(1))'), '<p>[x](javascript:alert(1))</p>');
+});
+
+// Live E2E found approval previews showing Jarvis's internal draft markers
+// (<!--aa:needs-input ...-->, <!--aa:assumes ...-->) as raw text.
+test('stripDraftAnnotations removes aa markers, closed or unterminated', () => {
+  const { stripDraftAnnotations } = require('../dist/web/markdown.logic');
+  assert.equal(stripDraftAnnotations('Hi Jeffrey,\n\nBest,\nNolan\n<!--aa:needs-input\ncontext|terms unknown\n-->'), 'Hi Jeffrey,\n\nBest,\nNolan');
+  assert.equal(stripDraftAnnotations('Skip.\n<!--aa:assumes sender is a bot-->\nMore'), 'Skip.\n\nMore');
+  assert.equal(stripDraftAnnotations('Body\n<!--aa:needs-input\ncut off'), 'Body');
+  assert.equal(stripDraftAnnotations('Keep <!-- normal comment --> text'), 'Keep <!-- normal comment --> text');
 });

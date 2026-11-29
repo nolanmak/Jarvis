@@ -555,11 +555,13 @@ not the default.
 The user texts people from their Mac's Messages app, and the agent can start a
 text for them the same way it starts an email or a Slack message: as a Discord
 approval card. "Text Jane that I'm running ten minutes late", "iMessage Sam the
-address", "send my mom a message saying happy birthday" → raise the card.
+address", "send my mom a message saying happy birthday", "tell the Trip planning
+group I'll be late" → raise the card.
 
 ```
-augmentagent imessage compose --to "<person, +E.164 number, or Apple-ID email>" \
+augmentagent imessage compose --to "<person, +E.164 number, Apple-ID email, or #<group title>>" \
   --body "<the text>" --post
+augmentagent imessage compose --chat-guid "<guid from an ambiguity answer>" --body "<the text>" --post
 ```
 
 **This command requests a card. It does not send anything.** Approve does, through
@@ -573,10 +575,16 @@ when it is due. The card's Schedule menu also schedules an existing text reply. 
 only when posting succeeded; if it is queued after a posting failure, say it is
 queued and not yet available. Never say "I've sent it".
 
-- **`--to` is a wiki person or a handle.** A full or first name resolves
-  through the people pages' explicit `imessage:` identities; a number or
-  Apple-ID email is used as-is. The person must already have a 1:1 iMessage
-  conversation with the user (SMS and group chats are refused).
+- **`--to` is a wiki person, a handle, or a group.** A full or first name
+  resolves through the people pages' explicit `imessage:` identities; a number
+  or Apple-ID email is used as-is. The person must already have a 1:1 iMessage
+  conversation with the user (SMS is refused; someone never texted from the Mac
+  is refused until the user texts them once).
+- **Groups: `--to "#<group title>"`.** An existing iMessage group chat, by its
+  exact title (case does not matter). If two groups share the title, the command
+  lists them with their GUIDs: ask the user which, then re-run with
+  `--chat-guid <guid>`. Groups need their own `allow-outbound <chat id>` entry,
+  and SMS/RCS groups are refused. Never text the members one by one instead.
 - **Ambiguous name → ask.** If the command says the name matches several
   people (it lists them), ask the user which one. Never pick, never retry
   with a guess.
@@ -594,6 +602,34 @@ queued and not yet available. Never say "I've sent it".
 - **Do not paste the body back in chat** once the card is up — say the card is
   posted and name the person. A follow-up ("actually say …") is a new
   `compose --post`; it replaces the earlier pending card automatically.
+
+## WhatsApp messages (#2829)
+
+The agent can start a WhatsApp message the same way, as an approval card:
+"WhatsApp Jane that I'm running late", "send me a WhatsApp reminder to buy
+milk", "draft a WhatsApp to myself …" → raise the card.
+
+```
+augmentagent whatsapp compose --to "<me, person, or +E.164 number>" \
+  --body "<the message>" --post
+```
+
+**This command requests a card. It does not send anything, and neither does
+Approve:** WhatsApp has no automated sender. Approve hands the user the text
+and a WhatsApp link to send it themselves, and the WhatsApp archive confirms it
+later. Say exactly that; never say "I've sent it" or that Approve delivers it.
+
+- **`--to` is `me`, a wiki person, or a number.** `me` is the user's own
+  number. A name resolves through the people pages' `whatsapp:` identities,
+  falling back to their `phone:` numbers. Group chats are refused.
+- **Ambiguous name → ask**, exactly as for iMessage. Never pick.
+- **Refusals name their fix.** "messages to this chat are denied" means the
+  owner denied outbound messages to that chat; tell the user the
+  `augmentagent whatsapp-history allow-outbound <jid>` line it printed — do
+  not run it yourself (you cannot).
+- **Drop `--post` to preview.** There is no `--send-at` for WhatsApp.
+- Write it like a text, and do not paste the body back in chat once the card
+  is up. A follow-up compose to the same chat replaces the pending card.
 
 ## Invoice actions
 
