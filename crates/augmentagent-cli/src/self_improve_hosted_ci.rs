@@ -67,7 +67,8 @@ impl Evidence {
 /// (`autopr-hosted-ci-cache.json`). A deploy restarts the worker several
 /// times an hour and each restart used to pay the whole first read again.
 /// Nothing invalidates an entry but its age and the size bounds; a missing,
-/// corrupt or other-version file is an empty cache.
+/// corrupt or other-version file is an empty cache. Only a worker tick
+/// writes the file; a one-shot command keeps its answers in memory.
 pub(super) struct EvidenceStore {
     path: Option<PathBuf>,
     /// Key to (when stored, answer).
@@ -142,11 +143,11 @@ impl EvidenceStore {
             self.drop_oldest(STORE_BOUND * 3 / 4);
         }
     }
-    fn remember(&mut self, updates: &serde_json::Map<String, Value>, now_ms: i64) {
+    fn remember(&mut self, updates: &serde_json::Map<String, Value>, now_ms: i64, persist: bool) {
         if updates.is_empty() { return; }
         self.entries.extend(updates.iter().map(|(key, value)| (key.clone(), (now_ms, value.clone()))));
         self.prune(now_ms);
-        self.save();
+        if persist { self.save(); }
     }
     fn save(&mut self) {
         let Some(path) = self.path.clone() else { return };
@@ -227,6 +228,8 @@ struct Reading<'a> {
     now: std::time::Instant,
     /// First step of the PR backoff; zero never holds a verdict.
     backoff: std::time::Duration,
+    /// Whether new answers may be written to the state directory.
+    persist: bool,
 }
 
 /// An optional observation (CI repair diagnosis, integration wait): stands
@@ -399,7 +402,7 @@ pub(super) async fn observe(root: &Path, pr: Option<u64>, head: Option<&str>) ->
     let api = gh_budget::api_repository(&repository);
     let remaining = gh_budget::remaining(root).await;
     observe_in(&Reading { gh: &gh_bin(), repository: &repository, api: &api, remaining,
-        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff() }, pr, head).await
+        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
 }
 
 async fn observe_with(
@@ -411,7 +414,7 @@ async fn observe_with(
 ) -> Result<Evidence> {
     let api = gh_budget::api_repository(repository);
     observe_in(&Reading { gh, repository, api: &api, remaining: None,
-        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff() }, pr, head).await
+        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
 }
 
 /// Every hosted CI evidence read goes through here: the worker's request
@@ -462,7 +465,7 @@ async fn observe_in(reading: &Reading<'_>, pr: Option<u64>, head: Option<&str>) 
     let evidence = Evidence::deserialize(&result).context("invalid hosted CI evidence")?;
     gh_budget::spent(evidence.calls);
     let mut store = reading.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    store.remember(&evidence.cache_updates, chrono::Utc::now().timestamp_millis());
+    store.remember(&evidence.cache_updates, chrono::Utc::now().timestamp_millis(), reading.persist);
     if let Some(pr) = pr {
         store.note_pr(reading, pr, &evidence, result);
     }
@@ -1061,7 +1064,7 @@ else:
             let (gh, store) = (gh.to_str().unwrap(), &store);
             async move {
                 observe_in(&Reading { gh, repository: "ratebudget/fixture", api: "ratebudget/fixture", remaining: None,
-                    store, now: start + std::time::Duration::from_secs(seconds), backoff: PR_BACKOFF_START }, Some(7), None).await
+                    store, now: start + std::time::Duration::from_secs(seconds), backoff: PR_BACKOFF_START, persist: true }, Some(7), None).await
             }
         };
         let first = observe_at(0).await.unwrap();
@@ -1286,7 +1289,7 @@ else:
     }
 
     fn reading<'a>(gh: &'a str, store: &'a std::sync::Mutex<EvidenceStore>, now: std::time::Instant) -> Reading<'a> {
-        Reading { gh, repository: "quota/prs", api: "quota/prs", remaining: None, store, now, backoff: PR_BACKOFF_START }
+        Reading { gh, repository: "quota/prs", api: "quota/prs", remaining: None, store, now, backoff: PR_BACKOFF_START, persist: true }
     }
 
     /// #2929: six open PRs with unchanged heads and CI still running, read
@@ -1351,6 +1354,13 @@ else:
         assert!(warm.iter().all(|c| !c.contains("/contents/") && !c.contains("/git/trees/") && !c.contains("/files")),
             "a restart repeated an immutable read: {warm:?}");
         assert_eq!(warm.len(), 15, "five requests a PR: {warm:?}");
+        // A one-shot command (outside a worker tick) reads without writing.
+        let quiet = dir.path().join("untouched").join("cache.json");
+        let one_shot = std::sync::Mutex::new(EvidenceStore::open(Some(quiet.clone()), now_ms()));
+        let evidence = observe_in(&Reading { persist: false, ..reading(&gh, &one_shot, std::time::Instant::now()) }, Some(1), None).await.unwrap();
+        assert_eq!(evidence.state, "pending");
+        assert!(!quiet.parent().unwrap().exists(), "a one-shot command leaves no state behind");
+        drain_calls(&log);
         // Without the file the restart pays the first read again.
         std::fs::remove_file(&file).unwrap();
         let lost = observe_all(std::sync::Mutex::new(EvidenceStore::open(Some(file), now_ms()))).await;
@@ -1366,22 +1376,22 @@ else:
         let t0 = 1_800_000_000_000_i64;
         let one = |key: &str| std::iter::once((key.to_owned(), serde_json::json!("digest"))).collect::<serde_json::Map<_, _>>();
         let mut store = EvidenceStore::open(Some(file.clone()), t0);
-        store.remember(&one("contents:o/r:old"), t0);
-        store.remember(&one("contents:o/r:new"), t0 + STORE_MAX_AGE_MS - 1);
+        store.remember(&one("contents:o/r:old"), t0, true);
+        store.remember(&one("contents:o/r:new"), t0 + STORE_MAX_AGE_MS - 1, true);
         assert_eq!(EvidenceStore::open(Some(file.clone()), t0 + STORE_MAX_AGE_MS - 1).snapshot().len(), 2);
         let aged = EvidenceStore::open(Some(file.clone()), t0 + STORE_MAX_AGE_MS);
         assert_eq!(aged.snapshot().keys().collect::<Vec<_>>(), vec!["contents:o/r:new"], "entries end with their age");
         // Past the entry bound the oldest quarter goes, never everything.
         let many = (0..=STORE_BOUND).map(|n| (format!("blob:o/r:{n}"), serde_json::json!(n))).collect::<serde_json::Map<_, _>>();
         let mut store = EvidenceStore::open(Some(file.clone()), t0);
-        store.remember(&one("contents:o/r:oldest"), t0);
-        store.remember(&many, t0 + 1);
+        store.remember(&one("contents:o/r:oldest"), t0, true);
+        store.remember(&many, t0 + 1, true);
         let kept = store.snapshot();
         assert_eq!(kept.len(), STORE_BOUND * 3 / 4);
         assert!(!kept.contains_key("contents:o/r:oldest"));
         assert!(std::fs::metadata(&file).unwrap().len() as usize <= STORE_MAX_BYTES);
         // One oversized answer cannot grow the file past its byte bound.
-        store.remember(&std::iter::once(("files:o/r:huge".to_owned(), serde_json::json!("x".repeat(STORE_MAX_BYTES)))).collect(), t0 + 2);
+        store.remember(&std::iter::once(("files:o/r:huge".to_owned(), serde_json::json!("x".repeat(STORE_MAX_BYTES)))).collect(), t0 + 2, true);
         assert!(std::fs::metadata(&file).unwrap().len() as usize <= STORE_MAX_BYTES);
         for junk in [&b"{not json"[..], br#"{"version":99,"entries":{"k":[1,"v"]}}"#, br#"{"version":1,"entries":{"k":"v"}}"#] {
             std::fs::write(&file, junk).unwrap();

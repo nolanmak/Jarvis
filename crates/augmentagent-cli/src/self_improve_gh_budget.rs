@@ -175,7 +175,9 @@ impl Limits {
 
 /// Requests made in the current clock hour. Kept on disk so a restart (a
 /// deploy restarts the worker several times an hour) does not start a new
-/// allowance; unreadable state is an empty hour.
+/// allowance; unreadable state is an empty hour. Only a worker tick writes
+/// the file: a one-shot command (a submission, a dry run, a refused target)
+/// counts in memory and leaves the state directory as it found it.
 #[derive(Default)]
 pub(super) struct Spend {
     path: Option<PathBuf>,
@@ -201,10 +203,10 @@ impl Spend {
             self.count = 0;
         }
     }
-    pub(super) fn add(&mut self, requests: u64, now_ms: i64) {
+    pub(super) fn add(&mut self, requests: u64, now_ms: i64, persist: bool) {
         self.roll(now_ms);
         self.count = self.count.saturating_add(requests);
-        if (now_ms - self.saved_at_ms).abs() >= SPEND_SAVE_MS {
+        if persist && (now_ms - self.saved_at_ms).abs() >= SPEND_SAVE_MS {
             self.save(now_ms);
         }
     }
@@ -219,7 +221,7 @@ impl Spend {
         }
     }
     /// Why an evidence read must wait, if it must.
-    pub(super) fn refusal(&mut self, limits: Limits, remaining: Option<u64>, tick: u64, now_ms: i64) -> Option<String> {
+    pub(super) fn refusal(&mut self, limits: Limits, remaining: Option<u64>, tick: u64, now_ms: i64, persist: bool) -> Option<String> {
         self.roll(now_ms);
         let why = if below_floor(remaining, limits.floor) {
             format!("GitHub REST budget low ({} left, floor {}); hosted CI evidence deferred", remaining.unwrap_or_default(), limits.floor)
@@ -230,7 +232,7 @@ impl Spend {
         } else {
             return None;
         };
-        self.save(now_ms);
+        if persist { self.save(now_ms); }
         Some(why)
     }
 }
@@ -250,11 +252,17 @@ fn with_spend<T>(act: impl FnOnce(&mut Spend) -> T) -> T {
     act(spend.get_or_insert_with(|| Spend::open(spend_path())))
 }
 
+/// Whether this code runs inside a worker tick. Only then may the request
+/// ledger and the evidence cache be written to the state directory.
+pub(super) fn in_tick() -> bool {
+    TICK.try_with(|_| ()).is_ok()
+}
+
 /// Requests the worker just made (the evidence reader reports its own).
 pub(super) fn spent(requests: u64) {
     if requests == 0 { return; }
     let _ = TICK.try_with(|tick| tick.spent.fetch_add(requests, std::sync::atomic::Ordering::Relaxed));
-    with_spend(|spend| spend.add(requests, chrono::Utc::now().timestamp_millis()));
+    with_spend(|spend| spend.add(requests, chrono::Utc::now().timestamp_millis(), in_tick()));
 }
 
 /// Called by the command runner once per command. `rate_limit` is free.
@@ -267,7 +275,7 @@ pub(super) fn count_command(cmd: &str, args: &[&str]) {
 /// `Some(reason)` when hosted CI evidence must not be read now.
 pub(super) fn evidence_refusal(remaining: Option<u64>) -> Option<String> {
     let tick = TICK.try_with(|tick| tick.spent.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
-    with_spend(|spend| spend.refusal(Limits::from_env(), remaining, tick, chrono::Utc::now().timestamp_millis()))
+    with_spend(|spend| spend.refusal(Limits::from_env(), remaining, tick, chrono::Utc::now().timestamp_millis(), in_tick()))
 }
 
 /// Source-issue labels for routing, from one open-issue inventory per tick.
@@ -480,20 +488,26 @@ mod tests {
         let limits = Limits { hour: 100, tick: 40, floor: 150 };
         let t0 = 1_800_000_000_000_i64;
         let mut spend = Spend::open(Some(path.clone()));
-        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0), None);
-        assert_eq!(spend.refusal(limits, None, 0, t0), None, "an unreadable quota does not block");
-        assert!(spend.refusal(limits, Some(149), 0, t0).unwrap().contains("floor 150"));
-        assert!(spend.refusal(limits, Some(4_000), 40, t0).unwrap().contains("this tick"));
-        spend.add(99, t0 + 1_000);
-        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0 + 2_000), None);
-        spend.add(1, t0 + 3_000);
-        assert!(spend.refusal(limits, Some(4_000), 0, t0 + 4_000).unwrap().contains("100 of 100 requests this hour"));
+        assert_eq!(spend.refusal(limits, Some(4_000, true), 0, t0), None);
+        assert_eq!(spend.refusal(limits, None, 0, t0, true), None, "an unreadable quota does not block");
+        assert!(spend.refusal(limits, Some(149, true), 0, t0).unwrap().contains("floor 150"));
+        assert!(spend.refusal(limits, Some(4_000, true), 40, t0).unwrap().contains("this tick"));
+        spend.add(99, t0 + 1_000, true);
+        assert_eq!(spend.refusal(limits, Some(4_000, true), 0, t0 + 2_000), None);
+        spend.add(1, t0 + 3_000, true);
+        assert!(spend.refusal(limits, Some(4_000, true), 0, t0 + 4_000).unwrap().contains("100 of 100 requests this hour"));
         // A restart inside the hour keeps the count; the next hour is new.
         let mut restarted = Spend::open(Some(path.clone()));
-        assert!(restarted.refusal(limits, Some(4_000), 0, t0 + 5_000).is_some(), "a restart is not a new allowance");
-        assert_eq!(restarted.refusal(limits, Some(4_000), 0, t0 + HOUR_MS), None);
+        assert!(restarted.refusal(limits, Some(4_000, true), 0, t0 + 5_000).is_some(), "a restart is not a new allowance");
+        assert_eq!(restarted.refusal(limits, Some(4_000, true), 0, t0 + HOUR_MS), None);
+        // Outside a worker tick nothing is written, not even the directory.
+        let untouched = dir.path().join("state").join("spend.json");
+        let mut one_shot = Spend::open(Some(untouched.clone()));
+        one_shot.add(500, t0, false);
+        assert!(one_shot.refusal(limits, Some(4_000), 0, t0 + 1, false).is_some(), "it still counts in memory");
+        assert!(!untouched.parent().unwrap().exists(), "a one-shot command leaves no state behind");
         std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(Spend::open(Some(path)).refusal(limits, Some(4_000), 0, t0), None);
+        assert_eq!(Spend::open(Some(path)).refusal(limits, Some(4_000, true), 0, t0), None);
     }
 
     #[test]
