@@ -238,7 +238,10 @@ pub(super) async fn claimed_by_pr(
 static AUTOSHIP_LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The GitHub account autoship acts as (the `gh` login), cached once known.
-/// `None` when it cannot be read; callers then treat every assignee as foreign.
+/// The one lookup of the controller identity: every caller shares it, so
+/// `gh api user` runs at most once per process after a success. A failure is
+/// not cached. `None` when it cannot be read; claim callers then treat every
+/// assignee as foreign.
 pub(super) async fn autoship_login(root: &Path) -> Option<String> {
     if let Some(login) = AUTOSHIP_LOGIN.get() {
         return Some(login.clone());

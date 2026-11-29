@@ -690,3 +690,69 @@ fn the_picker_and_the_sweep_tick_are_wired() {
         "the sweep tick runs the label sweep"
     );
 }
+
+/// The real `gh` seam creates `autoship-working` once per process. A failed
+/// create is not remembered, so the next label attempt creates it again.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_working_label_is_created_once_per_process_and_a_failure_is_retried() {
+    const CHILD: &str = "JARVIS_TEST_AGENT_CLAIMS_LABEL_ONCE";
+    let Some(root) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let gh = root.join("gh.py");
+        augmentagent_test_support::write_executable(
+            &gh,
+            r#"#!/usr/bin/env python3
+import os,pathlib,sys
+r=pathlib.Path(os.environ['JARVIS_TEST_AGENT_CLAIMS_LABEL_ONCE']);a=sys.argv[1:]
+if a[:2]==['label','create']:
+ calls=r/'label-creates';n=len(calls.read_text().splitlines()) if calls.exists() else 0
+ with calls.open('a') as f:f.write('x\n')
+ if n==0:
+  sys.stderr.write('HTTP 502\n');sys.exit(1)
+elif a[:2]==['issue','edit']:pass
+else:sys.exit(2)
+"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "self_improve::agent_claims::tests::the_working_label_is_created_once_per_process_and_a_failure_is_retried",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("GH_BIN", &gh)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let path = root.join("workflow.db");
+    let github = Production {
+        root: &root,
+        repository: "owner/repo",
+    };
+    let creates = || {
+        std::fs::read_to_string(root.join("label-creates"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert!(mark_with(&path, 7, &github).await.is_err(), "failed create");
+    assert_eq!(creates(), 1);
+    for issue in [7, 8, 9] {
+        mark_with(&path, issue, &github).await.unwrap();
+    }
+    assert_eq!(
+        creates(),
+        2,
+        "the label is created again only after a failure"
+    );
+}
