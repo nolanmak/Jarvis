@@ -106,8 +106,11 @@ fn calls()->Vec<Vec<String>> {
     std::fs::read_to_string(std::env::var_os("AUTOSHIP_EPIC_CALLS").unwrap()).unwrap_or_default().lines()
         .map(|l|serde_json::from_str(l).unwrap()).collect()
 }
+/// Triage writes. The `autoship-working` marker the picker puts on the issue
+/// it selects is not triage, so it is left out.
 fn mutations()->Vec<Vec<String>> {
-    calls().into_iter().filter(|c|matches!((c[0].as_str(),c.get(1).map(String::as_str)),("issue",Some("edit"|"comment"))|("label",Some("create")))).collect()
+    calls().into_iter().filter(|c|matches!((c[0].as_str(),c.get(1).map(String::as_str)),("issue",Some("edit"|"comment"))|("label",Some("create"))))
+        .filter(|c|!c.iter().any(|arg|arg==agent_claims::WORKING_LABEL)).collect()
 }
 fn init_logs() {
     let _=tracing_subscriber::fmt().with_writer(std::io::stderr).with_ansi(false).with_max_level(tracing::Level::INFO).try_init();

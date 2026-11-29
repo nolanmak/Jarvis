@@ -23,12 +23,17 @@ pub mod models;
 pub mod linkedin_archive;
 pub mod notes;
 pub mod owner;
+// #2284 — cross-channel "has the owner replied?" signal.
+pub mod owner_reply;
 pub mod phone;
 mod local_chat;
 pub mod owner_alerts;
+pub mod owner_alert_gate;
+pub mod owner_alert_digest;
 pub mod recipients;
 pub mod redact;
 pub mod team_coverage;
+pub mod yolo_threads;
 // #1290 — Slack contact send targets and the per-action send ledger.
 pub mod slack_contact;
 // #1296 — live/poll reconciliation ledger for subscribed Slack messages.
@@ -40,6 +45,8 @@ pub mod surface_commands;
 pub mod surface_health;
 // #1297 — per-conversation reply mode (text or spoken) behind `voice on|off`.
 pub mod surface_reply_modes;
+// Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
+pub mod web_chat;
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,
@@ -60,9 +67,10 @@ pub use models::{
     TelegramBot, ToneExample, ToneProfile, TriageResult, UserLoop, WhatsappDevice,
 };
 pub use store::{
-    ActionCodeModeFields, ActionWithEmail, BodyCompaction, DiscordConversation, InterruptedDiscordTurn,
-    JournalSyncCursor, LoopFinding, LoopOccurrence,
-    NativeConversation, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
+    ActionCodeModeFields, ActionWithEmail, BodyCompaction, ComposeQueueRow, ComposeQueueStatus,
+    DiscordConversation, InterruptedDiscordTurn,
+    JournalSyncCursor, LoopFinding, LoopOccurrence, LoopOptions, loop_delivery_footer,
+    NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,
     StoreError, StoreResult, SurfaceTurnResolution, SurfaceTurnState, SurfaceTurnStatus,
     NUDGE_INTERVAL_MS,
@@ -71,6 +79,7 @@ pub use store::{
 /// Re-exported so extension crates (`augmentagent-proactive`, …) can write
 /// `Store::with_conn` closures without taking a direct `rusqlite` dep that
 /// could drift from the version this crate links.
+pub use owner_reply::{conversation_ids_for, UnansweredConversation};
 pub use recipients::Recipients;
 pub use rusqlite;
 
