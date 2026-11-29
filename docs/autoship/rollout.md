@@ -250,8 +250,8 @@ skip is silent: no comment, no label change, no `agent-gave-up`, and the
 attempt cap does not close such an issue out. `autopr readopt --issue` refuses
 a `ci-agent` issue; other explicit authorized targeting keeps its own route, as
 for `autoship-manual`. Removing the label restores normal eligibility.
-Unlike `autoship-manual`, nothing in autoship removes this label or hands such
-a PR over; see the [stale PR sweep](stale-pr-sweep.md).
+Unlike an `autoship-manual` PR, which the [stale PR sweep](stale-pr-sweep.md)
+picks up and finishes once it sits idle, a CI agent PR is never swept.
 
 Reviewer stand-down and completed-source retirement recheck routing before
 dispatching labels or a PR close. A label already dispatched remains observed
