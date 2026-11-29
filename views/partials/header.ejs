@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <!-- Credentialed so the manifest loads behind the Access login. -->
   <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />
-  <title>AugmentAgent</title>
+  <meta name="theme-color" content="#0b0f17">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <title>Jarvis</title>
   <!-- Self-hosted Tailwind (replaces the in-browser Play CDN that was failing
        to load behind some networks/ad-blockers, leaving the dashboard
        unstyled). Built from tailwind.input.css + tailwind.config.js via
@@ -18,11 +22,12 @@
 </head>
 <body class="bg-gray-950 text-gray-100 min-h-screen">
   <nav class="border-b border-gray-800 bg-gray-900/80 backdrop-blur sticky top-0 z-50">
-    <div class="max-w-6xl mx-auto px-4 flex items-center h-14 gap-8">
-      <a href="/dashboard" class="text-lg font-semibold tracking-tight text-white">
-        AugmentAgent
+    <div class="max-w-6xl mx-auto px-4 flex items-center h-14 gap-4 md:gap-8">
+      <a href="/" class="flex shrink-0 items-center gap-2.5 text-lg font-semibold tracking-tight text-white">
+        <img src="/logo.svg" width="28" height="28" alt="" class="h-7 w-7">
+        Jarvis
       </a>
-      <div class="flex gap-1">
+      <div class="j-navscroll flex flex-1 min-w-0 gap-1">
         <a href="/dashboard"
            class="px-3 py-1.5 rounded-md text-sm font-medium transition-colors
                   <%= page === 'dashboard' ? 'bg-gray-800 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800/50' %>">
@@ -75,7 +80,7 @@
         </a>
         <% } %>
       </div>
-      <div class="ml-auto">
+      <div class="hidden md:block ml-auto">
         <span class="text-xs text-gray-500">v1.0.0</span>
       </div>
     </div>

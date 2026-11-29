@@ -4963,11 +4963,23 @@ impl Store {
     /// Reserve initial card posting for one minute so the daemon cannot race
     /// the one-shot CLI. A failed post releases it; a crash expires the lease.
     pub fn create_imessage_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
-        if email.platform != "imessage" || email.kind != "compose" || body.trim().is_empty() {
-            return Err(StoreError::InvalidInput("invalid iMessage compose".into()));
+        self.create_compose("imessage", "imessage:", email, body)
+    }
+
+    /// #2829 — the same for a WhatsApp compose: an archive-shaped card
+    /// (`whatsapp-history:<jid>` thread) whose Approve hands the owner the
+    /// text to send, as an archive reply card does.
+    pub fn create_whatsapp_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        self.create_compose("whatsapp", "whatsapp-history:", email, body)
+    }
+
+    fn create_compose(&self, platform: &str, thread_prefix: &str, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        if email.platform != platform || email.kind != "compose" || body.trim().is_empty() {
+            return Err(StoreError::InvalidInput(format!("invalid {platform} compose")));
         }
-        let thread = email.thread_id.as_deref().filter(|s| s.starts_with("imessage:"))
-            .ok_or_else(|| StoreError::InvalidInput("invalid iMessage compose thread".into()))?;
+        let thread = email.thread_id.as_deref()
+            .filter(|s| s.len() > thread_prefix.len() && s.starts_with(thread_prefix))
+            .ok_or_else(|| StoreError::InvalidInput(format!("invalid {platform} compose thread")))?;
         let id = Uuid::new_v4().to_string();
         let now = now_millis();
         let context = serde_json::to_string(&(email.to.clone(),email.cc.clone(),email.attachments.clone()))
@@ -4986,8 +4998,8 @@ impl Store {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         tx.execute("INSERT INTO emails(messageId,threadId,fromEmail,subject,body,receivedAt,accountEntityId,firstSeenAt,platform,kind,retryGuardContext)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'imessage','compose',?9)",
-            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context])?;
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10,'compose',?9)",
+            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context,platform])?;
         for old in &superseded {
             tx.execute("UPDATE actions SET status='superseded',errorMessage='superseded by follow-up compose',updatedAt=?2 WHERE id=?1 AND status='pending'",params![old,now])?;
         }

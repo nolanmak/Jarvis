@@ -42,6 +42,41 @@ pub enum Op {
     Card { jid: String },
 }
 
+/// #2829 — the one seam where an approved WhatsApp card (an archive reply
+/// card or a `whatsapp compose` card) turns into delivery. Compose and the
+/// reply cards never send; `ReplyApprover` hands every approved WhatsApp
+/// card to [`sender`]. Today that is [`ManualPaste`]; an automatic sender
+/// plugs in here without touching compose or the cards.
+#[async_trait::async_trait]
+pub trait WhatsappSender: Send + Sync {
+    async fn deliver(
+        &self,
+        store: &Store,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> augmentagent_approval_discord::ApprovalActionOutcome;
+}
+
+/// The production sender: nothing is sent automatically ([`approve`]).
+pub struct ManualPaste;
+
+#[async_trait::async_trait]
+impl WhatsappSender for ManualPaste {
+    async fn deliver(
+        &self,
+        store: &Store,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> augmentagent_approval_discord::ApprovalActionOutcome {
+        approve(store, action_id, action)
+    }
+}
+
+/// The sender approved WhatsApp cards go through.
+pub fn sender() -> &'static dyn WhatsappSender {
+    &ManualPaste
+}
+
 /// #1765 — Approve on a WhatsApp archive card. Nothing is sent: the action
 /// becomes `approved` with `MANUAL_SEND_PENDING`, the owner gets the text to
 /// paste, and the archive later confirms it (`reply::WhatsappReplier`).
