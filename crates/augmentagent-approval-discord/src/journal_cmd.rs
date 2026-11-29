@@ -102,6 +102,49 @@ mod tests {
         );
     }
 
+    /// Records every call; answers with what it was asked to do.
+    #[derive(Default)]
+    struct FakeOps(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::JournalOps for FakeOps {
+        async fn save_text(&self, _title: Option<String>, text: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("text:{text}"));
+            Ok(format!("saved {text}"))
+        }
+        async fn compose_and_save(&self, history: &str, title: Option<String>) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("done:{history}:{title:?}"));
+            Err(format!("compose failed for {history}"))
+        }
+    }
+
+    async fn run(ops: Option<&FakeOps>, text: &str, history: &str) -> String {
+        let ops = ops.map(|ops| ops as &dyn crate::JournalOps);
+        let history = history.to_string();
+        execute(ops, parse_journal_command(text).unwrap(), || async move { history }).await
+    }
+
+    /// #2874 — the one executor Discord and web threads share. The replies
+    /// are the strings Discord has always posted.
+    #[tokio::test]
+    async fn execute_answers_every_journal_command() {
+        let ops = FakeOps::default();
+        assert_eq!(run(Some(&ops), "!journal", "h").await, JOURNAL_USAGE);
+        assert_eq!(run(None, "!journal help", "h").await, JOURNAL_USAGE);
+        assert_eq!(run(None, "!journal hi", "h").await, JOURNAL_NOT_CONFIGURED);
+        assert_eq!(run(None, "!journal done", "h").await, JOURNAL_NOT_CONFIGURED);
+        assert_eq!(run(Some(&ops), "!journal calm day", "h").await, "saved calm day");
+        assert_eq!(
+            run(Some(&ops), "!journal done", "  \n").await,
+            "I couldn't read any recent conversation to compose from — write the entry directly with `!journal <text>`."
+        );
+        assert_eq!(run(Some(&ops), "!journal done Fri", "Owner: hi").await, "compose failed for Owner: hi");
+        assert_eq!(
+            *ops.0.lock().unwrap(),
+            vec!["text:calm day".to_string(), "done:Owner: hi:Some(\"Fri\")".to_string()]
+        );
+    }
+
     #[test]
     fn word_boundary_and_non_commands() {
         assert_eq!(parse_journal_command("!journals list"), None);
