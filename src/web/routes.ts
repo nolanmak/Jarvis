@@ -16,7 +16,7 @@ export const HEARTBEAT_MS = 25_000;
 export const MAX_APPROVALS = 100;
 const VERBS: readonly daemon.ApprovalVerb[] = ["approve", "skip", "revise"];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
-const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type Body = Record<string, unknown>;
 

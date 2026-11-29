@@ -1040,3 +1040,125 @@ fn prompt_explains_auto_captcha_and_the_phone_handoff() {
         assert!(prompt.contains(needle), "prompt lacks {needle:?}");
     }
 }
+
+/// #2845: the dashboard finds a web turn's browser recordings by the run id
+/// TabAgent stores with them, the turn ref `web:<turn_id>`.
+#[test]
+fn run_id_is_the_web_turn_ref_and_only_for_web_turns() {
+    let turn = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let web = crate::web_turn_runner::web_audit_ctx("thread-1", turn);
+    assert_eq!(
+        run_id(&web).as_deref(),
+        Some(format!("web:{turn}").as_str())
+    );
+    // Discord and other surfaces send none.
+    assert_eq!(run_id(&ctx(true)), None);
+    let mut local = ctx(true);
+    local.channel_id = None;
+    local.session_id = "local:0190a1b2".into();
+    assert_eq!(run_id(&local), None);
+    // A web-shaped session on a Discord channel is not a web turn.
+    let mut odd = web.clone();
+    odd.channel_id = Some(serenity::model::id::ChannelId::new(42));
+    assert_eq!(run_id(&odd), None);
+    // A turn id TabAgent would refuse is never sent.
+    for session in ["web:t:", "web:t:bad id", "web:t:a/b", "web:only-thread"] {
+        let mut bad = web.clone();
+        bad.session_id = session.into();
+        assert_eq!(run_id(&bad), None, "{session}");
+    }
+    let mut long = web.clone();
+    long.session_id = format!("web:t:{}", "a".repeat(124));
+    assert_eq!(run_id(&long).map(|r| r.len()), Some(128));
+    long.session_id = format!("web:t:{}", "a".repeat(125));
+    assert_eq!(run_id(&long), None);
+    for good in ["web:1", "a", "A-b_c:9"] {
+        assert!(valid_run_id(good), "{good}");
+    }
+    for bad in ["", "a b", "a/b", "é", "a\n", &"x".repeat(129)] {
+        assert!(!valid_run_id(bad), "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn configure_passes_the_web_turn_run_id_to_the_mcp_child() {
+    let bin = std::path::Path::new("/fixture/augmentagent");
+    let (_dir, file) = private_file("fixture-scoped-value");
+    let env = env_with(&file, None);
+    let turn = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let web = crate::web_turn_runner::web_audit_ctx("thread-1", turn);
+    let mut opts = ask();
+    crate::web_turn_runner::in_web_turn("thread-1", async {
+        configure_with(&mut opts, &web, bin, &env);
+    })
+    .await;
+    let settings: Value = serde_json::from_str(opts.settings_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        settings["mcpServers"]["tabagent"]["env"][RUN_ENV],
+        format!("web:{turn}")
+    );
+
+    // A Discord owner turn gets the tools but no run id.
+    let mut discord = ask();
+    configure_with(&mut discord, &ctx(true), bin, &env);
+    let settings: Value = serde_json::from_str(discord.settings_json.as_deref().unwrap()).unwrap();
+    assert!(settings["mcpServers"]["tabagent"]["env"]
+        .get(RUN_ENV)
+        .is_none());
+}
+
+#[tokio::test]
+async fn proxy_tags_every_request_of_the_turn_with_the_run_id() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"ok": true, "result": {"text": "hello"}})),
+        )
+        .mount(&mock)
+        .await;
+    let run = "web:0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let server = server_for(&mock.uri(), TOOLS).with_run(Some(run.into()));
+    let (error, body) = text(
+        &server
+            .handle(&call(1, "page_text", json!({})))
+            .await
+            .unwrap(),
+    );
+    assert!(!error, "{body}");
+    server.end_session().await;
+    // Untagged and invalid ids send no header (TabAgent would refuse the call).
+    let untagged = server_for(&mock.uri(), TOOLS);
+    untagged
+        .handle(&call(2, "page_text", json!({})))
+        .await
+        .unwrap();
+    let invalid = server_for(&mock.uri(), TOOLS).with_run(Some("bad id".into()));
+    invalid
+        .handle(&call(3, "page_text", json!({})))
+        .await
+        .unwrap();
+
+    let requests: Vec<Request> = mock.received_requests().await.unwrap();
+    let runs: Vec<(String, Option<String>)> = requests
+        .iter()
+        .map(|request| {
+            (
+                request.url.path().to_string(),
+                request
+                    .headers
+                    .get("x-tabagent-run")
+                    .map(|v| v.to_str().unwrap().to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            ("/v1/page.text".to_string(), Some(run.to_string())),
+            ("/v1/session/end".to_string(), Some(run.to_string())),
+            ("/v1/page.text".to_string(), None),
+            ("/v1/page.text".to_string(), None),
+        ]
+    );
+}
