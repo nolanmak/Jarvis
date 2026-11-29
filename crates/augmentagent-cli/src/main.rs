@@ -128,6 +128,7 @@ mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
 mod imessage_compose;
+mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
@@ -262,6 +263,16 @@ enum Cmd {
     },
     /// List active gmail accounts from the shared db.
     AccountsList,
+    /// Finish stale pull requests: bring each up to date, fix conflicts and
+    /// failing checks, and merge on green checks plus a reviewer LGTM.
+    StalePrSweep {
+        /// Log what would be done without changing anything.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        dry_run: bool,
+        /// Work only this pull request, whether or not it is stale.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
     /// Run opted-in auto-ship independently of the serving daemon.
     AutoPrWorker {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -1557,6 +1568,10 @@ enum WhatsappOp {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// #2829 — start a new WhatsApp message to a person (`me`, a wiki name,
+    /// or a number) as an approval card. Nothing is sent automatically:
+    /// Approve hands you the text and a WhatsApp link to send it.
+    Compose(whatsapp_compose::ComposeArgs),
 }
 
 #[derive(Subcommand)]
@@ -3109,7 +3124,7 @@ enum WikiOp {
     ///
     /// - Conversation and memory recall through the memory MCP server (search and read only, no memory writes).
     ///
-    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
+    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card), `whatsapp compose` (a WhatsApp message, as an approval card that hands you the text to send) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
     ///
     /// Some of these act outside the wiki: sending email, filing or commenting on GitHub issues, and changing or stopping loops. Calendar events, social DMs and comments, and iMessage texts are raised as Discord approval cards and happen only when approved.
     Ask {
@@ -3346,6 +3361,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Autopr { op: AutoprOp::Status { ref workflow, json } } = cli.cmd {
         std::process::exit(autoship_commands::run_status(workflow, json));
+    }
+    if let Cmd::StalePrSweep { dry_run, pr } = cli.cmd {
+        return self_improve::stale_pr_sweep(&std::env::current_dir()?, dry_run, pr).await;
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
@@ -5358,6 +5376,9 @@ async fn main() -> Result<()> {
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
             }
+            WhatsappOp::Compose(args) => {
+                whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -6073,6 +6094,7 @@ async fn main() -> Result<()> {
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
+        Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
             run_reasoner_selftest(prompt, profile.as_deref(), tool_probe).await,
         Cmd::Install { component } => installers::run_install(component).await,
@@ -15466,10 +15488,10 @@ impl ReplyApprover {
         if action.email.platform == imessage_send::PLATFORM {
             return self.approve_imessage(action_id, action).await;
         }
-        // #1765 — WhatsApp archive cards have no sender: Approve hands the
-        // owner the text to paste. Never the live sidecar, never Gmail.
+        // #1765 — WhatsApp archive and compose cards (#2829) go through the
+        // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
-            return whatsapp_history::approve(&self.store, action_id, &action);
+            return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
