@@ -4105,7 +4105,7 @@ async fn main() -> Result<()> {
 
             // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
             if !dry_run {
-                if let Some(webhook) = tabagent_handoff::start(shutdown.clone()).await {
+                if let Some(webhook) = tabagent_handoff::start(shutdown.clone(), Arc::clone(&store)).await {
                     tasks.push(webhook);
                 }
             }
