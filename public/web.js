@@ -218,10 +218,10 @@
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
   });
   body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+    if (!e.detail.successful && e.detail.elt.closest(".j-card")) refresh("#approvals");
   });
   // The count badges and the thread header are swapped in by htmx; keep the
   // header toggle's badge and aria-expanded in step.
@@ -326,8 +326,16 @@
       case "expand": el.classList.add("is-open"); return;
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
+        el.closest("form").querySelector(".j-schedule").hidden = true;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "schedule": {
+        // No autofocus: on a phone the presets are the point, not the keyboard.
+        var picker = el.closest("form").querySelector(".j-schedule");
+        el.closest("form").querySelector(".j-revise").hidden = true;
+        picker.hidden = !picker.hidden;
         return;
       }
       case "copy": {
@@ -344,6 +352,12 @@
     if (e.key === "Escape" && drawer.matches && railVisible() && !document.querySelector("dialog[open]")) {
       setRail("closed");
       if (headerToggle()) headerToggle().focus();
+      return;
+    }
+    // Enter in the custom send time schedules; the form's default button is Approve.
+    if (e.key === "Enter" && e.target.name === "when_text") {
+      e.preventDefault();
+      e.target.closest(".j-schedule").querySelector('button[value="schedule"]').click();
       return;
     }
     var mod = e.metaKey || e.ctrlKey;

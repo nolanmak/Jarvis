@@ -274,6 +274,10 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   (`web_outcome_json`) to `{"kind":"<variant snake_case>","summary":"<one human line>"}` plus
   **only** these extra fields: `manual_send_ready` → `text`, `link`; `scheduled` → `local`;
   `failed` → `message`. Every other variant carries just `kind` and `summary` (`revised` included).
+  One exception to "kind = variant": a `Failed` carrying the approval in-flight guard's message
+  (`approval_context::IN_FLIGHT_GUARD_MESSAGE`, another click is already running or recorded, and
+  nothing ran) maps to `already_in_progress` ("Already being handled elsewhere — no duplicate was
+  sent."), rendered as "Nothing repeated", never as a failure (#2816).
   `AlreadyResolved` → `{"ok":false,"code":"already_resolved"}`. `NotFound` →
   `{"ok":false,"code":"action_not_found"}`. The UI renders `summary` for every kind. It also
   special-cases `failed` (red), and `manual_send_ready`, which shows **"Not sent: send this
@@ -359,7 +363,11 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   rendered as escaped plain text, not markdown.
 - Approval card (rail only, §9): the action kind, recipient/target, an escaped preview, and Approve /
   Skip / Revise (Revise opens a note field). After resolving it shows the outcome `summary` and
-  refetches.
+  refetches. #2816: a **Schedule** button opens one-tap presets (a subset of
+  `SCHEDULE_PRESETS`, `src/web/sendTime.logic.ts`) and a custom time box; a pending action with a
+  proposed time shows "Sends <time>". Below the queue, a **Scheduled** section lists armed sends
+  soonest first with the send time, Send now, Back to queue and Cancel. Times render in the
+  owner's zone from the daemon's sources (`AUGMENTAGENT_TIMEZONE`, an IANA `TZ`, the host).
 - ⌘K palette: a server-side fragment `/web/palette?q=` ranks actions (new thread, open approvals,
   legacy pages) and thread titles. The ranking is in `src/web/palette.logic.ts`.
 - Theme: dark by default, and the system light theme is respected. Dense, keyboard-first, Jarvis

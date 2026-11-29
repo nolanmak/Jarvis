@@ -280,6 +280,23 @@
   .j-revise { display: flex; flex-direction: column; gap: 8px; }
   .j-revise[hidden] { display: none; }
   .j-revise .j-btn-text { justify-content: center; }
+  /* #2816 — Schedule picker, proposed send time, Scheduled section */
+  .j-schedule { display: flex; flex-direction: column; gap: 8px; }
+  .j-schedule[hidden] { display: none; }
+  .j-schedule-label { font-size: 13px; color: rgb(var(--j-muted)); }
+  .j-schedule-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .j-schedule-presets .j-chip { justify-content: center; border-radius: 10px; }
+  .j-schedule-custom { display: flex; gap: 8px; }
+  .j-schedule-custom .j-input { flex: 1; min-width: 0; }
+  .j-card-sends, .j-card-when { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; color: rgb(var(--j-warn)); }
+  .j-card-when { font-size: 15px; color: rgb(var(--j-fg)); }
+  .j-card-sends .j-icon, .j-card-when .j-icon { width: 16px; height: 16px; flex: none; }
+  .j-scheduled { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+  .j-scheduled .j-section { padding: 6px 2px 0; }
+  .j-card-scheduled { border-style: dashed; }
+  .j-badge.j-badge-quiet { background: rgb(var(--j-elev)); color: rgb(var(--j-muted)); }
+  .j-card-scheduled .j-card-actions .j-btn-solid { flex-basis: 100%; }
+  .j-btn-danger { color: rgb(var(--j-danger)); }
   .j-body .j-input:focus-visible, .j-body .j-search input:focus-visible { outline: none; }
   .j-note, .j-copy-text { height: auto; padding: 10px 12px; resize: vertical; line-height: 1.5; }
   .j-badge { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
@@ -331,7 +348,7 @@
     .j-body { font-size: 14px; }
     .j-composer-hint { display: block; }
     .j-chip { min-height: 32px; padding: 0 12px; font-size: 13px; }
-    .j-card-actions .j-btn-text, .j-revise .j-btn-text { min-height: 34px; font-size: 13px; }
+    .j-card-actions .j-btn-text, .j-revise .j-btn-text, .j-schedule .j-btn-text { min-height: 34px; font-size: 13px; }
     .j-menu-panel > *, .j-option, .j-link-btn { min-height: 38px; font-size: 14px; }
   }
   @media (prefers-reduced-motion: reduce) {
