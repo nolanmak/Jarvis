@@ -1,4 +1,7 @@
 //! Original verifier execution custody. Evidence data never grants a witness.
+#[path = "self_improve_guarded_progress.rs"]
+mod stage_progress;
+
 use super::*;
 #[path="self_improve_verifier_capture.rs"]
 mod capture;
@@ -8,6 +11,16 @@ mod capture;
 struct Plan {
     version:u32,kind:String,workflow:String,binding:crate::autoship_workflow::Binding,
     base:String,environment:String,executor:String,proposal:ContractProposal,
+}
+
+impl Plan {
+    fn checked(workflow:&str,key:&str,body:&str)->Result<Self> {
+        ensure!(body.len()<=2*1024*1024,"original plan exceeds evidence envelope");
+        let plan:Self=serde_json::from_str(body)?;
+        ensure!(plan.version==1 && plan.kind=="original_verifier_plan" && plan.workflow==workflow && !plan.executor.is_empty()
+            && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",body))?)==key,"original plan accounting identity changed");
+        Ok(plan)
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +56,73 @@ struct RecordedResult {
 
 fn result_key(plan:&str,attempt:&str)->String {
     amendment::digest(&serde_json::to_vec(&("original-verifier-result-v1",plan,attempt)).unwrap())
+}
+
+/// Private captured facts only; no execution, qualification or budget grant.
+#[derive(Debug,Serialize)]
+pub(super) struct CapturedCommandData {
+    pub(super) exit_code:Option<i32>,pub(super) stdout:String,pub(super) stderr:String,
+    pub(super) interrupted:bool,pub(super) output_complete:bool,
+}
+#[derive(Serialize)]
+pub(in crate::self_improve) struct OriginalResultData {
+    pub(super) identity:String,
+    pub(super) binding:crate::autoship_workflow::Binding,
+    pub(super) prepared:PreparedAcceptance,
+    pub(super) commands:BTreeMap<String,CapturedCommandData>,
+}
+/// Locate exact prepared measurement references before opening command streams.
+/// These references are data only; callers must recheck exact_original_result.
+pub(super) fn matching_original_results(prepared:&PreparedAcceptance,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<Vec<(String,String)>> {
+    let wanted=serde_json::to_vec(&(&prepared.proposal,&prepared.baseline))?;
+    let mut cursor=0;let mut matches=std::collections::BTreeSet::new();
+    loop {
+        let rows=evidence.page("original_verifier_result",cursor)?;if rows.is_empty(){break;}
+        for row in rows {
+            cursor=row.sequence;let record:RecordedResult=serde_json::from_str(&row.body)?;
+            ensure!(record.version==1 && record.kind=="original_verifier_result" && record.workflow==evidence.workflow()
+                && result_key(&record.plan,&record.attempt)==row.key,"original result index changed");
+            let body=evidence.record(&record.plan,"original_verifier_plan")?.context("original plan missing")?;
+            let plan=Plan::checked(evidence.workflow(),&record.plan,&body)?;
+            if serde_json::to_vec(&(&plan.proposal,&record.baseline))?==wanted {matches.insert((record.plan,row.key));}
+        }
+    }
+    Ok(matches.into_iter().collect())
+}
+
+pub(super) fn exact_original_result(plan_key:&str,result:&str,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<OriginalResultData> {
+    require_correction_commands(evidence)?;
+    let body=evidence.record(plan_key,"original_verifier_plan")?.context("original plan missing")?;
+    let plan=Plan::checked(evidence.workflow(),plan_key,&body)?;
+    let raw=evidence.record(result,"original_verifier_result")?.context("original result missing")?;
+    let record:RecordedResult=serde_json::from_str(&raw)?;
+    ensure!(record.version==1 && record.kind=="original_verifier_result" && record.workflow==evidence.workflow()
+        && record.plan==plan_key && result_key(&record.plan,&record.attempt)==result,"exact original result reference changed");
+    ensure!(!record.baseline.registration.has_environment_transition(),"baseline-only original plan cannot bind transition data");
+    validate_retained_outcome(&plan,&record,evidence)?;
+    record.baseline.registration.verify_pinned_data(&plan.proposal.files)?;
+    ensure!(!record.baseline.receipts.iter().any(|r|r.result==crate::autoship_contract::CheckResult::InfrastructureFailure),"exact original result is infrastructure-only");
+    let mut commands=BTreeMap::new();let mut captures=BTreeMap::new();
+    for receipt in &record.baseline.receipts {
+        let attempt=record.command_sources.get(&receipt.verifier_id).unwrap_or(&record.attempt);
+        let key=command_key(plan_key,attempt,&receipt.verifier_id);
+        let admission=evidence.record(&key,"original_verifier_command_admission")?.context("exact original command missing")?;
+        let admitted:Admission=serde_json::from_str(&admission)?;
+        ensure!(admitted.version==1 && admitted.kind=="original_verifier_command_admission" && admitted.workflow==evidence.workflow()
+            && admitted.plan==plan_key && admitted.attempt==*attempt && admitted.verifier==receipt.verifier_id,"exact original command reference changed");
+        let quiet=evidence.record(&quiet_key(&key),"original_verifier_command_quiescent")?.context("exact original command is not quiescent")?;
+        require_stored_quiescence(evidence.workflow(),&admission,&admitted,&quiet)?;
+        let captured=admitted.capture.context("exact original command lacks durable capture")?.read(&key,&admitted.identity)?.context("exact original output missing")?;
+        let observation=captured.observation;
+        ensure!(!observation.interrupted && observation.output_complete && observation.exit_code.is_some()
+            && amendment::digest(format!("{}\n{}",observation.stdout,observation.stderr).as_bytes())==receipt.output_digest,"exact original output differs from complete receipt");
+        captures.insert(receipt.verifier_id.clone(),(key,amendment::digest(admission.as_bytes()),amendment::digest(quiet.as_bytes()),captured.manifest_sha256));
+        commands.insert(receipt.verifier_id.clone(),CapturedCommandData {exit_code:observation.exit_code,stdout:observation.stdout,stderr:observation.stderr,
+            interrupted:observation.interrupted,output_complete:observation.output_complete});
+    }
+    let identity=amendment::digest(&serde_json::to_vec(&("exact-original-result-data-v1",evidence.workflow(),plan_key,result,
+        amendment::digest(body.as_bytes()),amendment::digest(raw.as_bytes()),captures,&commands))?);
+    Ok(OriginalResultData {identity,binding:plan.binding,prepared:PreparedAcceptance {proposal:plan.proposal,baseline:record.baseline},commands})
 }
 
 fn plan_input(workflow:&workflow::WorkflowGuard,proposal:&ContractProposal,base:&str,environment:&str,executor:&str)->Result<(String,String)> {
@@ -212,10 +292,7 @@ impl<'a> OriginalExecution<'a> {
             ensure!(admitted.version==1 && admitted.kind=="original_verifier_command_admission" && admitted.workflow==workflow
                 && admitted.plan==plan && admitted.attempt==source && admitted.verifier==receipt.verifier_id,"result belongs to another command");
             let raw_proof=read(&quiet_key(&key),"original_verifier_command_quiescent")?.context("original result lacks command quiescence")?;
-            let proof:Quiescence=serde_json::from_str(&raw_proof)?;
-            ensure!(proof.version==1 && proof.kind=="original_verifier_command_quiescent" && proof.workflow==workflow
-                && proof.admission_sha256==amendment::digest(raw.as_bytes()) && proof.evidence["identity"]==admitted.identity
-                && matches!(proof.evidence["verified_state"].as_str(),Some("host_rebooted"|"removed_empty_subtree"|"kernel_empty_subtree_removed")),"result lacks matching kernel quiescence");
+            require_stored_quiescence(workflow,&raw,&admitted,&raw_proof)?;
             if source!=attempt {
                 let captured=admitted.capture.context("reused command lacks original capture")?.read(&key,&admitted.identity)?.context("reused command output unavailable")?;
                 ensure!(!captured.observation.interrupted && captured.observation.output_complete
@@ -344,35 +421,223 @@ impl<'a> OriginalExecution<'a> {
     }
 }
 
+/// Every retained original plan must have a matching accounting context before
+/// a missing-scope frontend may start fresh work for a different trusted input.
+pub(super) fn retained_original_plan_budget_contexts(workflow:&workflow::WorkflowGuard)->Result<std::collections::BTreeSet<String>> {
+    fn checked(workflow:&str,key:&str,body:&str)->Result<String> {
+        ensure!(body.len()<=2*1024*1024,"original plan exceeds evidence envelope");
+        let plan:Plan=serde_json::from_str(body)?;
+        ensure!(plan.version==1 && plan.kind=="original_verifier_plan" && plan.workflow==workflow && !plan.executor.is_empty()
+            && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",body))?)==key,"original plan accounting identity changed");
+        initial_plan_budget_context(workflow,&plan.binding.contract,plan.proposal.contract.source()?,&plan.base,&plan.environment)
+    }
+    let mut cursor=0;let mut contexts=std::collections::BTreeSet::new();let mut indexed=std::collections::BTreeSet::new();let mut count=0usize;
+    loop {
+        let rows=workflow.verifier_evidence_page("original_verifier_plan",cursor)?;
+        if rows.is_empty() {break;}
+        for row in rows {
+            count+=1;ensure!(count<=8192,"original plan accounting exceeds inspection bound");cursor=row.sequence;
+            contexts.insert(checked(workflow.id(),&row.key,&row.body)?);indexed.insert(row.key);
+        }
+    }
+    // Enumerating only the verifier index would lose a plan when that index
+    // is absent but its original body/scope receipt remain. Cross-check the
+    // bounded ordinary scope-record union before allowing fresh scoping.
+    let mut after=String::new();let mut count=0usize;
+    loop {
+        let keys=workflow.scope_stage_response_keys(&after)?;
+        if keys.is_empty() {break;}
+        ensure!(keys.len()<=16,"scope accounting page exceeds bound");
+        for key in keys {
+            count+=1;ensure!(count<=8192 && key>after,"scope accounting exceeds inspection bound");
+            let body=workflow.recorded_scope_stage_response(&key)?.context("recorded scope body missing")?;
+            ensure!(body.len()<=2*1024*1024,"scope accounting body exceeds bound");
+            if let Ok(value)=serde_json::from_str::<serde_json::Value>(&body) {
+                if value["kind"]=="original_verifier_plan"
+                    && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body))?)==key {
+                    ensure!(indexed.contains(&key),"original plan lost its verifier index");
+                    contexts.insert(checked(workflow.id(),&key,&body)?);
+                }
+            }
+            after=key;
+        }
+    }
+    Ok(contexts)
+}
+
 /// Read original data without claiming, replaying, installing or remeasuring.
 pub(super) fn retained_original_prepared(root:&Path,source:AcceptanceSource,
-    binding:&crate::autoship_workflow::Binding,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)
-    ->Result<Vec<PreparedAcceptance>> {
-    let mut cursor=0;let mut prepared=Vec::new();
+    binding:&crate::autoship_workflow::Binding,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<Vec<PreparedAcceptance>> {
+    let mut prepared=Vec::new();
+    visit_original_outcomes(root,source,binding,evidence,None,|_,value|{prepared.push(value);Ok(())})?;
+    Ok(prepared)
+}
+fn validate_retained_outcome(plan:&Plan,result:&RecordedResult,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<BaselineResult> {
+    let registration=&result.baseline.registration;
+    ensure!(registration.contract()==&plan.proposal.contract && registration.baseline_head()==plan.base
+        && registration.binding(&plan.base)?.environment_id==plan.environment,"retained original result differs from frozen plan");
+    OriginalExecution::require_result_commands_read(evidence.workflow(),|key,kind|evidence.record(key,kind),
+        &result.plan,&result.attempt,&result.baseline,&result.command_sources)?;
+    registration.baseline_result(&result.baseline.receipts)
+}
+
+fn visit_original_outcomes(root:&Path,source:AcceptanceSource,binding:&crate::autoship_workflow::Binding,
+    evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>,selected:Option<(&str,&str)>,
+    mut visit:impl FnMut(&str,PreparedAcceptance)->Result<()>)->Result<()> {
+    let mut cursor=0;let mut count=0usize;
     loop {
         let rows=evidence.page("original_verifier_result",cursor)?;
         if rows.is_empty() {break;}
         for row in rows {
-            cursor=row.sequence;
+            cursor=row.sequence;count+=1;ensure!(count<=8192,"original outcome inspection exceeds bound");
             let result:RecordedResult=serde_json::from_str(&row.body)?;
             ensure!(result.version==1 && result.kind=="original_verifier_result" && result.workflow==evidence.workflow()
                 && result_key(&result.plan,&result.attempt)==row.key,"retained original result identity changed");
             let body=evidence.record(&result.plan,"original_verifier_plan")?.context("retained original result lost its plan")?;
             ensure!(amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body))?)==result.plan,"retained original plan identity changed");
             let plan:Plan=serde_json::from_str(&body)?;
-            ensure!(plan.version==1 && plan.kind=="original_verifier_plan" && plan.workflow==evidence.workflow() && !plan.executor.is_empty(),"retained original plan owner or role changed");
+            ensure!(plan.version==1 && plan.kind=="original_verifier_plan" && plan.workflow==evidence.workflow() && !plan.executor.is_empty()
+                && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body))?)==result.plan,"retained original plan owner or role changed");
+            let classified=if selected.is_some(){Some(validate_retained_outcome(&plan,&result,evidence)?)}else{None};
             if plan.binding!=*binding || plan.proposal.contract.source()?!=source {continue;}
-            let registration=&result.baseline.registration;
-            ensure!(registration.contract()==&plan.proposal.contract && registration.baseline_head()==plan.base
-                && registration.binding(&plan.base)?.environment_id==plan.environment,"retained original result differs from frozen plan");
-            registration.verify_source_files(root,&plan.proposal.files)?;
-            OriginalExecution::require_result_commands_read(evidence.workflow(),|key,kind|evidence.record(key,kind),
-                &result.plan,&result.attempt,&result.baseline,&result.command_sources)?;
-            if registration.baseline_result(&result.baseline.receipts)?!=BaselineResult::Reproduced {continue;}
-            prepared.push(PreparedAcceptance {proposal:plan.proposal,baseline:result.baseline});
+            if let Some((base,proposal_sha256))=selected {
+                if plan.base!=base || amendment::digest(&serde_json::to_vec(&plan.proposal)?)!=proposal_sha256 {continue;}
+            }
+            let classification=match classified {Some(value)=>value,None=>validate_retained_outcome(&plan,&result,evidence)?};
+            result.baseline.registration.verify_source_files(root,&plan.proposal.files)?;
+            if selected.is_none() && classification!=BaselineResult::Reproduced {continue;}
+            // Command custody/settlement is checked before selection. An old
+            // interrupted result must not poison its later conclusive recovery.
+            if selected.is_some() && result.baseline.receipts.iter().any(|receipt|receipt.result==crate::autoship_contract::CheckResult::InfrastructureFailure) {continue;}
+            visit(&row.key,PreparedAcceptance {proposal:plan.proposal,baseline:result.baseline})?;
         }
     }
-    Ok(prepared)
+    Ok(())
+}
+
+/// Reuse stored kernel proof only; inspection must never quiesce a command.
+fn require_stored_quiescence(workflow:&str,admission:&str,admitted:&Admission,raw:&str)->Result<()> {
+    let proof:Quiescence=serde_json::from_str(raw)?;
+    ensure!(proof.version==1 && proof.kind=="original_verifier_command_quiescent" && proof.workflow==workflow
+        && proof.admission_sha256==amendment::digest(admission.as_bytes()) && proof.evidence["identity"]==admitted.identity
+        && matches!(proof.evidence["verified_state"].as_str(),Some("host_rebooted"|"removed_empty_subtree"|"kernel_empty_subtree_removed")),
+        "original command lacks matching stored kernel quiescence");
+    Ok(())
+}
+
+fn require_correction_commands(evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<()> {
+    // The typed index alone cannot prove absence: a retained command body can
+    // outlive its index. Cross-check the same bounded scope union as accounting.
+    let mut after=String::new();let mut count=0usize;
+    loop {
+        let keys=evidence.scope_keys(&after)?;
+        if keys.is_empty(){break;}
+        for key in keys {
+            count+=1;ensure!(count<=8192 && key>after,"correction evidence discovery exceeds bound");
+            let body=evidence.scope_response(&key)?.context("correction evidence body missing")?;
+            ensure!(body.len()<=2*1024*1024,"correction evidence body exceeds bound");
+            if let Ok(value)=serde_json::from_str::<serde_json::Value>(&body) {
+                if let Some(kind)=value["kind"].as_str().filter(|kind|kind.starts_with("original_verifier_")) {
+                    ensure!(matches!(kind,"original_verifier_plan"|"original_verifier_attempt"|"original_verifier_attempt_interrupted"|
+                        "original_verifier_command_admission"|"original_verifier_command_quiescent"|"original_verifier_result"),"unknown original evidence role");
+                    ensure!(evidence.record(&key,kind)?.as_deref()==Some(body.as_str()),"original evidence lost its role index");
+                    if kind=="original_verifier_plan" {
+                        let plan:Plan=serde_json::from_str(&body)?;
+                        ensure!(plan.version==1 && plan.kind==kind && plan.workflow==evidence.workflow() && !plan.executor.is_empty()
+                            && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body))?)==key,"original plan discovery identity changed");
+                        plan.proposal.contract.source()?;
+                    }
+                }
+            }
+            after=key;
+        }
+    }
+    let mut cursor=0;let mut count=0usize;let mut interrupted=std::collections::BTreeSet::new();
+    loop {
+        let rows=evidence.page("original_verifier_command_admission",cursor)?;
+        if rows.is_empty(){break;}
+        for row in rows {
+            cursor=row.sequence;count+=1;
+            ensure!(count<=8192 && row.body.len()<=65536,"original admission inspection exceeds bound");
+            let admitted:Admission=serde_json::from_str(&row.body)?;
+            ensure!(admitted.version==1 && admitted.kind=="original_verifier_command_admission" && admitted.workflow==evidence.workflow()
+                && command_key(&admitted.plan,&admitted.attempt,&admitted.verifier)==row.key,"original admission identity changed");
+            let body=evidence.record(&admitted.plan,"original_verifier_plan")?.context("admitted original plan missing")?;
+            let plan:Plan=serde_json::from_str(&body)?;
+            ensure!(plan.version==1 && plan.kind=="original_verifier_plan" && plan.workflow==evidence.workflow() && !plan.executor.is_empty()
+                && amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body))?)==admitted.plan
+                && plan.proposal.contract.verifiers.iter().any(|verifier|verifier.id==admitted.verifier),"admitted original plan changed");
+            let proof=evidence.record(&quiet_key(&row.key),"original_verifier_command_quiescent")?.context("admitted original command is not quiescent")?;
+            require_stored_quiescence(evidence.workflow(),&row.body,&admitted,&proof)?;
+            if let Some(raw)=evidence.record(&result_key(&admitted.plan,&admitted.attempt),"original_verifier_result")? {
+                let result:RecordedResult=serde_json::from_str(&raw)?;
+                ensure!(result.version==1 && result.kind=="original_verifier_result" && result.workflow==evidence.workflow()
+                    && result.plan==admitted.plan && result.attempt==admitted.attempt,"original result identity changed");
+                validate_retained_outcome(&plan,&result,evidence)?;
+                if !result.baseline.receipts.iter().any(|receipt|receipt.result==crate::autoship_contract::CheckResult::InfrastructureFailure) {
+                    let receipt=result.baseline.receipts.iter().find(|receipt|receipt.verifier_id==admitted.verifier)
+                        .context("original result omitted admitted command")?;
+                    ensure!(result.command_sources.get(&admitted.verifier).map_or(result.attempt.as_str(),String::as_str)==admitted.attempt,
+                        "original result replaced an admitted command");
+                    if let Some(capture)=&admitted.capture {
+                        let captured=capture.read(&row.key,&admitted.identity)?.context("original output missing")?;
+                        ensure!(!captured.observation.interrupted && captured.observation.output_complete
+                            && amendment::digest(format!("{}\n{}",captured.observation.stdout,captured.observation.stderr).as_bytes())==receipt.output_digest,
+                            "original output differs from complete receipt");
+                    }
+                    continue;
+                }
+            }
+            // Only an existing authenticated interrupted-attempt disposition
+            // settles an unrelated incomplete attempt. It is never selected as
+            // the immediate predecessor's conclusive correction result.
+            let disposition_key=amendment::digest(&serde_json::to_vec(&("original-verifier-attempt-interrupted-v1",&admitted.plan,&admitted.attempt))?);
+            let raw=evidence.record(&disposition_key,"original_verifier_attempt_interrupted")?.context("original command outcome is unsettled")?;
+            let disposition:serde_json::Value=serde_json::from_str(&raw)?;
+            ensure!(disposition["version"]==1 && disposition["kind"]=="original_verifier_attempt_interrupted"
+                && disposition["workflow"]==evidence.workflow() && disposition["plan"]==admitted.plan && disposition["attempt"]==admitted.attempt,
+                "original interruption disposition changed");
+            let commands=disposition["commands"].as_array().context("original interruption command references missing")?;
+            ensure!(!commands.is_empty() && commands.len()<=8192,"original interruption reference bound exceeded");
+            let captured=admitted.capture.as_ref().context("unsettled original command has no capture")?
+                .read(&row.key,&admitted.identity)?.context("unsettled original output missing")?;
+            ensure!(commands.iter().any(|command|command["command"]==row.key && command["manifest_sha256"]==captured.manifest_sha256),
+                "original interruption omitted captured command");
+            if interrupted.insert(disposition_key) {
+                let mut seen=std::collections::BTreeSet::new();let mut has_interruption=false;
+                for reference in commands {
+                    let key=reference["command"].as_str().context("interrupted command identity missing")?;
+                    ensure!(seen.insert(key),"duplicate interrupted command");
+                    let body=evidence.record(key,"original_verifier_command_admission")?.context("interrupted admission missing")?;
+                    let command:Admission=serde_json::from_str(&body)?;
+                    ensure!(command.version==1 && command.kind=="original_verifier_command_admission" && command.workflow==evidence.workflow()
+                        && command.plan==admitted.plan && command.attempt==admitted.attempt
+                        && command_key(&command.plan,&command.attempt,&command.verifier)==key,"interrupted command changed");
+                    let captured=command.capture.as_ref().context("interrupted capture missing")?.read(key,&command.identity)?.context("interrupted output missing")?;
+                    ensure!(reference["manifest_sha256"]==captured.manifest_sha256,"interrupted manifest changed");
+                    has_interruption|=captured.observation.interrupted || !captured.observation.output_complete;
+                }
+                ensure!(has_interruption,"interrupted disposition contains no interrupted command");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Immediate predecessor data only. No installation, execution or settlement.
+pub(super) fn initial_correction_outcome(root:&Path,source:AcceptanceSource,base:&str,proposal_sha256:&str,
+    binding:&crate::autoship_workflow::Binding,evidence:&crate::autoship_workflow::VerifierEvidenceInspection<'_>)->Result<(String,PreparedAcceptance)> {
+    require_correction_commands(evidence)?;
+    let mut selected:Option<(String,PreparedAcceptance)>=None;let mut keys=std::collections::BTreeSet::new();
+    visit_original_outcomes(root,source,binding,evidence,Some((base,proposal_sha256)),|key,prepared| {
+        let hash=amendment::digest(&serde_json::to_vec(&prepared)?);
+        if let Some((previous,_))=&selected {ensure!(previous==&hash,"predecessor has conflicting original outcomes");}
+        else {selected=Some((hash,prepared));}
+        keys.insert(key.to_owned());Ok(())
+    })?;
+    let (hash,prepared)=selected.context("immediate predecessor original outcome unavailable")?;
+    let identity=amendment::digest(&serde_json::to_vec(&("initial-correction-outcome-v1",evidence.workflow(),source,base,proposal_sha256,keys,hash))?);
+    Ok((identity,prepared))
 }
 
 /// Execute only the protected original recipe. Qualification and correction
@@ -415,6 +680,18 @@ pub(super) fn retain_scripted_original_data(root:&Path,control:&Path,prepared:&P
     original.retain_result(root,&prepared.baseline)
 }
 
+/// Script captured original command facts only in disposable fixtures.
+#[cfg(all(test,target_os="linux"))]
+pub(super) fn retain_scripted_captured_original_data(root:&Path,control:&Path,prepared:&PreparedAcceptance,workflow:&workflow::WorkflowGuard)->Result<(String,String)> {
+    let original=OriginalExecution::begin(workflow,control,&prepared.proposal,prepared.baseline.registration.baseline_head(),&environment_id(root)?,"scripted captured executor")?;
+    for verifier in &prepared.proposal.contract.verifiers {
+        tests::captured_verifier_fixture(&original,&verifier.id,&tests::gone_scope(),false);
+    }
+    OriginalExecution::quiesce_previous(workflow)?;
+    original.retain_result(root,&prepared.baseline)?;
+    Ok((original.plan.clone(),result_key(&original.plan,&original.attempt)))
+}
+
 #[cfg(all(test,target_os="linux"))]
 mod tests {
     use super::*;
@@ -436,6 +713,108 @@ mod tests {
         serde_json::json!({"host_sha256":format!("{:x}",Sha256::digest(std::fs::read("/etc/machine-id").unwrap())),
             "boot_id":std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
             "path":format!("/sys/fs/cgroup/run-{}",uuid::Uuid::new_v4().simple()),"inode":1,"limits":{"memory.max":67108864}})
+    }
+
+    #[tokio::test]
+    async fn initial_correction_refuses_another_unsettled_original_command() {
+        for fault in ["quiescence","result","index"] {
+        let (root,control,prepared,guard)=fixture().await;
+        retain_scripted_original_data(root.path(),control.path(),&prepared,&guard).unwrap();
+        let base=prepared.baseline.registration.baseline_head();
+        let digest=amendment::digest(&serde_json::to_vec(&prepared.proposal).unwrap());
+        let next=OriginalExecution::begin(&guard,control.path(),&prepared.proposal,base,
+            &environment_id(root.path()).unwrap(),"another executor").unwrap();
+        next.retain_admission("observe",&gone_scope()).unwrap();
+        if fault=="result" {OriginalExecution::quiesce_previous(&guard).unwrap();}
+        if fault=="index" {
+            let command=command_key(&next.plan,&next.attempt,"observe");
+            let conn=rusqlite::Connection::open(control.path().join("workflow.db")).unwrap();
+            conn.execute("DELETE FROM workflow_event WHERE workflow=?1 AND kind='verifier_evidence_recorded' AND json_extract(payload,'$.key')=?2",rusqlite::params![guard.id(),command]).unwrap();
+        }
+        let state=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+        let before=state.snapshot(guard.id()).unwrap().unwrap();
+        let events=state.events(guard.id()).unwrap();
+        let result=initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,
+            guard.binding(),&state.inspect_verifier_evidence(guard.id()));
+        assert!(result.is_err(),"paid correction could bypass another admitted original command: {fault}");
+        assert_eq!(state.snapshot(guard.id()).unwrap().unwrap(),before);
+        assert_eq!(state.events(guard.id()).unwrap(),events);
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_correction_refuses_orphan_plan_and_unrelated_result_with_missing_custody() {
+        for fault in ["orphan_plan","unrelated_result"] {
+            let (root,control,prepared,guard)=fixture().await;
+            retain_scripted_original_data(root.path(),control.path(),&prepared,&guard).unwrap();
+            let base=prepared.baseline.registration.baseline_head();let environment=environment_id(root.path()).unwrap();
+            let (_,body)=plan_input(&guard,&prepared.proposal,base,&environment,"orphan executor").unwrap();
+            let mut plan:Plan=serde_json::from_str(&body).unwrap();plan.binding.head="f".repeat(40);
+            let body=serde_json::to_string(&plan).unwrap();
+            let key=if fault=="orphan_plan" {"f".repeat(64)}else {amendment::digest(&serde_json::to_vec(&("original-verifier-plan-v1",&body)).unwrap())};
+            guard.record_verifier_evidence(&key,"original_verifier_plan",&body).unwrap();
+            if fault=="unrelated_result" {
+                let result=RecordedResult {version:1,kind:"original_verifier_result".into(),workflow:guard.id().into(),
+                    plan:key.clone(),attempt:"d".repeat(64),baseline:prepared.baseline.clone(),command_sources:BTreeMap::new()};
+                guard.record_verifier_evidence(&result_key(&key,&result.attempt),"original_verifier_result",&serde_json::to_string(&result).unwrap()).unwrap();
+            }
+            let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+            let digest=amendment::digest(&serde_json::to_vec(&prepared.proposal).unwrap());
+            assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,guard.binding(),&store.inspect_verifier_evidence(guard.id())).is_err(),
+                "paid correction ignored malformed/unaccounted unrelated evidence: {fault}");
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_correction_selects_exact_predecessor_before_checking_adapter_paths() {
+        let (root,control,prepared,guard)=fixture().await;
+        retain_scripted_original_data(root.path(),control.path(),&prepared,&guard).unwrap();
+        let base=prepared.baseline.registration.baseline_head();
+        let mut other=prepared.proposal.clone();other.files.values_mut().next().unwrap().push_str("# other proposal\n");
+        std::fs::remove_file(root.path().join(prepared.proposal.files.keys().next().unwrap())).unwrap();
+        install_harness(root.path(),&other).unwrap();
+        let registration=RegisteredContract::register(root.path(),other.contract.clone(),base.into(),environment_id(root.path()).unwrap()).unwrap();
+        let receipt=registration.observe(root.path(),"observe",registration.binding(base).unwrap(),
+            &Observation {exit_code:Some(0),stdout:"false\n".into(),stderr:String::new(),interrupted:false,output_complete:true}).unwrap();
+        let other=PreparedAcceptance {proposal:other,baseline:BaselineEvidence {registration,receipts:vec![receipt]}};
+        retain_scripted_original_data(root.path(),control.path(),&other,&guard).unwrap();
+        std::fs::remove_file(root.path().join(prepared.proposal.files.keys().next().unwrap())).unwrap();
+        install_harness(root.path(),&prepared.proposal).unwrap();
+        let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+        let evidence=store.inspect_verifier_evidence(guard.id());let binding=guard.binding();
+        let digest=amendment::digest(&serde_json::to_vec(&prepared.proposal).unwrap());
+        let (_,loaded)=initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,binding,&evidence).unwrap();
+        assert!(initial_correction_evidence(root.path(),control.path(),AcceptanceSource::PullRequest(840),base,&digest,binding,&[],&evidence).is_err(),
+            "raw reproduced predecessor without a negative witness became setup feedback");
+        assert_eq!(serde_json::to_value(loaded).unwrap(),serde_json::to_value(&prepared).unwrap());
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(841),base,&digest,binding,&evidence).is_err());
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),&"f".repeat(40),&digest,binding,&evidence).is_err());
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&"f".repeat(64),binding,&evidence).is_err());
+        let mut foreign=binding.clone();foreign.head="f".repeat(40);
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,&foreign,&evidence).is_err());
+        let adapter=root.path().join(prepared.proposal.files.keys().next().unwrap());
+        std::fs::remove_file(&adapter).unwrap();
+        initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,binding,&evidence).unwrap();
+        assert!(!adapter.exists(),"read-only predecessor selection installed an adapter");
+        std::fs::write(adapter,"changed source").unwrap();
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,binding,&evidence).is_err());
+    }
+
+    #[tokio::test]
+    async fn initial_correction_accepts_complete_setup_failure_without_semantic_diagnosis() {
+        let (root,control,mut prepared,guard)=fixture().await;
+        let base=prepared.baseline.registration.baseline_head().to_owned();
+        prepared.baseline.receipts=vec![prepared.baseline.registration.observe(root.path(),"observe",prepared.baseline.registration.binding(&base).unwrap(),
+            &Observation {exit_code:Some(1),stdout:String::new(),stderr:"fixture syntax error".into(),interrupted:false,output_complete:true}).unwrap()];
+        assert!(matches!(prepared.baseline.registration.baseline_result(&prepared.baseline.receipts).unwrap(),BaselineResult::NotReproduced(_)));
+        retain_scripted_original_data(root.path(),control.path(),&prepared,&guard).unwrap();
+        let digest=amendment::digest(&serde_json::to_vec(&prepared.proposal).unwrap());
+        let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+        let data=initial_correction_evidence(root.path(),control.path(),AcceptanceSource::PullRequest(840),&base,&digest,
+            guard.binding(),&[],&store.inspect_verifier_evidence(guard.id())).unwrap();
+        assert!(data["negative_witness"].is_null());
+        assert_eq!(data["previous_proposal"],serde_json::to_value(prepared.proposal).unwrap());
+        assert_eq!(data["previous_baseline"],serde_json::to_value(prepared.baseline).unwrap());
     }
 
     #[tokio::test]
@@ -500,7 +879,7 @@ mod tests {
         captured_verifier_fixture(original,"observe",identity,interrupted)
     }
 
-    fn captured_verifier_fixture(original:&OriginalExecution<'_>,verifier:&str,identity:&serde_json::Value,interrupted:bool)->PathBuf {
+    pub(super) fn captured_verifier_fixture(original:&OriginalExecution<'_>,verifier:&str,identity:&serde_json::Value,interrupted:bool)->PathBuf {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let capture=original.prepare_capture(verifier).unwrap();
@@ -515,6 +894,96 @@ mod tests {
             "terminal_cause":if interrupted {"controller_stopped"}else{"completed"},
             "stdout_bytes":6,"stderr_bytes":0,"stdout_sha256":amendment::digest(b"false\n"),"stderr_sha256":amendment::digest(b"")}).to_string().as_bytes());
         capture.path().to_owned()
+    }
+
+    #[tokio::test]
+    async fn exact_original_result_data_reads_complete_capture_without_execution_or_mutation() {
+        let (root,control,prepared,guard)=fixture().await;
+        let base=prepared.baseline.registration.baseline_head();let env=environment_id(root.path()).unwrap();
+        let original=OriginalExecution::begin(&guard,control.path(),&prepared.proposal,base,&env,"captured-data fixture executor").unwrap();
+        captured_fixture(&original,&gone_scope(),false);
+        OriginalExecution::quiesce_previous(&guard).unwrap();original.retain_result(root.path(),&prepared.baseline).unwrap();
+        let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+        let before=store.snapshot(guard.id()).unwrap().unwrap();let events=store.events(guard.id()).unwrap();
+        let data=exact_original_result(&original.plan,&result_key(&original.plan,&original.attempt),&store.inspect_verifier_evidence(guard.id())).unwrap();
+        assert_eq!(serde_json::to_vec(&data.prepared).unwrap(),serde_json::to_vec(&prepared).unwrap());
+        assert_eq!(data.binding,*guard.binding());let command=&data.commands["observe"];
+        assert_eq!(command.stdout,"false\n");assert_eq!(command.stderr,"");assert_eq!(command.exit_code,Some(0));
+        assert!(command.output_complete && !command.interrupted);
+        assert_eq!(store.snapshot(guard.id()).unwrap().unwrap(),before);assert_eq!(store.events(guard.id()).unwrap(),events);
+        drop(store);drop(original);guard.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_original_result_data_refuses_missing_changed_cross_plan_and_unbound_transition_facts() {
+        for fault in ["metadata-only","missing-stream","changed-stream","other-plan","transition"] {
+            let (root,control,mut prepared,guard)=fixture().await;
+            let base=prepared.baseline.registration.baseline_head().to_owned();let env=environment_id(root.path()).unwrap();
+            let original=OriginalExecution::begin(&guard,control.path(),&prepared.proposal,&base,&env,"exact-data executor").unwrap();
+            let capture=if fault=="metadata-only" {original.retain_admission("observe",&gone_scope()).unwrap();None}
+                else {Some(captured_fixture(&original,&gone_scope(),false))};
+            if fault=="transition" {
+                let registration=RegisteredContract::register_transition(root.path(),prepared.proposal.contract.clone(),base.clone(),env.clone(),env.clone()).unwrap();
+                let observation=Observation {exit_code:Some(0),stdout:"false\n".into(),stderr:String::new(),interrupted:false,output_complete:true};
+                let receipt=registration.observe(root.path(),"observe",registration.binding(&base).unwrap(),&observation).unwrap();
+                prepared.baseline=BaselineEvidence {registration,receipts:vec![receipt]};
+            }
+            OriginalExecution::quiesce_previous(&guard).unwrap();
+            if fault=="transition" {
+                // Historical malformed evidence fixture, independent of whether
+                // a newer live producer already refuses the unbound mode.
+                let record=RecordedResult {version:1,kind:"original_verifier_result".into(),workflow:guard.id().into(),
+                    plan:original.plan.clone(),attempt:original.attempt.clone(),baseline:prepared.baseline.clone(),command_sources:BTreeMap::new()};
+                guard.record_verifier_evidence(&result_key(&original.plan,&original.attempt),"original_verifier_result",&serde_json::to_string(&record).unwrap()).unwrap();
+            }else {original.retain_result(root.path(),&prepared.baseline).unwrap();}
+            let reference=result_key(&original.plan,&original.attempt);let mut plan=original.plan.clone();
+            match fault {
+                "missing-stream"=>std::fs::remove_file(capture.unwrap().join("stdout")).unwrap(),
+                "changed-stream"=>std::fs::write(capture.unwrap().join("stdout"),b"true!\n").unwrap(),
+                "other-plan"=> {
+                    let (key,body)=plan_input(&guard,&prepared.proposal,&base,&env,"different executor").unwrap();
+                    guard.record_verifier_evidence(&key,"original_verifier_plan",&body).unwrap();plan=key;
+                },
+                _=>{},
+            }
+            let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+            let before=store.snapshot(guard.id()).unwrap().unwrap();let events=store.events(guard.id()).unwrap();
+            assert!(exact_original_result(&plan,&reference,&store.inspect_verifier_evidence(guard.id())).is_err(),"{fault} became exact captured evidence");
+            assert_eq!(store.snapshot(guard.id()).unwrap().unwrap(),before);assert_eq!(store.events(guard.id()).unwrap(),events);
+            drop(store);drop(original);guard.finish().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_correction_selects_conclusive_recovery_after_settled_infrastructure() {
+        let (root,control,prepared,guard)=fixture().await;
+        let base=prepared.baseline.registration.baseline_head();let environment=environment_id(root.path()).unwrap();
+        let original=OriginalExecution::begin(&guard,control.path(),&prepared.proposal,base,&environment,"executor").unwrap();
+        captured_fixture(&original,&gone_scope(),true);OriginalExecution::quiesce_previous(&guard).unwrap();
+        let receipts=execute_registered_with_custody(root.path(),&prepared.baseline.registration,&guard.audit_logger(),Some(&original)).await.unwrap();
+        assert!(receipts.iter().any(|receipt|receipt.result==crate::autoship_contract::CheckResult::InfrastructureFailure));
+        original.retain_result(root.path(),&BaselineEvidence {registration:prepared.baseline.registration.clone(),receipts}).unwrap();
+        let resumed=OriginalExecution::begin(&guard,control.path(),&prepared.proposal,base,&environment,"executor").unwrap();
+        assert_eq!(resumed.plan,original.plan);assert_ne!(resumed.attempt,original.attempt);
+        let digest=amendment::digest(&serde_json::to_vec(&prepared.proposal).unwrap());
+        let store=crate::autoship_workflow::WorkflowStore::open(&control.path().join("workflow.db")).unwrap();
+        assert!(initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,guard.binding(),&store.inspect_verifier_evidence(guard.id())).is_err(),
+            "settled infrastructure alone became conclusive correction evidence");
+        captured_fixture(&resumed,&gone_scope(),false);OriginalExecution::quiesce_previous(&guard).unwrap();
+        let receipts=execute_registered_with_custody(root.path(),&prepared.baseline.registration,&guard.audit_logger(),Some(&resumed)).await.unwrap();
+        let baseline=BaselineEvidence {registration:prepared.baseline.registration.clone(),receipts};
+        resumed.retain_result(root.path(),&baseline).unwrap();
+        let before=store.snapshot(guard.id()).unwrap().unwrap();let events=store.events(guard.id()).unwrap();
+        let (_,loaded)=initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,guard.binding(),&store.inspect_verifier_evidence(guard.id()))
+            .expect("settled earlier infrastructure hid the conclusive original recovery");
+        assert_eq!(serde_json::to_value(loaded.baseline).unwrap(),serde_json::to_value(baseline).unwrap());
+        assert_eq!(store.snapshot(guard.id()).unwrap().unwrap(),before);assert_eq!(store.events(guard.id()).unwrap(),events);
+        let mut conflicting=prepared.clone();
+        conflicting.baseline.receipts=vec![prepared.baseline.registration.observe(root.path(),"observe",prepared.baseline.registration.binding(base).unwrap(),
+            &Observation {exit_code:Some(0),stdout:"true\n".into(),stderr:String::new(),interrupted:false,output_complete:true}).unwrap()];
+        retain_scripted_original_data(root.path(),control.path(),&conflicting,&guard).unwrap();
+        let error=initial_correction_outcome(root.path(),AcceptanceSource::PullRequest(840),base,&digest,guard.binding(),&store.inspect_verifier_evidence(guard.id())).unwrap_err();
+        assert!(error.to_string().contains("conflicting original outcomes"),"conclusive conflicts were silently selected: {error:#}");
     }
 
     #[tokio::test]
@@ -1029,4 +1498,9 @@ os.execv(sys.argv[1],sys.argv[1:])
             assert!(!executed.get());drop(original);guard.finish().unwrap();
         }
     }
+    #[cfg(target_os = "linux")]
+    mod stage_activity_tests {
+        include!("self_improve_guarded_progress_tests.rs");
+    }
+
 }

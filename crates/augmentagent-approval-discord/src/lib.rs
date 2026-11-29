@@ -15,6 +15,9 @@ pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
 pub mod interaction;
+pub mod owner_text;
+#[cfg(test)]
+mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
@@ -29,11 +32,13 @@ pub mod owner_alerts;
 pub mod owner_commands;
 pub mod phone;
 pub mod autoship;
+pub mod nonce;
 pub mod phone_delivery;
 mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod relay;
 mod status_bus;
 mod surface;
 mod presets;
@@ -61,7 +66,10 @@ pub use layout::{
 };
 // #785: the drafter emits the assumed-facts marker; the channel splits it off
 // the Gmail body and the card renders it as the "⚠ Assumes" field.
-pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send};
+pub use layout::{append_assumes_marker, split_assumes, strip_assumes_for_send, unwrap_code_fence, unwrap_fenced_draft};
+// #2014: the DM compose paths attach the register warning via
+// `register::attach_dm_register_warning`; the card renders it as "⚠️ Register".
+pub use layout::{append_register_warning, split_register};
 // #501 — scheduled-notice layout, for brokers/tests outside this crate.
 pub use layout::{scheduled_notice_message, schedule_modal, SCHEDULE_CUSTOM_VALUE};
 pub use layout::reminder_buttons;
@@ -73,6 +81,11 @@ pub use loops::{
 };
 // #1292 — Slack's loop command reuses the deterministic grammar and checks.
 pub use loops::{parse_create_args, validate_parsed};
+// #2246 — loop findings emailed to allowlisted owner addresses.
+pub use loops::{
+    own_send_addresses, parse_self_send_allowlist, self_send_allowed, self_send_allowlist, validate_prompt_file,
+    LoopMailer, SELF_SEND_ENV,
+};
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
@@ -119,6 +132,8 @@ pub enum ApprovalActionOutcome {
         organizer_account: String,
         event_id: String,
         html_link: Option<String>,
+        /// #2514 — the Meet join URL (`--meet true`), for follow-up messages.
+        join_url: Option<String>,
         /// A repeated Approve recovered the saved receipt; no new write/nudge.
         already_existed: bool,
     },
@@ -528,6 +543,12 @@ pub trait QueryHandler: Send + Sync {
     fn autoship_progress_pending(&self,_bot:u64,_owner:u64)->anyhow::Result<Vec<autoship::ProgressDelivery>> {Ok(Vec::new())}
     fn autoship_progress_claim(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<Option<autoship::Reply>> {Ok(None)}
     fn autoship_progress_confirm(&self,_delivery:&autoship::ProgressDelivery,_message:u64)->anyhow::Result<()> {Ok(())}
+    /// Park a definitely rejected progress send for a persisted retry.
+    fn autoship_progress_defer(&self,_delivery:&autoship::ProgressDelivery,_retry_after_ms:Option<i64>)->anyhow::Result<()> {Ok(())}
+    /// Status message a claimed progress send must edit, if any.
+    fn autoship_progress_edit_target(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {Ok(None)}
+    /// The status message no longer exists remotely.
+    fn autoship_progress_status_lost(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<()> {Ok(())}
     async fn answer(&self, ctx: &AuditCtx, question: &str) -> anyhow::Result<String>;
 
     /// Attach the private voice-tool endpoint after the Discord gateway has
@@ -573,6 +594,23 @@ pub trait QueryHandler: Send + Sync {
         text: &str,
     ) -> Option<String> {
         self.model_command(channel_id, text).await
+    }
+
+    /// #2208 — owner text commands other than `/model` (`/search`). Called
+    /// after the owner allowlist check and before attachment download or
+    /// history collection. `Some` for every message whose first token is a
+    /// command this handler owns, valid or not; `None` for anything else.
+    async fn owner_text_command(
+        &self,
+        _cx: owner_text::OwnerCommandCtx,
+        _text: &str,
+    ) -> Option<owner_text::OwnerCommandOutcome> {
+        None
+    }
+
+    /// #2219 — the first line of every message posted for a yolo turn.
+    fn yolo_tag(&self) -> String {
+        "[yolo]".into()
     }
 
     /// Model selected for a new scheduled loop in this conversation.

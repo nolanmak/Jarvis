@@ -2,6 +2,8 @@
 //! policy as unattended execution. Resolution is read-only and spends no models.
 use super::*;
 use crate::autoship_workflow::submission::{Request, Target};
+#[path = "self_improve_target_routing.rs"]
+mod routing;
 
 pub(super) enum Resolved {
     Issue(Issue),
@@ -362,18 +364,47 @@ pub(crate) async fn reconcile_terminal_target(repo:&Path,path:&Path,id:&str,
         .context(CommandFailure {code:2,reason:"target-authorization-failed"})?;
     let store=WorkflowStore::open_read_only(path)?.context("workflow state unavailable")?;
     let before=store.snapshot(id)?.context(CommandFailure {code:2,reason:"workflow-not-found"})?;
+    let source_issue=match target {Target::Issue(number)=>Some(number),Target::Pr(_)=>None};
     let target=before.pr.map(Target::Pr).unwrap_or(target);
-    if before.lease_until_ms>chrono::Utc::now().timestamp_millis()
-        || !store.pending_operations(id)?.is_empty() || store.merge_reconciliation_needed(id)? {
-        return Err(anyhow::anyhow!("active lease or unresolved operation; original evidence retained")
+    let held=before.lease_until_ms>chrono::Utc::now().timestamp_millis()
+        || !store.pending_operations(id)?.is_empty() || store.merge_reconciliation_needed(id)?;
+    drop(store);
+    if held {
+        // #1531: retirement waits for quiescence, but a terminal target must
+        // fence NEW admissions now; work already in flight drains untouched.
+        let fenced=match target_lifecycle(repo,repository,target).await {
+            Ok(Lifecycle::Open)=>{crate::autoship_workflow::WorkflowStore::open(path)?.lift_target_fence(id)?;false},
+            Ok(Lifecycle::Closed|Lifecycle::Merged(_))=>{
+                let evidence=match target {Target::Pr(n)=>format!("github:pr:{n}:terminal"),Target::Issue(n)=>format!("github:issue:{n}:closed")};
+                crate::autoship_workflow::WorkflowStore::open(path)?.fence_closed_target(id,&evidence,chrono::Utc::now().timestamp_millis())?;
+                info!(workflow=id,"target closed outside autoship; new admissions fenced until quiescent retirement");
+                // #2279 — an idle workflow held only by Push intents that never
+                // reached the remote branch would otherwise wait forever.
+                if settle_unlanded_terminal_pushes(repo,path,id,repository,&before,&evidence).await? {
+                    return Box::pin(reconcile_terminal_target(repo,path,id,repository,target)).await;
+                }
+                true
+            },
+            Err(_)=>false,
+        };
+        return Err(anyhow::anyhow!(if fenced {"active lease or unresolved operation; new admissions fenced, original evidence retained"}
+            else {"active lease or unresolved operation; original evidence retained"})
             .context(CommandFailure {code:3,reason:"workflow-reconciliation-held"}));
     }
-    drop(store);
-    let lifecycle=target_lifecycle(repo,repository,target).await
+    let mut lifecycle=target_lifecycle(repo,repository,target).await
         .context(CommandFailure {code:3,reason:"target-state-unavailable"})?;
+    if let (Lifecycle::Open,Some(issue),Target::Pr(pr))=(&lifecycle,source_issue,target) {
+        if close_obsolete_pr(repo,path,id,repository,issue,pr).await? {
+            lifecycle=target_lifecycle(repo,repository,target).await
+                .context(CommandFailure {code:3,reason:"target-state-unavailable"})?;
+        }
+    }
     let (stage,reason,evidence)=match lifecycle {
-        Lifecycle::Open=>return Err(anyhow::anyhow!("target is still open; no work was dispatched")
-            .context(CommandFailure {code:3,reason:"target-still-open"})),
+        Lifecycle::Open=>{
+            crate::autoship_workflow::WorkflowStore::open(path)?.lift_target_fence(id)?;
+            return Err(anyhow::anyhow!("target is still open; no work was dispatched")
+                .context(CommandFailure {code:3,reason:"target-still-open"}))
+        },
         Lifecycle::Closed=>(Stage::Retired,"target_closed",match target {
             Target::Pr(n)=>format!("github:pr:{n}:closed-unmerged"),
             Target::Issue(n)=>format!("github:issue:{n}:closed"),
@@ -394,6 +425,102 @@ pub(crate) async fn reconcile_terminal_target(repo:&Path,path:&Path,id:&str,
     }
     Ok(())
 }
+
+/// #2461 (#1830 / PR #2091): the source issue closed while its PR stayed
+/// open. The PR can no longer ship anything the owner asked for; close it so
+/// the workflow retires. Owner pauses, inbox work and unresolved operations
+/// still hold it. Returns whether the PR was closed.
+async fn close_obsolete_pr(repo:&Path,path:&Path,id:&str,repository:&str,issue:u64,pr:u64)->Result<bool> {
+    if !matches!(target_lifecycle(repo,repository,Target::Issue(issue)).await,Ok(Lifecycle::Closed)) {return Ok(false);}
+    {
+        let store=crate::autoship_workflow::WorkflowStore::open_read_only(path)?.context("workflow state unavailable")?;
+        if store.require_owner_dispatch(id).is_err() || !store.pending_operations(id)?.is_empty()
+            || store.merge_reconciliation_needed(id)? {
+            return Err(anyhow::anyhow!("source closed; obsolete PR held by owner control or unresolved operation")
+                .context(CommandFailure {code:3,reason:"workflow-reconciliation-held"}));
+        }
+    }
+    let comment=format!("Source issue #{issue} is closed, so this autoship PR is obsolete. Closing it; reopen the issue to request the work again.");
+    let (ok,_,_)=run(&gh_bin(),&["pr","close",&pr.to_string(),"--repo",repository,"--comment",&comment],repo).await?;
+    anyhow::ensure!(ok,"closing obsolete PR #{pr} failed");
+    info!(workflow=id,issue,pr,"source issue closed; obsolete PR closed");
+    Ok(true)
+}
+
+/// Settle unconfirmed Push intents of an idle workflow whose target is
+/// terminal, but only on a positive remote read of a different branch head.
+/// Unreadable, absent or matching refs keep the original fence.
+async fn settle_unlanded_terminal_pushes(repo:&Path,path:&Path,id:&str,repository:&str,
+    before:&crate::autoship_workflow::Snapshot,evidence:&str)->Result<bool> {
+    use crate::autoship_workflow::{OperationKind,WorkflowStore};
+    let now=chrono::Utc::now().timestamp_millis();
+    let store=WorkflowStore::open_read_only(path)?.context("workflow state unavailable")?;
+    let pending=store.pending_operations(id)?;
+    if before.lease_until_ms>now || store.merge_reconciliation_needed(id)? || pending.is_empty()
+        || pending.iter().any(|operation|operation.kind!=OperationKind::Push) {return Ok(false);}
+    drop(store);
+    let (valid,_,_)=run("git",&["check-ref-format","--branch",&before.branch],repo).await?;
+    if !valid {return Ok(false);}
+    let (ok,out,_)=run(&gh_bin(),&["api",&format!("repos/{repository}/git/ref/heads/{}",before.branch),"--jq",".object.sha"],repo).await?;
+    let remote=out.trim();
+    if !ok || !matches!(remote.len(),40|64) || !remote.bytes().all(|b|b.is_ascii_hexdigit())
+        || pending.iter().any(|operation|operation.binding.head.eq_ignore_ascii_case(remote)) {return Ok(false);}
+    let mut store=WorkflowStore::open(path)?;
+    let Some(lease)=store.claim(id,"autoship-target-lifecycle",now,60_000)? else {return Ok(false)};
+    let settled=store.settle_unlanded_pushes(&lease,remote,evidence,now);
+    store.release(&lease,now)?;
+    let settled=settled?;
+    if settled>0 {info!(workflow=id,settled,remote_head=remote,"terminal target: unlanded Push intents settled; retirement may proceed");}
+    Ok(settled>0)
+}
+
+/// #1712 — owner cancel: durable retirement through the same fenced settle
+/// path as terminal reconciliation. Never races active work (an active lease,
+/// pending operation or merge reconciliation refuses), never undoes a merge,
+/// and is idempotent. Returns once the workflow is retired as canceled.
+pub(crate) async fn cancel_workflow(repo:&Path,path:&Path,id:&str,repository:&str)->Result<()> {
+    use crate::autoship_workflow::{Stage,WorkflowStore};
+    let store=WorkflowStore::open_read_only(path)?
+        .context(CommandFailure {code:2,reason:"workflow-not-found"})?;
+    let request=store.command_request(id)?;
+    let before=store.snapshot(id)?;
+    if request.is_none() && before.is_none() {
+        return Err(anyhow::anyhow!("no durable workflow or command job")
+            .context(CommandFailure {code:2,reason:"workflow-not-found"}));
+    }
+    drop(store);
+    let principal=match &request {
+        Some(request)=>authorize_command(repo,request).await,
+        None=>authorize_repository(repo,repository).await,
+    }.context(CommandFailure {code:2,reason:"target-authorization-failed"})?;
+    let store=WorkflowStore::open_read_only(path)?.context("workflow state unavailable")?;
+    let before=store.snapshot(id)?;
+    if let Some(before)=&before {
+        match before.checkpoint.stage {
+            Stage::Retired if before.checkpoint.next.reason==OWNER_CANCELED=>return Ok(()),
+            Stage::Merged=>return Err(anyhow::anyhow!("a completed merge cannot be undone by cancel")
+                .context(CommandFailure {code:3,reason:"workflow-already-merged"})),
+            Stage::Retired=>return Err(anyhow::anyhow!("workflow already retired for another reason; history retained")
+                .context(CommandFailure {code:3,reason:"workflow-already-retired"})),
+            _=>{}
+        }
+        if before.lease_until_ms>chrono::Utc::now().timestamp_millis()
+            || !store.pending_operations(id)?.is_empty() || store.merge_reconciliation_needed(id)? {
+            return Err(anyhow::anyhow!("active lease or unresolved operation; pause first and cancel once the worker has quiesced")
+                .context(CommandFailure {code:3,reason:"cancel-held-active-work"}));
+        }
+    }
+    drop(store);
+    if !settle_outside_target_expected(path,id,Stage::Retired,OWNER_CANCELED,
+        format!("owner:canceled:{principal}"),before.as_ref())? {
+        return Err(anyhow::anyhow!("workflow changed, leased or awaiting operation recovery during cancel")
+            .context(CommandFailure {code:3,reason:"cancel-held-active-work"}));
+    }
+    Ok(())
+}
+
+/// Checkpoint reason of an owner-canceled workflow (`autopr cancel`).
+pub(crate) const OWNER_CANCELED:&str="owner_canceled";
 
 #[derive(Debug)]
 pub(crate) struct CommandFailure {
@@ -528,11 +655,7 @@ pub(super) async fn work_once_mode(repo: &Path, id: &str, mode: ExecutionMode) -
             RunReport::held("Selected PR awaits current CI, review or merge admission".into())
         });
     }
-    COMMAND_LANE
-        .scope(
-            Lane::Combined,
-            run_selected(repo, false, Some(selected), mode),
-        )
+    routing::dispatch(selected, |selected| run_selected(repo, false, Some(selected), mode))
         .await.map_err(linked_claims::command_error)
 }
 
@@ -551,7 +674,7 @@ pub(super) async fn execute_pr(
     if let Some(issue) = pr.source_issue {
         resume_draft_pr(repo, &builder, pr.pr, issue, &pr.branch, dry_run, Some(&pr.head)).await
     } else {
-        adopted_execution::resume(repo, &builder, pr, dry_run).await
+        adopted_execution::resume(repo, &builder, pr, dry_run, false).await
     }
 }
 
@@ -807,6 +930,38 @@ mod tests {
             assert_eq!(store.pending_owner_messages(&discord.admission.workflow).unwrap(),0,"unavailable native consumer must not queue messages or strand a workflow");
             assert_eq!(store.owner_control(&discord.admission.workflow).unwrap().unwrap().revision,revision);
             assert_eq!(wire.0.load(std::sync::atomic::Ordering::SeqCst),13);
+            drop(store);
+            // #1713 — status must also work once a worker has registered the
+            // workflow (a snapshot exists), not only while it is queued.
+            let mut store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            store.register(&discord.admission.workflow,"agent-fix/issue-7",crate::autoship_workflow::Binding {
+                head:"a".repeat(40),contract:"contract".into(),evidence_hash:"evidence".into()},300).unwrap();
+            drop(store);
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(107),"!autoship status").await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let claimed=store.replay_discord_control(&origin(107),&digest("!autoship status")).unwrap().unwrap();
+            assert_eq!(claimed.reason,"status-observed","registered workflow status: {}",claimed.reply);
+            assert!(claimed.reply.contains("stage ") && !claimed.reply.contains("stage unknown"),"{}",claimed.reply);
+            assert!(claimed.reply.contains("owner-pause-requested"),"{}",claimed.reply);
+            drop(store);
+            // #1713 — Discord cancel requires an explicit workflow, retires it
+            // through T's fenced cancel, and later controls are terminal.
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(109),"!autoship cancel").await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            assert!(store.replay_discord_control(&origin(109),&digest("!autoship cancel")).unwrap().is_none(),"bare cancel changes nothing");
+            assert_ne!(store.snapshot(&discord.admission.workflow).unwrap().unwrap().checkpoint.stage,crate::autoship_workflow::Stage::Retired);drop(store);
+            let cancel=format!("!autoship cancel --workflow {}",discord.admission.workflow);
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(110),&cancel).await.unwrap());
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(110),&cancel).await.unwrap(),"redelivery replays");
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            let canceled=store.replay_discord_control(&origin(110),&digest(&cancel)).unwrap().unwrap();
+            assert_eq!(canceled.reason,"owner-canceled","{}",canceled.reply);
+            assert_eq!(store.snapshot(&discord.admission.workflow).unwrap().unwrap().checkpoint.stage,crate::autoship_workflow::Stage::Retired);
+            drop(store);
+            let pause=format!("!autoship pause --workflow {}",discord.admission.workflow);
+            assert!(gateway::dispatch(&adapter,&wire,&control_context(111),&pause).await.unwrap());
+            let store=crate::autoship_workflow::WorkflowStore::open(&workflow::path()).unwrap();
+            assert_eq!(store.replay_discord_control(&origin(111),&digest(&pause)).unwrap().unwrap().reason,"workflow-terminal");
 
 
 
@@ -833,7 +988,7 @@ mod tests {
             "https://github.com/owner/repo.git",
         ]);
         let gh = root.join("gh.py");
-        std::fs::write(
+        augmentagent_test_support::write_executable(
             &gh,
             r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
@@ -960,7 +1115,7 @@ else:raise Exception('unexpected request '+repr(a))
             assert!(std::process::Command::new("git").args(args).current_dir(root).output().unwrap().status.success());
         }
         let gh = root.join("gh.py");
-        std::fs::write(&gh, r#"#!/usr/bin/env python3
+        augmentagent_test_support::write_executable(&gh, r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['AUTOSHIP_TARGET_LIFECYCLE_FIXTURE'])
 a=sys.argv[1:];s=json.loads((root/'scenario.json').read_text())

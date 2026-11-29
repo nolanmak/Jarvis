@@ -36,6 +36,9 @@
 //! landed standalone with full tests; a follow-up issue tracks the
 //! reasoner-side hookup so the two diffs don't collide.
 
+#[path = "tool_audit_cancellation.rs"]
+pub(crate) mod cancellation;
+pub use cancellation::OwnedRunsQuiescence;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,6 +56,9 @@ use crate::providers::ProviderKind;
 /// truncation is recorded as a `*_truncated: true` flag so downstream
 /// reviewers know the buffer was cut.
 const MAX_STREAM_BYTES: usize = 4 * 1024;
+
+#[path = "native_tool_progress.rs"]
+pub mod native_progress;
 
 /// One row in `tool-audit.log`. Serialized as a single line of NDJSON.
 ///
@@ -73,6 +79,9 @@ pub struct AuditRecord {
     /// code would not compile. Read it with [`AuditRecord::provider`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<String>,
+    /// Controller-produced completion; cannot be restored from audit JSON.
+    #[serde(skip)]
+    native_step: Option<native_progress::CompletedToolStep>,
     /// Model requested for this tool-bearing turn. Absent on historical rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
@@ -299,7 +308,9 @@ pub fn default_audit_log_path() -> PathBuf {
 /// the caller can hand it to spawned tasks.
 #[derive(Clone)]
 pub struct AuditLogger {
+    owned_runs: Arc<cancellation::Registry>,
     path: PathBuf,
+    native_progress_observer: Arc<std::sync::Mutex<Option<Arc<native_progress::Observer>>>>,
     model_call_observer:
         Arc<std::sync::Mutex<Option<Arc<dyn Fn(&str) -> anyhow::Result<Option<String>> + Send + Sync>>>>,
     dispatch_observer: Arc<std::sync::Mutex<Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>>>>,
@@ -437,6 +448,7 @@ impl AuditLogger {
         Ok(())
     }
     pub fn dispatch_allowed(&self)->anyhow::Result<()> {
+        self.owned_runs.require_dispatch()?;
         let observer=self.dispatch_observer.lock().map_err(|_|anyhow::anyhow!("dispatch observer lock poisoned"))?.clone();
         if let Some(observer)=observer {observer()?;}
         Ok(())
@@ -521,6 +533,8 @@ impl AuditLogger {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            owned_runs: Arc::new(cancellation::Registry::default()),
+            native_progress_observer: Arc::new(std::sync::Mutex::new(None)),
             model_call_observer: Arc::new(std::sync::Mutex::new(None)),
             dispatch_observer: Arc::new(std::sync::Mutex::new(None)),
             resource_capacity_observer: Arc::new(std::sync::Mutex::new(None)),
@@ -573,7 +587,7 @@ impl AuditLogger {
     /// Autoship must propagate this failure into workflow evidence rather than
     /// issuing LGTM when its audit cannot be persisted or verified.
     pub async fn record_checked(&self, record: &AuditRecord) -> anyhow::Result<()> {
-        self.record_value_checked(serde_json::to_value(record)?)
+        self.record_value_checked(serde_json::to_value(record)?, record.native_step.clone())
             .await
     }
 
@@ -592,7 +606,7 @@ impl AuditLogger {
         result
     }
 
-    async fn record_value_checked(&self, value: serde_json::Value) -> anyhow::Result<()> {
+    async fn record_value_checked(&self, value: serde_json::Value, step: Option<native_progress::CompletedToolStep>) -> anyhow::Result<()> {
         let sink = self
             .anchored
             .clone()
@@ -600,7 +614,7 @@ impl AuditLogger {
         let ticket = self.begin_write()?;
         let logger = self.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let result = sink.append(value);
+            let result = sink.append(value).and_then(|()| logger.publish_native_progress(step.as_ref()));
             if result.is_err() {
                 logger.mark_failed();
             }
@@ -869,14 +883,20 @@ pub trait AuditNotifier: Send + Sync + std::fmt::Debug {
     async fn notify(&self, session_id: &str, record: &AuditRecord);
 }
 
-fn is_private_imessage_compose(tool: &str, args: &serde_json::Value) -> bool {
+/// The platform of a private `imessage compose` / `whatsapp compose` (#2829)
+/// call, whose recipient and body never reach audit files or notices.
+fn private_compose_platform(tool: &str, args: &serde_json::Value) -> Option<&'static str> {
     static COMPOSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
-        regex::Regex::new(r#"(?i)\bimessage["']?\s+["']?compose\b"#).expect("compose audit pattern"));
-    tool == "Bash" && args.get("command").and_then(|v|v.as_str())
-        .is_some_and(|command| COMPOSE.is_match(&command.replace("\\\n", "")))
+        regex::Regex::new(r#"(?i)\b(imessage|whatsapp)["']?\s+["']?compose\b"#).expect("compose audit pattern"));
+    if tool != "Bash" { return None; }
+    let command = args.get("command").and_then(|v|v.as_str())?.replace("\\\n", "");
+    let platform = COMPOSE.captures(&command)?.get(1)?.as_str().to_ascii_lowercase();
+    Some(if platform == "whatsapp" { "whatsapp" } else { "imessage" })
 }
 
-const PRIVATE_COMPOSE_COMMAND: &str = "augmentagent imessage compose [recipient and body omitted; inspect approval card]";
+fn private_compose_command(platform: &str) -> serde_json::Value {
+    serde_json::json!({"command": format!("augmentagent {platform} compose [recipient and body omitted; inspect approval card]")})
+}
 
 fn is_private_draft_context(tool: &str, args: &serde_json::Value) -> bool {
     static CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
@@ -905,12 +925,12 @@ pub fn build_audit_record(
     // Both the durable record and the notification consume this sanitized
     // value. Omit the whole payload, including descriptions, pipes/heredocs,
     // and result echoes, rather than attempting to parse private shell args.
-    let private_compose = is_private_imessage_compose(&tool, &args);
+    let private_compose = private_compose_platform(&tool, &args);
     let private_context = is_private_draft_context(&tool, &args);
-    let args = if private_compose { serde_json::json!({"command": PRIVATE_COMPOSE_COMMAND}) }
+    let args = if let Some(platform) = private_compose { private_compose_command(platform) }
         else if private_context {serde_json::json!({"command":"augmentagent messages context [private request and evidence omitted]"})} else { args };
-    let (captured, _truncated) = truncate_stream(if private_compose {
-        "[iMessage compose output omitted; inspect approval card]"
+    let (captured, _truncated) = truncate_stream(if private_compose.is_some() {
+        "[compose output omitted; inspect approval card]"
     } else if private_context {
         "[Private draft evidence omitted; inspect the context receipt]"
     } else { result_content });
@@ -937,6 +957,7 @@ pub fn build_audit_record(
     });
     AuditRecord {
         provider: Some(provider.name().to_string()),
+        native_step: if private_compose.is_some() { None } else { native_progress::completed(provider, &tool, &args, result_content, is_error) },
         model: None,
         ts,
         session_id,
@@ -956,9 +977,10 @@ pub fn format_notice(record: &AuditRecord) -> String {
     // Try common arg keys first; fall back to a compact JSON dump capped
     // at ~200 chars so the message doesn't blow Discord's char limit on a
     // pathological input.
-    let safe_args = if is_private_imessage_compose(&record.tool, &record.args) {
-        serde_json::json!({"command": PRIVATE_COMPOSE_COMMAND})
-    } else { record.args.clone() };
+    let safe_args = match private_compose_platform(&record.tool, &record.args) {
+        Some(platform) => private_compose_command(platform),
+        None => record.args.clone(),
+    };
     let arg_summary = safe_args
         .get("file_path")
         .or_else(|| safe_args.get("path"))
@@ -1117,6 +1139,7 @@ mod tests {
     fn format_notice_prefers_file_path_over_blob() {
         let rec = AuditRecord {
             provider: Some("claude".into()),
+            native_step: None,
             model: None,
             ts: "2026-05-27T00:00:00Z".into(),
             session_id: "ch:msg".into(),
@@ -1143,6 +1166,7 @@ mod tests {
             "augmentagent imessage compose --to 'PRIVATE_RECIPIENT' --body 'PRIVATE_BODY' --post",
             "printf 'PRIVATE_BODY' | /repo/augmentagent imessage compose --to=PRIVATE_RECIPIENT --body-file - --post",
             "augmentagent 'imessage' 'compose' --to PRIVATE_RECIPIENT --body-file - <<'EOF'\nPRIVATE_BODY\nEOF",
+            "augmentagent whatsapp compose --to 'PRIVATE_RECIPIENT' --body 'PRIVATE_BODY' --post",
         ] {
             for failed in [false, true] {
                 let record = build_audit_record(ProviderKind::Claude, "now".into(), "session".into(), "Bash".into(),
@@ -1150,19 +1174,21 @@ mod tests {
                     "PRIVATE_BODY PRIVATE_RECIPIENT", failed);
                 logger.record(&record).await;
                 let notice = format_notice(&record);
-                assert!(notice.contains("imessage compose"));
+                let platform = if command.contains("whatsapp") { "whatsapp compose" } else { "imessage compose" };
+                assert!(notice.contains(platform), "{notice}");
                 assert!(!notice.contains("PRIVATE_BODY") && !notice.contains("PRIVATE_RECIPIENT"));
             }
         }
         let audit = std::fs::read_to_string(path).unwrap();
         assert!(!audit.contains("PRIVATE_BODY") && !audit.contains("PRIVATE_RECIPIENT"));
-        assert_eq!(audit.lines().count(), 6);
+        assert_eq!(audit.lines().count(), 8);
     }
 
     #[test]
     fn format_notice_includes_bash_exit_code() {
         let rec = AuditRecord {
             provider: Some("claude".into()),
+            native_step: None,
             model: None,
             ts: "2026-05-27T00:00:00Z".into(),
             session_id: "ch:msg".into(),
@@ -1363,6 +1389,7 @@ mod tests {
         let logger = AuditLogger::new(path.clone());
         let rec1 = AuditRecord {
             provider: Some("claude".into()),
+            native_step: None,
             model: None,
             ts: "2026-05-27T00:00:00Z".into(),
             session_id: "ch:1".into(),
@@ -1375,6 +1402,7 @@ mod tests {
         };
         let rec2 = AuditRecord {
             provider: Some("codex".into()),
+            native_step: None,
             model: None,
             ts: "2026-05-27T00:00:01Z".into(),
             session_id: "ch:2".into(),

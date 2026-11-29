@@ -20,7 +20,8 @@
 //! | `updater-stalled`| 2026-09-14: diverged checkout, updater quietly stopped|
 //! | `deploy-pinned`  | 2026-10-20→24: a drop-in pinned the unit to a frozen binary; 4 days of merges never ran (#1571) |
 //! | `snapshot-budget`| 2026-11-01: protected snapshots filled the budget; rollouts were refused, then bypassed the cap (#1815) |
-//! | `no-progress`    | the catch-all: nothing merged in N days             |
+//! | `workflow-config-fault` | 2026-10-31: policy missing, five failed ticks/day, watchdog green (#1708) |
+//! | `no-progress`    | nothing auto-merged in N days; Alert when a provider hold persists (Oct 27–31, #1708) |
 //! | `draft-stale`    | a draft nobody will ever finish                     |
 //! | `review-held`    | #1037: a draft held, unbilled, waiting on a reviewer (was billed daily) |
 //!
@@ -111,6 +112,11 @@ pub struct HealthInputs {
     /// for the build preset was latched on quota. A pause, not an outage, and
     /// it must not be triaged as one.
     pub last_provider_hold: Option<DateTime<Utc>>,
+    /// #1708 — the latest build tick that failed on a typed admission or
+    /// configuration fault (missing native policy, no eligible role
+    /// provider), with its reason. Unlike a quota hold this is a fault: it
+    /// alerts on first observation and resolves only when it stops recurring.
+    pub last_config_fault: Option<(DateTime<Utc>, String)>,
     /// `(pr, reason, times seen)` for resume refusals in the scanned window.
     pub repeated_refusals: Vec<(u64, String, u32)>,
     /// Open PR numbers, when they could be listed. A refusal loop only
@@ -128,13 +134,129 @@ pub struct HealthInputs {
     /// Confirmed autonomous merges and separately held dispatch capacity.
     pub merge_allowance: Option<crate::autoship_workflow::MergeAllowance>,
     pub merge_allowance_error: Option<String>,
+    /// #1705 — dispatched merges lacking a receipt; `None` when unreadable.
+    pub merge_unresolved_holds: Option<Vec<crate::autoship_workflow::UnresolvedMergeHold>>,
+    /// The worker-selected store those holds came from; resolution must target it.
+    pub merge_store_path: Option<std::path::PathBuf>,
     /// Fresh local observation only; never execution or cleanup authority.
     pub native_state_capacity: Option<serde_json::Value>,
     /// Active, unpaused workflows waiting on resource admission.
     pub resource_capacity_waits: Option<u64>,
     pub resource_capacity_wait_error: bool,
+    /// #2467 — the global rolling-24h model-call budget; `None` when unread.
+    pub global_model_budget: Option<crate::autoship_workflow::GlobalModelBudget>,
     /// #1214 — open `agent-gave-up` issues grouped by reason code.
     pub gave_up_by_reason: Option<Vec<(String, u32)>>,
+    /// #1708 — S's latest durable event per nonterminal workflow and whether
+    /// that inventory is complete. `None` means it could not be read.
+    pub workflow_progress: Option<WorkflowProgress>,
+    /// Set when the worker store resolved but its events could not be read.
+    /// Distinct from `None` progress with no error (not collected: quiet).
+    pub workflow_progress_error: Option<String>,
+    /// #2468 — the controller release the worker runs. `None` when no pin is
+    /// recorded (not yet bootstrapped, or a host that does not pin).
+    pub autoship_pin: Option<AutoshipPin>,
+}
+
+/// #2468 — the pinned auto-ship controller against `origin/main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoshipPin {
+    /// A full commit SHA, or "main" when the owner unpinned the worker.
+    pub pinned: String,
+    /// What the installed pinned binary was built from (the worker's stamp).
+    pub installed: Option<String>,
+    /// Commits on `origin/main` not in the pin; `None` when unknown.
+    pub main_ahead: Option<u64>,
+}
+
+impl AutoshipPin {
+    fn is_sha(&self) -> bool {
+        self.pinned.len() == 40 && self.pinned.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    /// The pin moved but its build is not installed yet.
+    fn pending(&self) -> bool {
+        self.is_sha() && self.installed.as_deref() != Some(self.pinned.as_str())
+    }
+    fn line(&self) -> String {
+        if !self.is_sha() {
+            return "autoship controller: unpinned (the worker follows main deploys)".into();
+        }
+        let short = |s: &str| s.chars().take(12).collect::<String>();
+        let ahead = self.main_ahead.map_or("an unknown number of".into(), |n| n.to_string());
+        let mut line = format!("autoship controller: pinned to {}; main is {ahead} commit(s) ahead", short(&self.pinned));
+        if self.pending() {
+            line.push_str(&format!("; pin move pending (installed: {})",
+                self.installed.as_deref().map_or("none".into(), short)));
+        }
+        line
+    }
+}
+
+/// #1708 — S runtime events as the watchdog reads them.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowProgress {
+    pub events: Vec<augmentagent_channel_core::autoship_workflow_contract::WorkflowEvent>,
+    pub inventory_complete: bool,
+    /// S's persisted stage activity (effective inactivity deadline) for each
+    /// workflow above that has one. Missing legacy activity is simply absent.
+    pub activities: Vec<(String, crate::autoship_workflow::activity::Activity)>,
+    /// #2373: when each workflow now in a CapacityWait entered it. Repeated
+    /// re-holds of the same wait do not restart this clock.
+    pub capacity_waits: Vec<(String, i64)>,
+}
+
+impl WorkflowProgress {
+    /// A complete, empty inventory: the known idle state.
+    pub fn default_complete() -> Self { Self { inventory_complete: true, ..Default::default() } }
+}
+
+/// #1708 — why a review/CI-blocked workflow cannot advance: a finding code
+/// (None = ordinary waiting, reported only) and a human description. CI and
+/// review causes stay separate; nothing is inferred from an unknown code.
+fn blocked_reason(code: &str) -> Option<(Option<&'static str>, &'static str)> {
+    Some(match code {
+        "ci_pending" => (None, "CI pending"),
+        "ci_failed" | "ci_repair_budget_exhausted" | "ci_repair_unchanged" => (Some("blocked-ci-failed"), "CI failed"),
+        "review_pending" | "review_scope" | "review_started" => (None, "independent review pending"),
+        "review_changes_requested" | "review_failed" => (Some("blocked-review-rejected"), "review requested changes"),
+        "review_main_changed" | "review_main_dependency_changed" => (Some("blocked-review-expired"), "review invalidated by a main change"),
+        other if other.starts_with("review_recovery") || other == "review_evidence_recovery" => (Some("blocked-review-recovering"), "review evidence recovering"),
+        other if other.starts_with("ci_") => (Some("blocked-ci-unknown"), "CI state unknown or unavailable"),
+        _ => return None,
+    })
+}
+
+/// `(workflow, stage, description, finding code, wake action)` for every
+/// review/CI-blocked workflow in S's inventory.
+fn blocked_workflows(progress: &WorkflowProgress) -> Vec<(String, String, &'static str, Option<&'static str>, String)> {
+    use augmentagent_channel_core::autoship_workflow_contract::WorkflowStage as S;
+    progress.events.iter()
+        .filter(|e| matches!(e.stage, S::Review | S::AwaitChecks | S::Merge | S::Held))
+        .filter_map(|e| {
+            let (code, why) = blocked_reason(&e.reason_code)?;
+            let stage = serde_json::to_value(e.stage).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            Some((e.workflow_id.clone(), stage, why, code, e.next.action.clone()))
+        })
+        .collect()
+}
+
+/// Read S's latest workflow events from the worker's store, read-only.
+pub fn workflow_progress_at(path: &Path, now_ms: i64) -> Option<WorkflowProgress> {
+    let store = crate::autoship_workflow::WorkflowStore::open_read_only(path).ok()??;
+    let (events, inventory_complete) = store.latest_workflow_events(now_ms).ok()?;
+    let mut activities = Vec::new();
+    let mut capacity_waits = Vec::new();
+    for event in &events {
+        if matches!(event.outcome, augmentagent_channel_core::autoship_workflow_contract::WorkflowOutcome::CapacityWait) {
+            if let Some(since) = store.capacity_wait_since(&event.workflow_id).ok()? {
+                capacity_waits.push((event.workflow_id.clone(), since));
+            }
+        }
+        if let Some(activity) = store.activity_status(&event.workflow_id).ok()? {
+            activities.push((event.workflow_id.clone(), activity));
+        }
+    }
+    Some(WorkflowProgress { events, inventory_complete, activities, capacity_waits })
 }
 
 /// Thresholds, so a noisy box can be tuned without a rebuild.
@@ -149,6 +271,13 @@ pub struct Thresholds {
     pub deploy_lag_mins: i64,
     pub red_main_hours: i64,
     pub draft_stale_days: i64,
+    /// #1708 — minutes an active, non-waiting workflow may go without S
+    /// recording meaningful progress. Above every S stage budget.
+    pub workflow_progress_stale_mins: i64,
+    /// #2373 — minutes a CapacityWait may last without useful progress. The
+    /// acceptance ladder falls back from a latched reviewer after 2 h, so a
+    /// wait past this has no automatic exit left and must reach the owner.
+    pub capacity_wait_stale_mins: i64,
 }
 
 impl Default for Thresholds {
@@ -169,6 +298,10 @@ impl Default for Thresholds {
             deploy_lag_mins: 60,
             red_main_hours: 6,
             draft_stale_days: 5,
+            // S's largest stage budget is 90 min (verify); six hours without a
+            // recorded gate or guarded step is not slow work.
+            workflow_progress_stale_mins: 360,
+            capacity_wait_stale_mins: 360,
         }
     }
 }
@@ -192,6 +325,21 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     let held_recently = i
         .last_provider_hold
         .is_some_and(|held| (now - held).num_minutes().max(0) <= PROVIDER_HOLD_FRESH_MINS);
+    // #1708 — autonomous progress is the confirmed-merge ledger, never the
+    // latest main commit. When the ledger is readable it is authoritative; a
+    // manual commit fed through `last_merge` cannot reset it. `last_merge`
+    // stands in only where no allowance was read (older collectors/tests).
+    let last_autonomous = match i.merge_allowance {
+        Some(a) => a.last_merged_at_ms.and_then(DateTime::from_timestamp_millis),
+        None => i.last_merge,
+    };
+    // #1708 — a configuration fault recurs on every tick, so one older than
+    // the hold window has stopped recurring: that is the observed recovery.
+    let config_fault = i.last_config_fault.as_ref()
+        .filter(|(at, _)| (now - *at).num_minutes().max(0) <= PROVIDER_HOLD_FRESH_MINS);
+    let stalled_days = last_autonomous
+        .map(|last| (now - last).num_days())
+        .filter(|days| *days >= t.no_merge_days);
 
     if !i.daemon_active {
         out.push(Finding {
@@ -251,20 +399,52 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
     if let Some(held) = i.last_provider_hold {
         let age = (now - held).num_minutes().max(0);
         if age <= PROVIDER_HOLD_FRESH_MINS {
-            out.push(Finding {
-                severity: Severity::Warn,
-                code: "provider-hold",
-                detail: format!(
+            // #1708 — a hold explains a pause, not days without shipping.
+            // Oct 27–31 the hold was renewed every tick while nothing merged.
+            let detail = match stalled_days.filter(|_| config_fault.is_none()) {
+                None if config_fault.is_some() => format!(
+                    "the build lane is held on provider availability (last held \
+                     {age} min ago) while a configuration fault persists; see \
+                     workflow-config-fault."
+                ),
+                None => format!(
                     "the build lane is paused: every provider cleared for it is \
                      on a quota cooldown (last held {age} min ago). Nothing is \
                      broken and nothing was spent."
                 ),
+                Some(days) => format!(
+                    "the build lane is held on provider availability (last held \
+                     {age} min ago) and no autonomous merge has been confirmed for \
+                     {days} days: this is a persistent provider fault, not a pause."
+                ),
+            };
+            out.push(Finding {
+                severity: Severity::Warn,
+                code: "provider-hold",
+                detail,
                 fix: "Wait for the cooldown, or widen the chain for this \
                       preset. `augmentagent reasoner-selftest` shows which \
                       providers are latched and until when."
                     .into(),
             });
         }
+    }
+
+    // #1708 — first observation alerts. Missing configuration spends no
+    // allowance or model calls, which is exactly why it must not look idle.
+    if let Some((at, reason)) = config_fault {
+        out.push(Finding {
+            severity: Severity::Alert,
+            code: "workflow-config-fault",
+            detail: format!(
+                "build ticks are failing on workflow configuration (last {}): {reason}",
+                at.format("%Y-%m-%d %H:%MZ")
+            ),
+            fix: "Select the shared native policy through the supported installer \
+                  and verify builder, reviewer and adjudicator readiness; no \
+                  shipping allowance or model call is spent while this persists."
+                .into(),
+        });
     }
 
     let disks = [("/", i.free_gb_root), ("the gate target", i.free_gb_gate)]
@@ -412,6 +592,22 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         }
     }
 
+    // #2468 — the owner moved the pin and the updater has not installed it.
+    if let Some(pin) = i.autoship_pin.as_ref().filter(|p| p.pending()) {
+        out.push(Finding {
+            severity: Severity::Warn,
+            code: "autoship-pin-pending",
+            detail: format!(
+                "the auto-ship worker is pinned to {} but its installed build is {}; \
+                 it keeps running the installed build until the pinned one is built",
+                pin.pinned, pin.installed.as_deref().unwrap_or("none")
+            ),
+            fix: "Check `update.log` for AUTOSHIP PIN lines; `scripts/autoship-pin.sh status` \
+                  shows the pin. A failed pinned build retries every updater tick."
+                .into(),
+        });
+    }
+
     if let Some(error) = &i.merge_allowance_error {
         out.push(Finding { severity: Severity::Alert, code: "merge-accounting-unavailable",
             detail: format!("Cannot read authoritative merge allowance: {error}"),
@@ -423,27 +619,155 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
                 detail: "No confirmed autonomous merge is recorded since allowance activation; main commits do not prove autoship progress.".into(),
                 fix: "Check provider readiness and workflow blockers; verify an accepted autonomous merge receipt.".into() });
         }
-        if a.oldest_pending_at_ms.is_some_and(|at| now.timestamp_millis().saturating_sub(at) >= 15 * 60_000) {
+        // Without the dispatch ledger, fall back to the conservative oldest hold.
+        if i.merge_unresolved_holds.is_none()
+            && a.oldest_pending_at_ms.is_some_and(|at| now.timestamp_millis().saturating_sub(at) >= 15 * 60_000) {
             out.push(Finding { severity: Severity::Alert, code: "merge-reconciliation-required",
                 detail: format!("{} pending merge capacity hold(s); oldest unresolved for at least 15 minutes. These are not confirmed shipments.", a.pending),
                 fix: "Inspect the durable merge intent and remote evidence before resolving; do not replay an uncertain mutation.".into() });
         }
     }
+    // #1705 — ambiguity starts when the remote mutation was authorized.
+    if let Some(holds) = &i.merge_unresolved_holds {
+        use crate::autoship_workflow::merge_escalation as escalation;
+        let overdue = escalation::overdue_merge_holds(holds, now.timestamp_millis());
+        if !overdue.is_empty() {
+            out.push(Finding { severity: Severity::Alert, code: "merge-reconciliation-required",
+                detail: escalation::merge_escalation_detail(&overdue, now.timestamp_millis()),
+                fix: escalation::merge_escalation_fix(&overdue, i.merge_store_path.as_deref()) });
+        }
+    }
 
-    // A quota pause stops merges too, so it explains this one as well.
-    if let Some(last) = i.last_merge.filter(|_| !held_recently) {
-        let days = (now - last).num_days();
-        if days >= t.no_merge_days {
-            out.push(Finding {
-                severity: Severity::Warn,
-                code: "no-progress",
-                detail: format!(
+    // #1708 — a fresh provider hold no longer masks this: a hold that keeps
+    // recurring for days is the fault, so it escalates rather than excuses.
+    if let (Some(last), Some(days)) = (last_autonomous, stalled_days) {
+        out.push(Finding {
+            severity: if held_recently || config_fault.is_some() { Severity::Alert } else { Severity::Warn },
+            code: "no-progress",
+            detail: if held_recently {
+                format!(
+                    "no confirmed autonomous merge for {days} days (last {}) while \
+                     the build lane keeps being held on provider availability",
+                    last.format("%Y-%m-%d")
+                )
+            } else {
+                format!(
                     "no confirmed autonomous merge for {days} days (last {})",
                     last.format("%Y-%m-%d")
-                ),
-                fix: "Read the last few `auto-PR:` lines in stderr.log — the loop \
-                      records why each run ended."
-                    .into(),
+                )
+            },
+            fix: "Read the last few `auto-PR:` lines in stderr.log — the loop \
+                  records why each run ended."
+                .into(),
+        });
+    }
+
+    // #1708 — unknown inventory is never green. Complete only proves every
+    // nonterminal workflow has a durable S event; it says nothing about
+    // eligible issues not yet admitted, so it never suppresses other rules.
+    match &i.workflow_progress {
+        None if i.workflow_progress_error.is_none() => {}
+        None => out.push(Finding { severity: Severity::Warn, code: "workflow-inventory-unknown",
+            detail: format!("Workflow runtime events could not be read ({}); active work and idleness are unknown.",
+                i.workflow_progress_error.as_deref().unwrap_or_default()),
+            fix: "Check the worker's workflow store and effective configuration; do not treat silence as idle.".into() }),
+        Some(p) if !p.inventory_complete => out.push(Finding { severity: Severity::Warn, code: "workflow-inventory-unknown",
+            detail: format!("Workflow inventory is incomplete: {} workflow(s) have durable runtime events, but at least one nonterminal workflow has none (legacy or unprojected). Idleness and stalls cannot be proven for it.", p.events.len()),
+            fix: "Inspect nonterminal workflows with `augmentagent autopr status`; their next real transition records an event.".into() }),
+        Some(_) => {}
+    }
+
+    // #1708 — review and CI blockers, each its own finding; pending CI or
+    // pending review is ordinary waiting and only appears in the report.
+    if let Some(progress) = &i.workflow_progress {
+        let blocked = blocked_workflows(progress);
+        for code in ["blocked-ci-failed", "blocked-ci-unknown", "blocked-review-rejected", "blocked-review-expired", "blocked-review-recovering"] {
+            let rows: Vec<String> = blocked.iter().filter(|b| b.3 == Some(code))
+                .map(|(id, stage, why, _, wake)| format!("{id} ({stage}): {why}; wakes: {wake}")).collect();
+            if rows.is_empty() { continue; }
+            out.push(Finding {
+                severity: Severity::Warn,
+                code,
+                detail: rows.iter().take(5).cloned().collect::<Vec<_>>().join("; "),
+                fix: match code {
+                    "blocked-ci-failed" => "CI repair (C) owns the next attempt; a new head then needs fresh CI and independent review.",
+                    "blocked-ci-unknown" => "CI evidence is unavailable; it is never treated as passing. Restore the evidence source.",
+                    "blocked-review-rejected" => "A builder revision is required, followed by a fresh independent review of the new head.",
+                    "blocked-review-expired" => "The approval no longer matches the current head or main; a re-review of the current head is required.",
+                    _ => "Review evidence recovery is in progress; no approval is reused until it completes.",
+                }.into(),
+            });
+        }
+    }
+
+    // #1708 — S's persisted per-stage inactivity deadline is the primary
+    // stall signal. Waits suspend S's clock (no deadline), heartbeats never
+    // extend it; health only reads the effective persisted threshold.
+    if let Some(progress) = &i.workflow_progress {
+        let late: Vec<String> = progress.activities.iter()
+            .filter(|(_, a)| a.expired(now.timestamp_millis()))
+            .map(|(id, a)| {
+                let stage = serde_json::to_value(a.stage).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                let budget = a.inactivity_budget_ms.map_or("unknown".into(), |ms| format!("{} min", ms / 60_000));
+                let deadline = a.inactivity_deadline_at.and_then(DateTime::from_timestamp_millis)
+                    .map_or("unknown".into(), |at| at.format("%Y-%m-%d %H:%MZ").to_string());
+                format!("{id} ({stage}: {budget} budget passed at {deadline}; reason {})", a.reason_code)
+            })
+            .collect();
+        if !late.is_empty() {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "stage-inactivity-deadline",
+                detail: format!("{} workflow(s) passed their stage inactivity deadline: {}", late.len(), late.iter().take(5).cloned().collect::<Vec<_>>().join("; ")),
+                fix: "Inspect with `augmentagent autopr status --workflow ID`. The stage made no meaningful progress within its budget; heartbeats do not extend it.".into(),
+            });
+        }
+    }
+
+    // #1708 — liveness is S's durable meaningful progress, not heartbeats or
+    // log lines. Waiting workflows (owner pause, quota, capacity, dependency,
+    // configuration) are reported by their own blockers, not as stalls.
+    if let Some(progress) = &i.workflow_progress {
+        use augmentagent_channel_core::autoship_workflow_contract::WorkflowOutcome as O;
+        let stale: Vec<String> = progress.events.iter()
+            .filter(|e| !matches!(e.outcome, O::DependencyWait | O::QuotaWait | O::CapacityWait | O::ConfigurationFault))
+            .filter(|e| e.last_meaningful_progress_at_ms > 0)
+            .filter_map(|e| {
+                let mins = (now.timestamp_millis() - e.last_meaningful_progress_at_ms) / 60_000;
+                (mins >= t.workflow_progress_stale_mins).then(|| {
+                    let stage = serde_json::to_value(e.stage).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                    format!("{} ({stage}: {}; last useful progress {} min ago)", e.workflow_id, e.reason_code, mins)
+                })
+            })
+            .collect();
+        if !stale.is_empty() {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "workflow-progress-stale",
+                detail: format!("{} active workflow(s) without useful progress: {}. Heartbeats and log activity do not count.",
+                    stale.len(), stale.iter().take(5).cloned().collect::<Vec<_>>().join("; ")),
+                fix: "Inspect each with `augmentagent autopr status --workflow ID`; a live lease without a recorded gate or guarded step is stuck, not slow.".into(),
+            });
+        }
+        // #2373 — a capacity wait is a wait, never a permanent park.
+        let capacity: Vec<String> = progress.events.iter()
+            .filter(|e| matches!(e.outcome, O::CapacityWait))
+            .filter_map(|e| {
+                let since = progress.capacity_waits.iter().find(|(id, _)| *id == e.workflow_id)?.1;
+                let mins = (now.timestamp_millis() - since) / 60_000;
+                (mins >= t.capacity_wait_stale_mins).then(|| {
+                    let stage = serde_json::to_value(e.stage).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                    format!("{} ({stage}: {}; waiting {} min)", e.workflow_id, e.reason_code, mins)
+                })
+            })
+            .collect();
+        if !capacity.is_empty() {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "capacity-wait-stale",
+                detail: format!("{} workflow(s) in a capacity wait past {} min: {}",
+                    capacity.len(), t.capacity_wait_stale_mins, capacity.iter().take(5).cloned().collect::<Vec<_>>().join("; ")),
+                fix: "No provider has served these for hours. Check `codex login status` / `claude` on the worker, `AUGMENTAGENT_AUTOPR_REVIEWERS`, and the reasoner-cooldowns.json file in the autoship state dir.".into(),
             });
         }
     }
@@ -537,8 +861,24 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         });
     }
 
+    if let Some(b) = i.global_model_budget.filter(|b| b.exhausted()) {
+        out.push(Finding {
+            severity: Severity::Warn,
+            code: "global-model-budget-exhausted",
+            detail: format!("{}. No new paid autoship work starts; merges and finalize continue.", global_budget_line(&b)),
+            fix: "Wait for the rolling window to reopen, or raise AUTOSHIP_GLOBAL_DAILY_MODEL_CALLS deliberately.".into(),
+        });
+    }
+
     out.sort_by(|a, b| b.severity.cmp(&a.severity));
     out
+}
+
+/// #2467 — the global model budget as `autopr health` prints it.
+pub(crate) fn global_budget_line(b: &crate::autoship_workflow::GlobalModelBudget) -> String {
+    let reopens = b.reopens_at_ms.and_then(DateTime::from_timestamp_millis)
+        .map(|at| format!("; reopens {}", at.format("%Y-%m-%d %H:%M UTC"))).unwrap_or_default();
+    format!("global model calls (rolling 24h): {} of {} used; remaining: {}{reopens}", b.used, b.cap, b.remaining())
 }
 
 /// One Discord/stdout message for a set of findings. `None` when healthy —
@@ -547,11 +887,33 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
 /// budget, which is the first thing a reader asks when nothing shipped.
 pub fn render_text(findings: &[Finding], i: &HealthInputs) -> String {
     let mut out = report(findings).unwrap_or_else(|| "✓ auto-PR loop healthy".to_string());
+    if let Some(pin) = &i.autoship_pin {
+        out.push_str(&format!("\n{}", pin.line()));
+    }
     if let Some(r) = i.merge_allowance {
         out.push_str(&format!("\nconfirmed auto-merges today (UTC): {} of {}; remaining allowance: {}; pending capacity holds: {}; available to dispatch: {}",
             r.confirmed, r.cap, r.remaining, r.pending, r.available));
+        if let Some(now) = i.now_or_epoch {
+            out.push_str(&format!("\n{}", crate::autoship_workflow::merge_escalation::allowance_clock_line(
+                now, r.last_merged_at_ms, &chrono::Local)));
+        }
     } else if let Some(error) = &i.merge_allowance_error {
         out.push_str(&format!("\nmerge allowance unavailable: {error}"));
+    }
+    out.push_str(&match &i.workflow_progress {
+        None if i.workflow_progress_error.is_none() => String::new(),
+        None => "\nworkflows: unknown (inventory unreadable)".to_string(),
+        Some(p) if !p.inventory_complete => format!("\nworkflows: {} with events; inventory incomplete", p.events.len()),
+        Some(p) if p.events.is_empty() => "\nworkflows: idle (0 active; inventory complete)".to_string(),
+        Some(p) => format!("\nworkflows: {} active; inventory complete", p.events.len()),
+    });
+    if let Some(progress) = &i.workflow_progress {
+        for (id, stage, why, _, wake) in blocked_workflows(progress).iter().take(20) {
+            out.push_str(&format!("\n  blocked: {id} ({stage}): {why}; wakes: {wake}"));
+        }
+    }
+    if let Some(b) = i.global_model_budget {
+        out.push_str(&format!("\n{}", global_budget_line(&b)));
     }
     if let Some(groups) = &i.gave_up_by_reason {
         let total: u32 = groups.iter().map(|(_, n)| n).sum();
@@ -638,6 +1000,28 @@ pub fn last_timestamp_with(log: &str, needle: &str) -> Option<DateTime<Utc>> {
         .rev()
         .find(|l| l.contains(needle))
         .and_then(line_timestamp)
+}
+
+/// Typed admission/configuration reasons the worker reports when a build
+/// tick cannot start. Each names configuration, not a transient fault.
+const CONFIG_FAULT_MARKERS: [&str; 4] = [
+    "execution-readiness-blocked",
+    "workflow-role:",
+    "workflow-deployment:",
+    "workflow-resource:declaration-missing",
+];
+
+/// #1708 — the most recent `auto-PR tick failed:` line whose reason is a
+/// typed configuration fault, with that reason (bounded for display).
+pub fn last_config_fault(log: &str) -> Option<(DateTime<Utc>, String)> {
+    log.lines().rev().find_map(|raw| {
+        let line = strip_ansi(raw);
+        let (_, reason) = line.split_once("auto-PR tick failed: ")?;
+        if !CONFIG_FAULT_MARKERS.iter().any(|marker| reason.contains(marker)) {
+            return None;
+        }
+        Some((line_timestamp(&line)?, reason.trim().chars().take(300).collect()))
+    })
 }
 
 /// `(pr, reason, count)` for resume refusals — the signature of a loop that
@@ -869,6 +1253,34 @@ fn deploy_state(repo_root: &Path, state_dir: &Path) -> (Option<bool>, Option<i64
     (Some(false), lag)
 }
 
+/// #2468 — the recorded pin (`~/.config/augmentagent/autoship-pin`), the
+/// build the worker has installed, and how far `origin/main` is ahead.
+fn autoship_pin_state(repo_root: &Path, config_dir: &Path, state_dir: &Path) -> Option<AutoshipPin> {
+    let read = |path: PathBuf| {
+        std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let pinned = read(config_dir.join("autoship-pin"))?;
+    let installed = read(state_dir.join("autoship-pinned-built"));
+    let mut pin = AutoshipPin { pinned, installed, main_ahead: None };
+    if pin.is_sha() {
+        pin.main_ahead = std::process::Command::new("git")
+            .args(["rev-list", "--count", &format!("{}..origin/main", pin.pinned)])
+            .current_dir(repo_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok());
+    }
+    Some(pin)
+}
+
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("augmentagent")
+}
+
 /// #1571 — a binary rebuilt under a running process reads as
 /// `/path (deleted)`; that is a pending restart, not a different binary.
 fn strip_deleted(exe: PathBuf) -> PathBuf {
@@ -972,8 +1384,10 @@ fn capacity_finding(i:&HealthInputs)->Option<Finding> {
 struct WorkflowMetrics {
     allowance:Option<crate::autoship_workflow::MergeAllowance>,
     allowance_error:Option<String>,
+    unresolved_holds:Option<Vec<crate::autoship_workflow::UnresolvedMergeHold>>,
     capacity_waits:Option<u64>,
     capacity_wait_error:bool,
+    global_model_budget:Option<crate::autoship_workflow::GlobalModelBudget>,
 }
 fn workflow_metrics(config:&crate::autoship_deployment::WorkerWorkflowConfiguration,now:i64)
     ->anyhow::Result<WorkflowMetrics> {
@@ -982,10 +1396,12 @@ fn workflow_metrics(config:&crate::autoship_deployment::WorkerWorkflowConfigurat
     let (allowance,allowance_error)=match store.merge_allowance(now,config.daily_cap) {
         Ok(value)=>(Some(value),None),Err(_)=>(None,Some("worker merge allowance unavailable".into())),
     };
+    let unresolved_holds=store.unresolved_merge_holds().ok();
     let (capacity_waits,capacity_wait_error)=match store.resource_capacity_wait_count() {
         Ok(value)=>(Some(value),false),Err(_)=>(None,true),
     };
-    Ok(WorkflowMetrics{allowance,allowance_error,capacity_waits,capacity_wait_error})
+    let global_model_budget=store.global_model_budget(now).ok();
+    Ok(WorkflowMetrics{allowance,allowance_error,unresolved_holds,capacity_waits,capacity_wait_error,global_model_budget})
 }
 
 /// Gather everything the rules need from this box.
@@ -996,13 +1412,7 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
     // of the rotated one keeps the last hours in view.
     let log = crate::log_rotate::tail_with_rotated(&dir.join("stderr.log"), 4 * 1024 * 1024)
         .unwrap_or_default();
-    let gate_dir = std::env::var("AUGMENTAGENT_GATE_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/augmentagent-gate-target"))
-                .unwrap_or_else(|| PathBuf::from("."))
-        });
+    let gate_dir = crate::disk::gate_target_dir();
 
     let deploy = deploy_state(repo_root, &dir);
     let (running_binary, unit_dropins) = running_binary(repo_root);
@@ -1023,19 +1433,26 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
         DISK_DROP_WINDOW_HOURS,
     );
     crate::disk::save_readings(&filesystems, now);
-    let (merge_allowance,merge_allowance_error,native_state_capacity,resource_capacity_waits,resource_capacity_wait_error)=
+    let mut merge_store_path=None;
+    let mut workflow_progress=None;
+    let mut workflow_progress_error=None;
+    let mut global_model_budget=None;
+    let (merge_allowance,merge_allowance_error,merge_unresolved_holds,native_state_capacity,resource_capacity_waits,resource_capacity_wait_error)=
         match crate::autoship_deployment::worker_workflow_configuration().await {
         Ok(config)=>{
+            merge_store_path=Some(config.path.clone());
+            workflow_progress=workflow_progress_at(&config.path,now.timestamp_millis());
+            if workflow_progress.is_none() {workflow_progress_error=Some("worker workflow events unavailable".into());}
             let native=config.native_policy.as_deref().map(|path| {
                 serde_json::to_value(augmentagent_channel_core::native_vm::state_capacity::inspect_at(Some(path)))
                     .expect("native capacity report serializes")
             });
             match workflow_metrics(&config,now.timestamp_millis()) {
-                Ok(metrics)=>(metrics.allowance,metrics.allowance_error,native,metrics.capacity_waits,metrics.capacity_wait_error),
-                Err(_)=>(None,Some("worker workflow metrics unavailable".into()),native,None,true),
+                Ok(metrics)=>{global_model_budget=metrics.global_model_budget;(metrics.allowance,metrics.allowance_error,metrics.unresolved_holds,native,metrics.capacity_waits,metrics.capacity_wait_error)},
+                Err(_)=>(None,Some("worker workflow metrics unavailable".into()),None,native,None,true),
             }
         }
-        Err(_)=>(None,Some("effective worker configuration unavailable".into()),None,None,true),
+        Err(_)=>(None,Some("effective worker configuration unavailable".into()),None,None,None,true),
     };
     HealthInputs {
         now_or_epoch: Some(now),
@@ -1045,6 +1462,7 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
         // #1030 — the loop logs this exact phrase when every provider cleared
         // for the build preset is on a quota cooldown.
         last_provider_hold: last_timestamp_with(&log, "auto-PR held: no provider can serve"),
+        last_config_fault: last_config_fault(&log),
         last_merge: merge_allowance.and_then(|a| a.last_merged_at_ms).and_then(DateTime::from_timestamp_millis),
         deployed_is_current: deploy.0,
         deploy_lag_mins: deploy.1,
@@ -1070,10 +1488,16 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
         policy_held_drafts: crate::self_improve::policy_held_drafts(),
         merge_allowance,
         merge_allowance_error,
+        merge_unresolved_holds,
+        merge_store_path,
         native_state_capacity,
         resource_capacity_waits,
         resource_capacity_wait_error,
+        global_model_budget,
         gave_up_by_reason: crate::self_improve::gave_up_breakdown_live(repo_root),
+        workflow_progress,
+        workflow_progress_error,
+        autoship_pin: autoship_pin_state(repo_root, &config_dir(), &dir),
     }
 }
 
@@ -1315,8 +1739,89 @@ mod tests {
         assert!(codes(&analyze(&i, &Thresholds::default())).contains(&"merge-accounting-unavailable"));
     }
 
+    /// #1705 — a dispatched merge without a receipt is ambiguous from its
+    /// dispatch, not its reservation, and escalates with evidence plus the
+    /// supported resolution command. Read through the production metrics path.
+    #[test]
+    fn ambiguous_dispatch_escalates_from_dispatch_with_evidence_and_resolution_command() {
+        use crate::autoship_workflow::{Binding,OperationKind,WorkflowStore};
+        let root=tempfile::tempdir().unwrap();let path=root.path().canonicalize().unwrap().join("worker.db");
+        let mut store=WorkflowStore::open(&path).unwrap();
+        let t=t0().timestamp_millis();let min=60_000;
+        let binding=Binding{head:"a".repeat(40),contract:"contract".into(),evidence_hash:"evidence".into()};
+        store.register("owner/repo#9","agent-fix/issue-9",binding.clone(),t).unwrap();
+        let lease=store.claim("owner/repo#9","worker",t,3*86_400_000).unwrap().unwrap();
+        store.attach_pr(&lease,9,t).unwrap();
+        let op=store.begin_operation(&lease,OperationKind::MergePr,&binding,t).unwrap();
+        store.reserve_merge(&lease,&op,"owner/repo",9,"PR_9",t,5).unwrap();
+        store.dispatch_merge(&lease,&op,t+19*min,5).unwrap();
+        let store_path=path.clone();
+        let config=crate::autoship_deployment::WorkerWorkflowConfiguration{path,daily_cap:5,native_policy:None};
+        let observe=|now:i64| {
+            let metrics=workflow_metrics(&config,now).unwrap();
+            let mut i=healthy();
+            i.merge_store_path=Some(config.path.clone());
+            i.now_or_epoch=DateTime::from_timestamp_millis(now);
+            i.merge_allowance=metrics.allowance;i.merge_unresolved_holds=metrics.unresolved_holds;
+            i
+        };
+        let early=observe(t+20*min);
+        assert!(!codes(&analyze(&early,&Thresholds::default())).contains(&"merge-reconciliation-required"),
+            "reserved 20 minutes ago but dispatched 1 minute ago is not yet an escalation");
+        let late=observe(t+35*min);
+        let findings=analyze(&late,&Thresholds::default());
+        let finding=findings.iter().find(|f|f.code=="merge-reconciliation-required").expect("16-minute ambiguity escalates");
+        assert!(finding.detail.contains(&op.id)&&finding.detail.contains("owner/repo#9"),"{}",finding.detail);
+        assert!(finding.fix.contains(&crate::autoship_workflow::merge_escalation::merge_resolution_command(&op.id,Some(&store_path))),"{}",finding.fix);
+        assert!(finding.fix.contains("AUGMENTAGENT_AUTOPR_WORKFLOW_DB="),"{}",finding.fix);
+        let report=render_text(&findings,&late);
+        for expected in ["confirmed auto-merges today (UTC): 0 of 5","pending capacity holds: 1","allowance day "] {
+            assert!(report.contains(expected),"missing {expected:?}: {report}");
+        }
+    }
+
     /// #1214 C6 — the report groups labelled issues by reason, and the
     /// block's counts sum to the number of labelled issues.
+    /// #2468 — health names the pinned controller and how far main is
+    /// ahead of it, and warns only while a moved pin is not yet installed.
+    #[test]
+    fn health_shows_the_pinned_controller_and_main_lead() {
+        let sha = "a".repeat(40);
+        let mut i = healthy();
+        i.autoship_pin = Some(AutoshipPin { pinned: sha.clone(), installed: Some(sha.clone()), main_ahead: Some(17) });
+        let findings = analyze(&i, &Thresholds::default());
+        assert!(!findings.iter().any(|f| f.code == "autoship-pin-pending"), "{findings:?}");
+        let text = render_text(&findings, &i);
+        assert!(text.contains("autoship controller: pinned to aaaaaaaaaaaa; main is 17 commit(s) ahead"), "{text}");
+        assert!(!text.contains("pending"), "{text}");
+
+        i.autoship_pin = Some(AutoshipPin { pinned: sha.clone(), installed: Some("b".repeat(40)), main_ahead: Some(3) });
+        let findings = analyze(&i, &Thresholds::default());
+        let pending = findings.iter().find(|f| f.code == "autoship-pin-pending").expect("pending pin is reported");
+        assert_eq!(pending.severity, Severity::Warn);
+        assert!(render_text(&findings, &i).contains("pin move pending (installed: bbbbbbbbbbbb)"));
+
+        i.autoship_pin = Some(AutoshipPin { pinned: "main".into(), installed: Some("main".into()), main_ahead: None });
+        let findings = analyze(&i, &Thresholds::default());
+        assert!(!findings.iter().any(|f| f.code == "autoship-pin-pending"));
+        assert!(render_text(&findings, &i).contains("autoship controller: unpinned"));
+    }
+
+    #[test]
+    fn autoship_pin_state_reads_pin_stamp_and_main_lead() {
+        let t = tempfile::tempdir().unwrap();
+        let (config, state) = (t.path().join("config"), t.path().join("state"));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let repo = t.path().join("repo");
+        assert_eq!(autoship_pin_state(&repo, &config, &state), None, "no pin recorded: nothing to show");
+        let sha = "c".repeat(40);
+        std::fs::write(config.join("autoship-pin"), format!("{sha}\n")).unwrap();
+        std::fs::write(state.join("autoship-pinned-built"), format!("{sha}\n")).unwrap();
+        let pin = autoship_pin_state(&repo, &config, &state).unwrap();
+        assert_eq!((pin.pinned.as_str(), pin.installed.as_deref(), pin.main_ahead), (sha.as_str(), Some(sha.as_str()), None));
+    }
+
     #[test]
     fn text_output_groups_gave_up_issues_by_reason() {
         let mut i = HealthInputs::default();
@@ -1336,6 +1841,18 @@ mod tests {
         assert_eq!(total, 108, "{block}");
         i.gave_up_by_reason = None;
         assert!(!render_text(&[], &i).contains("gave-up by reason"));
+    }
+
+    /// #2467 — health shows the remaining global budget, and flags it spent.
+    #[test]
+    fn health_shows_the_remaining_global_model_budget() {
+        let mut i = healthy();
+        i.global_model_budget = Some(crate::autoship_workflow::GlobalModelBudget { used: 1_200, cap: 1_500, reopens_at_ms: None });
+        assert!(render_text(&[], &i).contains("global model calls (rolling 24h): 1200 of 1500 used; remaining: 300"));
+        assert!(!codes(&analyze(&i, &Thresholds::default())).contains(&"global-model-budget-exhausted"));
+        i.global_model_budget = Some(crate::autoship_workflow::GlobalModelBudget { used: 1_500, cap: 1_500, reopens_at_ms: Some(0) });
+        assert!(render_text(&[], &i).contains("remaining: 0; reopens 1970-01-01 00:00 UTC"));
+        assert!(codes(&analyze(&i, &Thresholds::default())).contains(&"global-model-budget-exhausted"));
     }
 
     #[test]
@@ -1370,6 +1887,7 @@ mod tests {
             now_or_epoch: Some(t0()),
             daemon_active: true,
             last_provider_hold: None,
+            last_config_fault: None,
             last_reasoner_poll: Some(t0() - Duration::minutes(4)),
             last_loop_line: Some(t0() - Duration::minutes(12)),
             last_merge: Some(t0() - Duration::hours(20)),
@@ -1390,10 +1908,16 @@ mod tests {
             policy_held_drafts: vec![],
             merge_allowance: None,
             merge_allowance_error: None,
+            merge_unresolved_holds: None,
+            merge_store_path: None,
             native_state_capacity: None,
             resource_capacity_waits: None,
             resource_capacity_wait_error: false,
+            global_model_budget: None,
             gave_up_by_reason: None,
+            workflow_progress: Some(WorkflowProgress::default_complete()),
+            workflow_progress_error: None,
+            autoship_pin: None,
         }
     }
 
@@ -1831,14 +2355,17 @@ mod tests {
             ..healthy()
         };
         let quiet = analyze(&wedged_looking, &Thresholds::default());
-        for masked in ["loop-silent", "no-progress"] {
-            assert!(
-                !quiet.iter().any(|f| f.code == masked),
-                "{masked} must not fire while a fresh hold explains the quiet: {:?}",
-                quiet.iter().map(|f| f.code).collect::<Vec<_>>()
-            );
-        }
+        assert!(
+            !quiet.iter().any(|f| f.code == "loop-silent"),
+            "loop-silent must not fire while a fresh hold explains the quiet: {:?}",
+            quiet.iter().map(|f| f.code).collect::<Vec<_>>()
+        );
         assert!(quiet.iter().any(|f| f.code == "provider-hold"));
+        // #1708 supersedes the old C5 masking of no-progress: a hold explains
+        // a quiet tick, not nine days without an autonomous merge.
+        let stalled = quiet.iter().find(|f| f.code == "no-progress")
+            .expect("a fresh hold must not hide days without autonomous progress");
+        assert_eq!(stalled.severity, Severity::Alert);
 
         // Without the hold, the same evidence IS an outage.
         let no_hold = analyze(
@@ -2082,6 +2609,10 @@ fn deployment_finding(report: &crate::autoship_deployment::Report) -> Option<Fin
         fix: "Use the supported installer to select the shared native policy and the normal updater to deploy both services; verify autoship readiness afterward.".into(),
     })
 }
+
+#[cfg(test)]
+#[path = "autopr_health_progress_tests.rs"]
+mod progress_tests;
 
 #[cfg(test)]
 mod deployment_tests {

@@ -123,6 +123,20 @@ pub fn context_body(entries: &[(usize, crate::bundle::MessageEntry)]) -> String 
         .join("\n\n")
 }
 
+/// The recipient's own recent messages from a bundle-backed card body
+/// ([`context_body`]), for the register check (#2014). Only the person being
+/// answered is evidence: the owner's `me` entries say nothing about the
+/// register this reply has to mirror, and in a group neither do the other
+/// members. A body that is not a context digest (an owner-started compose)
+/// yields nothing, so such a draft is left unclassified rather than guessed.
+fn recipient_samples(email: &Email) -> Vec<String> {
+    crate::bundle::parse_entries(&email.body)
+        .into_iter()
+        .filter(|e| e.sender == email.from)
+        .map(|e| e.body)
+        .collect()
+}
+
 /// What [`draft_card`] did with one card email.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handled {
@@ -241,13 +255,60 @@ impl ImessageReplier {
                             if let Ok(Some(row)) = self.store.get_action_with_email(&id) {
                                 let Ok(created) = chrono::DateTime::parse_from_rfc3339(&row.action.created_at) else { continue; };
                                 if split_own_entries_since(&self.store, delta, Some(created.timestamp_millis())).1 == 0 { continue; }
-                                if let Err(error) = self.approvals.note_compose_activity(&id, &row.email).await {
-                                    warn!(action_id=%id, "compose manual-activity note failed: {error}");
-                                    stats.errors += 1;
+                                // #2064 — once per draft revision. The note says
+                                // Approve still sends the composed text; repeating
+                                // it on every later manual text was 46 identical
+                                // alerts for one compose left pending for days.
+                                let revision = augmentagent_approval_discord::interaction::draft_revision(
+                                    row.action.draft_body.as_deref().unwrap_or_default());
+                                if self.store.compose_activity_noted(&id, &revision).unwrap_or(false) { continue; }
+                                match self.approvals.note_compose_activity(&id, &row.email).await {
+                                    Ok(()) => if let Err(error) = self.store.mark_compose_activity_noted(&id, &revision) {
+                                        warn!(action_id=%id, "compose manual-activity note not recorded: {error}");
+                                    },
+                                    Err(error) => {
+                                        warn!(action_id=%id, "compose manual-activity note failed: {error}");
+                                        stats.errors += 1;
+                                    }
                                 }
                             }
                         },
                         Err(error) => warn!("compose manual-activity lookup failed: {error}"),
+                    }
+                    // #1640 — a *scheduled* reply goes stale the same way once
+                    // the owner answers by hand after arming it. Scheduled
+                    // composes are kept, for the #1635 reason below.
+                    match self.store.scheduled_actions_for_thread_except_kind(&thread, COMPOSE_KIND) {
+                        Ok(rows) => for (id, armed_at) in rows {
+                            if split_own_entries_since(&self.store, delta, Some(armed_at)).1 == 0 { continue; }
+                            // Snapshot the notice first: the supersede keeps
+                            // the pointers, but nothing else will retire them
+                            // once the row is no longer scheduled.
+                            let notice = self.store.action_notice(&id).ok().flatten();
+                            match self.store.mark_scheduled_superseded(
+                                &id,
+                                "superseded: you replied by hand after scheduling",
+                                "imessage-manual-reply",
+                            ) {
+                                Ok(true) => {
+                                    stats.superseded += 1;
+                                    if let Some((chan, msg)) = notice {
+                                        if let (Ok(c), Ok(m)) = (chan.parse::<u64>(), msg.parse::<u64>()) {
+                                            if let Err(e) = self.approvals.delete_message(c, m).await {
+                                                warn!(action_id=%id, "scheduled notice delete failed: {e}");
+                                            }
+                                        }
+                                        let _ = self.store.clear_action_notice(&id);
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    warn!(action_id=%id, "cancelling a scheduled reply after a manual reply failed: {e}");
+                                    stats.errors += 1;
+                                }
+                            }
+                        },
+                        Err(e) => warn!("scheduled reply lookup failed: {e}"),
                     }
                     // #1635 — a pending *compose* (a text the owner started)
                     // is not answered by the owner texting something else;
@@ -336,10 +397,12 @@ impl CardDrafter<'_> {
             baseline.push_str(&group_policy);
         }
         let triage = triage_opts(self.config.wiki_root.clone());
-        let raw = self
-            .reasoner
-            .call(&triage, &triage_user_message(&email, &baseline, ""))
-            .await?;
+        // #2332 — triage sees the message's images, not just their names.
+        let images = crate::draft_images::fetch(&email).await;
+        let mut triage_prompt = triage_user_message(&email, &baseline, "");
+        triage_prompt.push_str(&images.prompt_lines());
+        let raw = self.reasoner.call(&triage, &triage_prompt).await?;
+        drop(images);
         let decision = parse_decision(&raw)?;
         match decision.decision {
             DecisionKind::Reply => {}
@@ -379,16 +442,37 @@ impl CardDrafter<'_> {
         if group {
             evidence.push_str(&group_note);
         }
+        // #2014 — tell the drafter how this person writes, so the card is
+        // mirrored at generation, not only flagged afterwards.
+        let samples = recipient_samples(&email);
+        let mut prompt = augmentagent_approval_discord::register::with_register_guidance(
+            draft_user_message(&email, &evidence, "", "", "", ""),
+            samples.iter().map(|s| s.as_str()),
+        );
+        // #2332 — the drafter looks at the images it is replying to.
+        let images = crate::draft_images::fetch(&email).await;
+        prompt.push_str(&images.prompt_lines());
         let drafted = self
             .reasoner
-            .call(&draft_opts, &draft_user_message(&email, &evidence, "", "", "", ""))
+            .call(&draft_opts, &prompt)
             .await?
             .trim()
             .to_string();
+        drop(images);
         if drafted.is_empty() {
             anyhow::bail!("draft came back empty");
         }
         let drafted = context.guard_draft(&drafted);
+        // #2014 — hold the draft to the register the recipient writes in and
+        // carry a mismatch to the card. Advisory: the card is still posted
+        // and Approve still sends.
+        let (drafted, register) = augmentagent_approval_discord::register::attach_dm_register_warning(
+            samples.iter().map(|s| s.as_str()),
+            &drafted,
+        );
+        if let Some(note) = &register {
+            info!(message_id = %email.message_id, "imessage draft register mismatch: {note}");
+        }
         // One live reply card per conversation: the newer message replaces
         // it. A pending compose the owner started stays (#1635).
         let thread = email.thread_id.clone().unwrap_or_default();
@@ -976,6 +1060,64 @@ mod tests {
         assert_eq!(*f.broker.activity.lock().unwrap(), vec![compose]);
     }
 
+    /// #2064: a compose left pending for days drew the note again on every
+    /// later manual text to the same person (46 identical alerts). It is
+    /// noted once per draft revision; a revised draft is noted once more.
+    #[tokio::test]
+    async fn manual_texts_note_a_pending_compose_once_per_revision() {
+        let f = fx();
+        let compose = pending_compose(&f.store, "here's the address");
+        let rep = replier(&f, Scripted::new(&[]));
+        let by_hand = |secs: i64, body: &str| {
+            let mut d = one_to_one(&[("me", body)]);
+            d.new_entries[0].1.timestamp = (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+            d
+        };
+        for (n, body) in ["first by hand", "second by hand", "third by hand"].iter().enumerate() {
+            let stats = rep.handle_deltas(&[by_hand(n as i64 + 1, body)]).await;
+            assert_eq!(stats.manual_replies, 1);
+        }
+        assert_eq!(*f.broker.activity.lock().unwrap(), vec![compose.clone()], "noted once, not per text");
+
+        // Revising the compose makes a new draft revision: one more note.
+        f.store
+            .update_action_status(&compose, ActionStatus::Pending, Some("here's the new address"), None)
+            .unwrap();
+        rep.handle_deltas(&[by_hand(10, "fourth by hand")]).await;
+        rep.handle_deltas(&[by_hand(11, "fifth by hand")]).await;
+        assert_eq!(*f.broker.activity.lock().unwrap(), vec![compose.clone(), compose]);
+    }
+
+    /// #1640: the owner answers a thread by hand after scheduling a reply
+    /// on it: the scheduled reply is stale and is cancelled. A scheduled
+    /// compose (a text the owner started) is kept, the #1635 rule.
+    #[tokio::test]
+    async fn a_manual_reply_cancels_a_scheduled_reply_but_not_a_scheduled_compose() {
+        let f = fx();
+        f.store.allow_imessage_inbound(PHONE).unwrap();
+        let d1 = one_to_one(&[(PHONE, "free tonight?")]);
+        ingest(&f.store, &d1);
+        let rep = replier(&f, Scripted::new(&[REPLY, "yes"]));
+        rep.handle_deltas(&[d1]).await;
+        let reply = pending(&f.store).remove(0);
+        let compose = pending_compose(&f.store, "happy birthday!");
+        let at = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        for id in [&reply, &compose] {
+            assert!(f.store.schedule_action(id, at, "test").unwrap());
+        }
+        // Review of #2196: the reply's "Sends at" notice is retired with it.
+        f.store.set_action_notice(&reply, "100", "200").unwrap();
+        f.store.set_action_notice(&compose, "100", "201").unwrap();
+        let mut d2 = one_to_one(&[("me", "typed by hand")]);
+        d2.new_entries[0].1.timestamp = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        rep.handle_deltas(&[d2]).await;
+        let status = |id: &str| f.store.get_action_with_email(id).unwrap().unwrap().action.status;
+        assert_eq!(status(&reply), "superseded");
+        assert_eq!(status(&compose), "scheduled");
+        assert_eq!(f.store.action_notice(&reply).unwrap(), None, "notice retired");
+        assert!(f.store.action_notice(&compose).unwrap().is_some(), "compose keeps its notice");
+    }
+
     #[tokio::test]
     async fn delayed_export_of_old_manual_text_does_not_warn_on_new_compose() {
         let f = fx();
@@ -1132,5 +1274,126 @@ mod tests {
         let e = reply_email(&one_to_one(&[(PHONE, "hi")])).unwrap();
         assert_eq!(e.subject, "iMessage: Alex");
         assert!(e.to.is_empty());
+    }
+
+    // ---- #2014: the register check reaches the iMessage card ----
+
+    /// A recipient who writes in standard capitalization.
+    const CAPITALIZES: &str = "Hi, I wanted to check in on the proposal. Does Thursday still work?";
+    const LOWERCASE_DRAFT: &str = "hey, sending it tonight. thursday still works";
+
+    /// The register warning the card carried as metadata, plus the text the
+    /// send path would ship. Asserts the rendered embed shows the warning —
+    /// the owner-visible surface, not just the draft metadata.
+    async fn carded(entries: &[(&str, &str)], draft: &str) -> (Option<String>, String) {
+        let f = fx();
+        f.store.allow_imessage_inbound(PHONE).unwrap();
+        let d = one_to_one(entries);
+        ingest(&f.store, &d);
+        let stats = replier(&f, Scripted::new(&[REPLY, draft])).handle_deltas(&[d]).await;
+        assert_eq!(stats.cards, 1, "a register mismatch must never cost the card");
+        let (action_id, card_draft) = f.broker.cards.lock().unwrap()[0].clone();
+        let action = f.store.get_action_with_email(&action_id).unwrap().unwrap();
+        assert_eq!(action.action.status, "pending");
+        let stored = action.action.draft_body.clone().unwrap();
+        // Approve re-hashes the stored draft and refuses a card that no
+        // longer matches it, so the warning must ride on both or on neither.
+        assert_eq!(
+            augmentagent_approval_discord::interaction::draft_revision(&stored),
+            augmentagent_approval_discord::interaction::draft_revision(&card_draft),
+            "the card and the stored draft must stay one revision"
+        );
+        let (_, warning) = augmentagent_approval_discord::split_register(&card_draft);
+        if warning.is_some() {
+            let card = serde_json::to_value(augmentagent_approval_discord::approval_message(
+                &action_id, &action.email, &card_draft, 0,
+            )).unwrap().to_string();
+            assert!(card.contains("Register") && card.contains("register mismatch"), "{card}");
+            println!("imessage_register_mismatch_warning_visible");
+            println!("imessage_register_mismatch_card_pending");
+        }
+        (warning, augmentagent_approval_discord::strip_assumes_for_send(&stored))
+    }
+
+    /// #2014 verbatim: the recipient's recent messages use standard
+    /// capitalization and the reply was drafted all-lowercase. Only the email
+    /// path checked that, so the text shipped with nothing catching it.
+    #[tokio::test]
+    async fn register_warning_is_visible_on_a_mismatched_imessage_card() {
+        let (warning, sent) = carded(&[(PHONE, CAPITALIZES)], LOWERCASE_DRAFT).await;
+        let warning = warning.expect("the card carries the register warning");
+        assert!(warning.contains("the recipient writes in standard"), "{warning}");
+        // Advisory: the reply is still approvable and what ships is the
+        // drafted text, warning scrubbed.
+        assert_eq!(sent, LOWERCASE_DRAFT);
+        println!("imessage_register_mismatch_approval_eligible");
+    }
+
+    /// #2014 (Nov 13 repro): the proactive card drafter wrote all-lowercase
+    /// to a contact who writes in sentence case, because its prompt never
+    /// said how the contact writes. The draft prompt now carries their
+    /// register; the owner's own turns are not evidence for it.
+    #[tokio::test]
+    async fn the_card_drafter_is_told_to_mirror_a_capitalizing_contact() {
+        let inbound = "Sounds good. I sent the document yesterday afternoon, check email.";
+        for (entries, told) in [
+            (&[(PHONE, inbound)][..], true),
+            (&[("me", inbound), (PHONE, "ok")][..], false),
+        ] {
+            let f = fx();
+            f.store.allow_imessage_inbound(PHONE).unwrap();
+            let d = one_to_one(entries);
+            ingest(&f.store, &d);
+            let r = Scripted::new(&[REPLY, "Got it, I see it. I'll send it back."]);
+            let stats = replier(&f, Arc::clone(&r)).handle_deltas(&[d]).await;
+            assert_eq!(stats.cards, 1);
+            let prompts = r.prompts();
+            let draft_prompt = prompts.last().unwrap();
+            assert_eq!(
+                draft_prompt.contains("<recipient_register>\nThis person writes in standard capitalization"),
+                told,
+                "{entries:?}: {draft_prompt}"
+            );
+        }
+    }
+
+    /// #2177: the drafter sometimes wraps its reply in a markdown code fence,
+    /// and approving sent the backticks to the recipient. The card and the
+    /// text that ships are the unwrapped reply.
+    #[tokio::test]
+    async fn a_fenced_draft_is_carded_and_sent_without_the_fence() {
+        let f = fx();
+        f.store.allow_imessage_inbound(PHONE).unwrap();
+        let d = one_to_one(&[(PHONE, "free tonight?")]);
+        ingest(&f.store, &d);
+        let fenced = "```\nHa, I'll take \"classic\" as a compliment. Free after 7.\n```";
+        let stats = replier(&f, Scripted::new(&[REPLY, fenced])).handle_deltas(&[d]).await;
+        assert_eq!(stats.cards, 1);
+        let clean = "Ha, I'll take \"classic\" as a compliment. Free after 7.";
+        let (action_id, card) = f.broker.cards.lock().unwrap()[0].clone();
+        assert_eq!(card, clean, "the owner approves the text the recipient gets");
+        let stored = f.store.get_action_with_email(&action_id).unwrap().unwrap().action.draft_body.unwrap();
+        assert_eq!(augmentagent_approval_discord::strip_assumes_for_send(&stored), clean);
+    }
+
+    /// #1107 semantics carry over: a receipt marked `(you asked)` records an
+    /// owner-dictated register this turn and is not second-guessed. A draft
+    /// that mirrors the recipient and a thread with nothing sentence-shaped
+    /// to classify also warn about nothing — and the owner's own turns are
+    /// not evidence, however they are cased, so a digest whose only prose is
+    /// the owner's decides nothing either.
+    #[tokio::test]
+    async fn register_warning_is_suppressed_by_an_override_or_thin_evidence() {
+        for (entries, draft) in [
+            (&[(PHONE, CAPITALIZES)][..], "register: lowercase (you asked)\nsending it tonight"),
+            (&[(PHONE, CAPITALIZES)][..], "Sending it tonight. Thursday works."),
+            (&[(PHONE, "ok")][..], LOWERCASE_DRAFT),
+            (&[("me", CAPITALIZES), (PHONE, "ok")][..], LOWERCASE_DRAFT),
+        ] {
+            let (warning, _) = carded(entries, draft).await;
+            assert!(warning.is_none(), "{draft}: {warning:?}");
+        }
+        println!("imessage_register_owner_override_suppressed");
+        println!("imessage_register_matching_or_insufficient_suppressed");
     }
 }

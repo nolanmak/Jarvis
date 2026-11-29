@@ -220,6 +220,13 @@ impl WorkflowStore {
             WHERE workflow=?1 AND selected_at=?2 AND finished_at IS NULL",
             params![workflow,selected_at,now,outcome.as_str().unwrap(),reason])? == 1;
         if changed {
+            // #2317: an owner job that keeps ending at the same checkpoint
+            // yields its alternate turns with backoff, like automatic work.
+            let progressed=outcome.as_str()==Some("progress");
+            if let Some(due)=super::command_fairness::record(&tx,workflow,progressed,now)? {
+                tx.execute("UPDATE command_schedule SET eligible_at=MAX(eligible_at,?2) WHERE workflow=?1",params![workflow,due])?;
+                tx.execute("UPDATE command_attempt SET eligible_at=MAX(eligible_at,?2) WHERE workflow=?1",params![workflow,due])?;
+            }
             tx.execute("DELETE FROM command_resource_refusal WHERE workflow=?1", [workflow])?;
             if let Some(observation) = observation {
                 tx.execute("INSERT INTO command_resource_refusal(workflow,selected_at,payload) VALUES(?1,?2,?3)",
@@ -262,6 +269,13 @@ impl WorkflowStore {
 
     /// A recovery handoff is a wake hint, not execution or qualification
     /// authority. The normal selector and productive lease recheck all guards.
+    /// Only conversion of an identified row's stored value is local data
+    /// unavailability. SQL preparation, schema and storage failures stay errors.
+    pub(crate) fn is_row_data_error(error:&rusqlite::Error)->bool {
+        matches!(error,rusqlite::Error::FromSqlConversionFailure(..)|rusqlite::Error::IntegralValueOutOfRange(..)
+            |rusqlite::Error::InvalidColumnType(..)|rusqlite::Error::Utf8Error(..))
+    }
+
     pub fn has_due_qualification_recovery(&self,repository:Option<&str>,now:i64)->Result<bool> {
         Ok(!self.due_qualification_recovery(repository,now)?.is_empty())
     }
@@ -270,22 +284,35 @@ impl WorkflowStore {
         let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow')",[],|r|r.get(0))?;
         if !exists {return Ok(vec![]);}
         let controls:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_owner_control')",[],|r|r.get(0))?;
-        let mut sql=String::from("SELECT w.id FROM workflow w WHERE w.lease_until<=?2
-            AND json_extract(w.checkpoint,'$.next.eligible_at_ms')<=?2
-            AND json_extract(w.checkpoint,'$.stage')='reconcile'
-            AND ((json_extract(w.checkpoint,'$.next.reason')='original_verifier_measurement_recovered'
-                AND json_extract(w.checkpoint,'$.next.action') IN ('qualify_original_measurement','correct_original_verifier'))
-                OR (json_extract(w.checkpoint,'$.next.reason')='original_native_custody_recovered'
-                AND json_extract(w.checkpoint,'$.next.action')='requalify_original')
-                OR (json_extract(w.checkpoint,'$.next.reason')='original_semantic_witness_recovered'
-                AND json_extract(w.checkpoint,'$.next.action')='reconsider_verifier'))
+        let mut sql=String::from("SELECT w.id,w.checkpoint FROM workflow w WHERE w.lease_until<=?2
             AND (?1 IS NULL OR instr(w.id,?1||'#')=1 OR instr(w.id,?1||'/pr/')=1)");
         if controls {sql.push_str(" AND NOT EXISTS(SELECT 1 FROM workflow_owner_control c WHERE c.workflow=w.id AND c.paused=1)");}
         let mut query=self.conn.prepare(&sql)?;
-        let rows=query.query_map(params![repository.map(str::to_ascii_lowercase),now],|r|r.get::<_,String>(0))?;
+        let rows=query.query_map(params![repository.map(str::to_ascii_lowercase),now],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1))))?;
         let mut ready=Vec::new();
-        for row in rows {let id=row?;if self.pending_operations(&id)?.is_empty() && self.pending_owner_messages(&id)?==0
-            && !self.merge_reconciliation_needed(&id)? {ready.push(id);}}
+        for row in rows {
+            let (id,raw)=row?;
+            let raw=match raw {Ok(raw)=>raw,Err(error) if Self::is_row_data_error(&error)=>continue,Err(error)=>return Err(error.into())};
+            // A malformed individual checkpoint is unknown for this source,
+            // not a failed shared query or a valid recovery hint. Its normal
+            // history/claim readers still refuse it without changing evidence.
+            let Ok(checkpoint)=serde_json::from_str::<Checkpoint>(&raw) else {continue};
+            let recovery=matches!((checkpoint.next.reason.as_str(),checkpoint.next.action.as_str()),
+                ("original_verifier_measurement_recovered","qualify_original_measurement"|"correct_original_verifier")
+                |("original_native_custody_recovered","requalify_original")
+                |("original_semantic_witness_recovered","reconsider_verifier"|"requalify_original_measurement"));
+            if checkpoint.stage!=Stage::Reconcile || checkpoint.next.eligible_at_ms>now || !recovery {continue;}
+            let operations=match self.pending_operations(&id) {
+                Ok(operations)=>operations,
+                // The query identified this workflow. Malformed operation data
+                // leaves its outcome unknown without discarding healthy peers.
+                Err(error) if error.downcast_ref::<serde_json::Error>().is_some()
+                    || error.downcast_ref::<rusqlite::Error>().is_some_and(Self::is_row_data_error)=>continue,
+                Err(error)=>return Err(error),
+            };
+            if operations.is_empty() && self.pending_owner_messages(&id)?==0
+                && !self.merge_reconciliation_needed(&id)? {ready.push(id);}
+        }
         Ok(ready)
     }
 
@@ -321,6 +348,14 @@ impl WorkflowStore {
         let id: Option<String> = tx.query_row(
             &due_command_sql(&tx)?,
             params![repository,now], |row| row.get(0)).optional()?;
+        // Finishing beats starting: a starting command job gives its turn to
+        // due finishing work on the automatic lane, for a bounded wait.
+        if let Some(id) = &id {
+            if super::command_fairness::yields_to_finishing(&tx, &repository, id, now)? {
+                tx.commit()?;
+                return Ok(None);
+            }
+        }
         if let Some(id) = &id {
             tx.execute("DELETE FROM command_resource_refusal WHERE workflow=?1", [id])?;
             tx.execute("INSERT INTO command_schedule(workflow,attempted_at,eligible_at) VALUES(?1,?2,?3)
@@ -522,6 +557,12 @@ pub(super) fn submit_in_transaction(tx:&Transaction<'_>,request_id:&str,principa
                 VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(workflow) DO NOTHING",
                 params![workflow,request.repository,serde_json::to_string(&request.target)?,serde_json::to_string(&until)?,serde_json::to_string(&provider)?,now])?;
             if inserted==1 {super::progress::project(tx,&workflow,"command_queued",now)?;}
+            // An explicit owner request restores ordinary turns for a job
+            // that had been yielding without progress (#2317).
+            else if super::command_fairness::reset(tx,&workflow)? {
+                tx.execute("UPDATE command_schedule SET eligible_at=MIN(eligible_at,attempted_at+?2) WHERE workflow=?1",
+                    params![workflow,super::command_fairness::RETRY_MS])?;
+            }
         }
         tx.execute("INSERT INTO command_request(request_id,principal,payload,admission,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![request_id,principal,payload,serde_json::to_string(&admission)?,now])?;

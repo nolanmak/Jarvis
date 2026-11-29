@@ -63,14 +63,14 @@ pub fn health_message(id: i64, status: &str) -> serenity::all::CreateMessage {
                 .description(health_description(id, status))
                 .footer(serenity::all::CreateEmbedFooter::new(HEALTH_FOOTER)),
         )
-        .nonce(serenity::all::Nonce::String(format!(
+        .nonce(serenity::all::Nonce::String(crate::nonce::bounded_nonce(&format!(
             "owner-imessage-health-{id}"
-        )))
+        ))))
         .enforce_nonce(true)
         .allowed_mentions(serenity::all::CreateAllowedMentions::new())
 }
 
-pub const HELP:&str="Reply to a draft with approve, 👍, skip, or revise: your changes. Or use approve <ref>, skip <ref>, revise <ref>: changes. A native 👍 reaction approves only that exact pending draft. Revised drafts need fresh approval. Other card controls: fill <ref>: missing values; refine <ref>: preset-id; schedule <ref>: time; reschedule <ref>: time; send-now <ref>; cancel-schedule <ref>; back-to-queue <ref>; recompose <ref>; decline <ref> (calendar auto-RSVP). Send presets to list refinements. For ordinary questions, just text me.";
+pub const HELP:&str="Reply to a draft with approve, 👍, skip, or revise: your changes. Or use approve <ref>, skip <ref>, revise <ref>: changes. A native 👍 reaction approves only that exact pending draft. Revised drafts need fresh approval. Other card controls: fill <ref>: missing values; refine <ref>: preset-id; schedule <ref>: time; reschedule <ref>: time; send-now <ref>; cancel-schedule <ref>; back-to-queue <ref>; recompose <ref>; decline <ref> (calendar auto-RSVP). Send presets to list refinements. Conversation controls: status; cancel, or cancel all to drop what is queued behind it; reset; help. For ordinary questions, just text me.";
 
 /// Only owner-visible fields; transport metadata and component IDs stay private.
 pub fn visible_discord_message(value: &serde_json::Value) -> String {
@@ -335,6 +335,15 @@ impl OwnerSurface {
         anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
         Ok(())
     }
+    /// #2218 — is this message from a yolo thread (or, with an unreadable
+    /// registry, from any guild channel)? A message fetched over REST carries
+    /// no guild id, so "not a verified DM" also counts as a guild message.
+    pub(crate) fn in_yolo_thread(message: &serenity::all::Message, dm_peer: Option<u64>) -> bool {
+        augmentagent_store::yolo_threads::closed_to_normal_turns(
+            augmentagent_store::yolo_threads::mark(message.channel_id.get()),
+            message.guild_id.is_some() || dm_peer.is_none(),
+        )
+    }
     /// Called only with native Discord channel/parent metadata, never a target
     /// supplied in a user's message. DMs require their verified peer ID too.
     pub fn mirror_discord(
@@ -344,6 +353,13 @@ impl OwnerSurface {
         dm_peer: Option<u64>,
     ) -> Result<(), ApprovalError> {
         if !self.active() {
+            return Ok(());
+        }
+        // #2218 — nothing posted in a yolo thread is mirrored: mirrored text
+        // is readable by later normal turns through the owner chat history.
+        // Checked here, the one function every mirror path calls (new
+        // message, edit, catch-up).
+        if Self::in_yolo_thread(message, dm_peer) {
             return Ok(());
         }
         let Some(origin) = self
@@ -693,6 +709,7 @@ impl OwnerSurface {
                 .map_err(|e| ApprovalError::Discord(e.to_string()))?,
         );
         let (clean, needs) = crate::split_needs_input(draft);
+        let (clean, register) = crate::split_register(&clean);
         let (clean, assumptions) = crate::split_assumes(&clean);
         let mut text = format!(
             "{} · {}\nTo: {}\n{}\n\n{}",
@@ -728,6 +745,9 @@ impl OwnerSurface {
         }
         for assumption in assumptions {
             text.push_str(&format!("\nAssumes: {assumption}"));
+        }
+        if let Some(warning) = register {
+            text.push_str(&format!("\nRegister: {warning}"));
         }
         text.push_str(&format!("\n\nRef {reference}\nReply approve / 👍, revise: changes, or skip. You can also react 👍 to approve this version."));
         if text.chars().count() > 256_000 {
@@ -1245,5 +1265,21 @@ impl ApprovalCardSurface for OwnerSurface {
                 chrono::Utc::now().timestamp_millis(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod nonce_tests {
+    use super::*;
+    fn nonce(id:i64)->String {serde_json::to_value(health_message(id,"unknown")).unwrap()["nonce"].as_str().unwrap().to_string()}
+    #[test]
+    fn health_nonce_fits_discord_limit_once_ids_reach_four_digits() {
+        assert_eq!(nonce(7),"owner-imessage-health-7","small ids keep their deployed nonce");
+        for id in [1000,123_456,i64::MAX] {
+            let value=nonce(id);
+            assert!(value.chars().count()<=crate::nonce::MAX_NONCE_CHARS,"id {id}: {value}");
+            assert_eq!(value,nonce(id),"a retried health notice reuses its nonce");
+        }
+        assert_ne!(nonce(1000),nonce(1001));
     }
 }

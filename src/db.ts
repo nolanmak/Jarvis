@@ -194,6 +194,29 @@ export function initDb(dbPath?: string): Database.Database {
     );
     CREATE INDEX IF NOT EXISTS idx_socialapi_webhook_events_unprocessed
       ON socialapi_webhook_events(processed, received_at_ms);
+    -- #2387: durable Gmail compose queue. A compose the in-loop 429 backoff
+    -- (#1493) could not push through is parked here and swept again at/after
+    -- retry_after, which doubles as the lease deadline of an in-flight attempt
+    -- so two sweeps cannot run one compose; approval_card_post_receipts
+    -- authorizes exactly one approval-card post per compose idempotency key.
+    -- Column-for-column identical to
+    -- crates/augmentagent-store/src/store.rs::migrate(), which owns this schema.
+    CREATE TABLE IF NOT EXISTS gmail_compose_queue (
+      entity      TEXT NOT NULL,
+      payload     TEXT NOT NULL,
+      retry_after INTEGER NOT NULL,
+      attempt     INTEGER NOT NULL DEFAULT 0,
+      idem_key    TEXT NOT NULL UNIQUE,
+      status      TEXT NOT NULL CHECK (status IN ('queued', 'retrying', 'landed', 'gave_up', 'unknown')),
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_gmail_compose_queue_due
+      ON gmail_compose_queue(status, retry_after);
+    CREATE TABLE IF NOT EXISTS approval_card_post_receipts (
+      idem_key  TEXT PRIMARY KEY,
+      posted_at INTEGER NOT NULL
+    );
   `);
 
   // Additive migrations for existing DBs created before the platform/kind columns landed.
@@ -265,6 +288,34 @@ export function initDb(dbPath?: string): Database.Database {
     const schedCols = db.prepare("PRAGMA table_info(scheduled_posts)").all() as { name: string }[];
     if (!schedCols.some((c) => c.name === "socialapi_account_id")) {
       db.exec("ALTER TABLE scheduled_posts ADD COLUMN socialapi_account_id TEXT");
+    }
+  }
+
+  // #2169: per-turn latency boundaries on phone_turn_metrics. Another
+  // Rust-daemon table, so this mirrors the Rust ALTERs only when the table is
+  // already present, leaving a compatible schema whichever daemon opens the
+  // database first. Each column is nullable: a turn that never reached a
+  // boundary records nothing for it.
+  const metricsTable = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='phone_turn_metrics'")
+    .get() as { name: string } | undefined;
+  if (metricsTable) {
+    const metricCols = db.prepare("PRAGMA table_info(phone_turn_metrics)").all() as {
+      name: string;
+    }[];
+    for (const column of [
+      "t_native_start_ms",
+      "t_provider_start_ms",
+      "t_source_execution_ms",
+      "t_first_useful_fact_ms",
+      "t_completion_ms",
+    ]) {
+      if (!metricCols.some((c) => c.name === column)) {
+        db.exec(
+          `ALTER TABLE phone_turn_metrics ADD COLUMN ${column} INTEGER ` +
+            `CHECK(${column} IS NULL OR ${column} >= 0)`,
+        );
+      }
     }
   }
 

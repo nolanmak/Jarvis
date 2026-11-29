@@ -589,6 +589,71 @@ pub fn interrupted_error(provider: &str, signal: i32) -> anyhow::Error {
     anyhow::Error::new(ReasonerError::Interrupted { provider: provider.to_string(), signal })
 }
 
+/// #1788 — how long a failing call waits for the status that names a host
+/// stop. The supervisor that owns the CLI's descriptors outlives the CLI it
+/// reaps by a moment, and a turn that is already failing can afford that
+/// moment; a stop landing later than this is our own cleanup's by then.
+const HOST_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// #1788 — the host stop in a status our own cleanup reaped. Cleanup stops
+/// the group itself — a SIGTERM to the supervisor, escalated to SIGKILL if it
+/// does not acknowledge — so afterwards only a signal we never send still
+/// names a host stop: the supervisor forwards the CLI's own death as its
+/// `128 + n` exit code (#1779) while reporting our stop as `128 + SIGTERM`.
+fn stopped_through_cleanup(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    // The supervisor dying of SIGTERM or SIGKILL is read as our own, because
+    // cleanup escalates its SIGTERM to a SIGKILL of the supervisor itself
+    // when the receipt does not land in time. A host stop of the whole group
+    // reaches us the same way, so those two are indistinguishable here;
+    // attributing the ambiguous status to the stop we know we just sent keeps
+    // cleanup from reporting itself as a host stop. Cleanup sends nothing
+    // else, so a supervisor that died of another host stop still names it.
+    if matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)) {
+        return None;
+    }
+    interrupted_by_signal(status).filter(|signal| *signal != libc::SIGTERM)
+}
+
+/// #1788 — a host stop breaks the CLI's pipes, so the first thing to fail can
+/// be our own prompt write or a stdout read, long before any exit status is
+/// read. The broken pipe has already ended the call: wait for the status that
+/// names the stop before reporting a provider outage for a stopped host. The
+/// turn is lost either way, so a CLI still running is stopped here and the
+/// status cleanup reaps is read too — a host stop that raced our own.
+/// Any other pipe failure keeps the IO error it had.
+async fn pipe_io_failure(
+    provider: &str,
+    child: &mut tokio::process::Child,
+    group: crate::process_tree::ProcessGroup,
+    error: std::io::Error,
+) -> anyhow::Error {
+    let waited = tokio::time::timeout(HOST_STOP_WAIT, child.wait()).await.ok().and_then(Result::ok);
+    let stopped = match waited.as_ref() {
+        // Already reaped: this status is the whole story. A reaped status is
+        // cached, so stopping the group and waiting again cannot name a
+        // different stop than the one that is already in hand.
+        Some(status) => interrupted_by_signal(status),
+        // Still running past the wait, so no status names anything yet.
+        None => {
+            drop(group);
+            tokio::time::timeout(HOST_STOP_WAIT, child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .as_ref()
+                .and_then(stopped_through_cleanup)
+        }
+    };
+    match stopped {
+        Some(signal) => {
+            warn!("{provider} stopped by signal {signal}");
+            interrupted_error(provider, signal)
+        }
+        None => anyhow::Error::new(error),
+    }
+}
+
 /// Wrap an untyped `CallError::Other` in the matching [`ReasonerError`]
 /// classification (#656): a missing binary is `Local` (failing over from it
 /// is fine, latching is not); everything else — connection failures, non-zero
@@ -1041,7 +1106,15 @@ impl ClaudeCliReasoner {
             self.call_once(opts, user_message, capture, clean.clone()),
         )
         .await;
-        if !clean.load(std::sync::atomic::Ordering::SeqCst) {
+        // #1788 — a host stop takes the supervisor with the CLI (a deploy
+        // restart SIGKILLs the whole unit cgroup), so the cleanup receipt it
+        // would have published never lands. The signal already accounts for
+        // the missing receipt and stops the chain on its own, so keep it:
+        // reporting unverified cleanup instead hides the cause behind a
+        // reconciliation that cannot resolve anything.
+        let host_stopped = matches!(&outcome, Ok(Err(CallError::Other(error)))
+            if matches!(ReasonerError::find_in(error), Some(ReasonerError::Interrupted { .. })));
+        if !clean.load(std::sync::atomic::Ordering::SeqCst) && !host_stopped {
             return Err(CallError::Other(
                 ReasonerError::CleanupUncertain {
                     provider: "claude".into(),
@@ -1193,6 +1266,84 @@ fn select_final_text(blocks: &[String], result: Option<&str>, capture: TextCaptu
     }
 }
 
+/// Flags that set which tools a non-bridge Claude call loads.
+fn tool_scope_args(opts: &ReasonerOpts) -> Vec<String> {
+    // An empty auto-approval list is not the same as removing tools.
+    // Evidence selection and other text-only transforms execute reads
+    // through their coordinator, never through ambient CLI tools/MCP.
+    if crate::providers::classify(opts) == crate::providers::CapabilityClass::TextOnly {
+        return vec!["--tools".into(), "".into(), "--strict-mcp-config".into(),
+            "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(), "--disable-slash-commands".into()];
+    }
+    // #2287 — `--allowedTools` only grants permission; Claude Code still
+    // loads every built-in tool, plus the host's own skills, slash commands
+    // and settings, unless told otherwise (~15k tokens per call). Load just
+    // the built-ins the call may use: `Bash(augmentagent …)` needs `Bash`,
+    // `Read(//path/**)` needs `Read`. MCP tools come from `--mcp-config`, and
+    // explicit `--settings` (hooks, permission denies) still applies.
+    builtin_scope_args(opts.allowed_tools.iter())
+}
+
+/// `--tools` and the settings flags for a list of allowed tools.
+fn builtin_scope_args<'a>(allowed_tools: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut builtins: Vec<&str> = Vec::new();
+    for allowed in allowed_tools {
+        let name = allowed.split('(').next().unwrap_or_default().trim();
+        if !name.is_empty() && !name.starts_with("mcp__") && !builtins.contains(&name) {
+            builtins.push(name);
+        }
+    }
+    let mut args = vec!["--tools".into(), builtins.join(",")];
+    // The Skill tool serves skills from the host's settings sources.
+    if !builtins.contains(&"Skill") {
+        args.extend(["--setting-sources".into(), "".into(), "--disable-slash-commands".into()]);
+    }
+    args
+}
+
+/// #2332 — read grants for the images a prompt points at.
+///
+/// A channel shows the model an image with an `IMAGE: <path>` line. Claude
+/// opens that path with `Read`, so a call that was given no `Read` (the
+/// code-mode first draft, or a draft with no wiki) could never look at it.
+/// This grants `Read` on exactly those files and nothing else.
+///
+/// The prompt carries inbound text, so a sender could write an `IMAGE:` line
+/// of their own. Only files the daemon itself downloaded qualify: the name
+/// must start with `aa-img-`, the prefix every channel uses for them.
+fn image_read_grants(opts: &ReasonerOpts, user_message: &str) -> Vec<String> {
+    if opts.allowed_tools.iter().any(|tool| tool == "Read") {
+        return Vec::new();
+    }
+    crate::images::extract_image_markers(user_message)
+        .images
+        .into_iter()
+        .filter(|path| {
+            path.is_absolute()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("aa-img-"))
+        })
+        .map(|path| format!("Read(/{})", path.display()))
+        .collect()
+}
+
+/// `tool_scope_args` for a call that also holds image read grants.
+fn tool_scope_args_with_images(opts: &ReasonerOpts, grants: &[String]) -> Vec<String> {
+    if grants.is_empty() {
+        return tool_scope_args(opts);
+    }
+    if crate::providers::classify(opts) == crate::providers::CapabilityClass::TextOnly {
+        // Still no MCP servers, skills or host settings: only `Read`, and
+        // only on the granted files.
+        return vec!["--tools".into(), "Read".into(), "--strict-mcp-config".into(),
+            "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(),
+            "--setting-sources".into(), "".into(), "--disable-slash-commands".into()];
+    }
+    builtin_scope_args(opts.allowed_tools.iter().chain(grants))
+}
+
 impl ClaudeCliReasoner {
     /// Single-shot spawn-and-read. Pulled out of [`Reasoner::call`] so the
     /// outer wrapper can retry on a recoverable failure (corrupted
@@ -1249,14 +1400,12 @@ impl ClaudeCliReasoner {
             bridge.bridge.preflight_builds("claude",launch_audit.as_ref()).await?;
             args.extend(bridge.args());
         } else {
+            // A fresh review uses supplied evidence only and never reads files.
+            let image_grants = if fresh_review { Vec::new() } else { image_read_grants(opts, user_message) };
             args.push("--allowedTools".into());
-            args.push(opts.allowed_tools.join(" "));
-            // An empty auto-approval list is not the same as removing tools.
-            // Evidence selection and other text-only transforms execute reads
-            // through their coordinator, never through ambient CLI tools/MCP.
-            if !fresh_review && crate::providers::classify(opts) == crate::providers::CapabilityClass::TextOnly {
-                args.extend(["--tools".into(), "".into(), "--strict-mcp-config".into(),
-                    "--mcp-config".into(), r#"{"mcpServers":{}}"#.into(), "--disable-slash-commands".into()]);
+            args.push(opts.allowed_tools.iter().chain(&image_grants).cloned().collect::<Vec<_>>().join(" "));
+            if !fresh_review {
+                args.extend(tool_scope_args_with_images(opts, &image_grants));
             }
         }
 
@@ -1416,8 +1565,16 @@ impl ClaudeCliReasoner {
         if let Some(mut stdin) = child.stdin.take() {
             // #1626 — from the first byte on, the CLI may have the turn.
             if let Some(lease) = native_lease.as_ref() { lease.mark_submitting(); }
-            stdin.write_all(user_message.as_bytes()).await?;
-            stdin.shutdown().await?;
+            let submitted = async {
+                stdin.write_all(user_message.as_bytes()).await?;
+                stdin.shutdown().await
+            }
+            .await;
+            if let Err(error) = submitted {
+                return Err(CallError::Other(
+                    pipe_io_failure("claude", &mut child, process_group, error).await,
+                ));
+            }
             if let Some(lease) = native_lease.as_ref() { lease.observe_native_submission(); }
         }
 
@@ -1464,7 +1621,20 @@ impl ClaudeCliReasoner {
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
         crate::triage_capture::start(&audit_session,routed_model.as_ref().or(opts.model.as_ref()).map(String::as_str).unwrap_or(""),router.is_none());
 
-        while let Some(line) = lines.next_line().await? {
+        loop {
+            // #1788 — a host stop breaks the CLI's stdout mid line, so the
+            // read can fail before any exit status is waited for. The stop is
+            // what ended the call; only a stream that fails with the CLI
+            // still running is a stream fault.
+            let line = match lines.next_line().await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(CallError::Other(
+                        pipe_io_failure("claude", &mut child, process_group, error).await,
+                    ))
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -1502,8 +1672,18 @@ impl ClaudeCliReasoner {
                 // The supervisor owns detached descendants and publishes the
                 // same checked cleanup receipt used by watchdog/caller aborts.
                 // Do not turn a capacity refusal into another provider retry.
+                // #1788 — a host stop may have ended the CLI already, in
+                // which case the stop is what happened, not our refusal. The
+                // refused CLI is still stopped first, with no grace period to
+                // start another tool call in; the status that stop reaps is
+                // then read before the refusal is reported, since it still
+                // names a host stop our own SIGTERM cannot have caused.
                 drop(process_group);
-                let _=tokio::time::timeout(std::time::Duration::from_secs(4),child.wait()).await;
+                let reaped=tokio::time::timeout(HOST_STOP_WAIT,child.wait()).await.ok().and_then(Result::ok);
+                if let Some(signal) = reaped.as_ref().and_then(stopped_through_cleanup) {
+                    warn!("claude stopped by signal {signal}");
+                    return Err(CallError::Other(interrupted_error("claude", signal)));
+                }
                 pending_tool_uses.clear();
                 if let Some(logger)=&audit_logger {logger.drain_checked().await?;}
                 refused.fail("claude",audit_logger.as_ref())?;
@@ -1551,6 +1731,18 @@ impl ClaudeCliReasoner {
         }
 
         let status = child.wait().await?;
+        // #1788 — classify a host stop (deploy restart, OOM kill) from the
+        // status itself, before cleanup accounting or the audit drain can
+        // fail first and put their own error in its place: a call the host
+        // killed mid tool use fails both. Cleanup still happens — the
+        // supervisor reaps descendants as the group drops, and the unmatched
+        // intent tickets stay durable orphan evidence.
+        if let Some(signal) = interrupted_by_signal(&status) {
+            warn!("claude stopped by signal {signal}");
+            let _ = process_group.resource_outcome("claude", audit_logger.as_ref());
+            // #1774 — typed so the chain neither latches nor fails over.
+            return Err(CallError::Other(interrupted_error("claude", signal)));
+        }
         let resources = process_group.resource_outcome("claude", audit_logger.as_ref());
         drop(process_group);
         resources?;
@@ -1567,11 +1759,6 @@ impl ClaudeCliReasoner {
                 let _ = err.read_to_string(&mut stderr_buf).await;
             }
             warn!("claude exited {status:?}: {stderr_buf}");
-            // #1774 — a host kill (deploy restart) is not a provider
-            // failure: typed so the chain neither latches nor fails over.
-            if let Some(signal) = interrupted_by_signal(&status) {
-                return Err(CallError::Other(interrupted_error("claude", signal)));
-            }
             if is_cli_api_error(&final_text) {
                 // The request was refused, so the session itself is intact:
                 // release it rather than letting the dropped lease mark the
@@ -1961,7 +2148,7 @@ pub fn sanitize_claude_error(stderr: &str) -> String {
 /// wins, else `<repo_root>/data.db`. We always return an absolute path —
 /// `canonicalize` when the file exists, otherwise fall back to a manual
 /// absolute join so callers never inherit a relative path.
-fn resolve_db_path(repo_root: &std::path::Path) -> PathBuf {
+pub(crate) fn resolve_db_path(repo_root: &std::path::Path) -> PathBuf {
     let raw = std::env::var("AUGMENTAGENT_DB")
         .map(PathBuf::from)
         .unwrap_or_else(|_| repo_root.join("data.db"));
@@ -2123,6 +2310,7 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 ///   `calendar` list-events/create-event/rsvp/reschedule; `loop`; `loops`; `meetup events`;
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `imessage fetch-attachment`, `imessage compose`,
+///   `whatsapp compose`,
 ///   and read-only `imessage allowlist`) and
 ///   `aa-gh issue` create/list/view/comment.
 ///
@@ -2246,6 +2434,12 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // lets the agent explain a refusal instead of guessing.
     let bash_imessage_compose_abs = format!("Bash({} imessage compose *)", bin.display());
     let bash_imessage_compose_bare = "Bash(augmentagent imessage compose *)".to_string();
+    // #2829 — `whatsapp compose --to … --body … --post`: the same card-only
+    // verb for WhatsApp. Approve hands the owner the text to send; nothing is
+    // sent automatically. Deliberately NOT `whatsapp *` or `whatsapp-history
+    // *`: those hold owner-only policy (allow-outbound, contact-defaults).
+    let bash_whatsapp_compose_abs = format!("Bash({} whatsapp compose *)", bin.display());
+    let bash_whatsapp_compose_bare = "Bash(augmentagent whatsapp compose *)".to_string();
     let bash_imessage_allowlist_abs = format!("Bash({} imessage allowlist)", bin.display());
     let bash_imessage_allowlist_bare = "Bash(augmentagent imessage allowlist)".to_string();
     let bash_message_context_abs = format!("Bash({} messages context *)", bin.display());
@@ -2515,12 +2709,17 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             bash_imessage_fetch_bare,
             bash_imessage_compose_abs,
             bash_imessage_compose_bare,
+            bash_whatsapp_compose_abs,
+            bash_whatsapp_compose_bare,
             bash_message_context_abs,
             bash_message_context_bare,
             bash_message_context_attach_abs,
             bash_message_context_attach_bare,
             bash_imessage_allowlist_abs,
             bash_imessage_allowlist_bare,
+            // Owner-declared priority only: no configure, approve or sender tools.
+            format!("Bash({} imessage alerts priority *)",bin.display()),
+            "Bash(augmentagent imessage alerts priority *)".into(),
             bash_notes_fetch_abs,
             bash_notes_fetch_bare,
             format!("Bash({} issue create *)", aa_gh.display()),
@@ -3962,6 +4161,9 @@ mod tests {
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_REPO_DIR".into(),"/synthetic/imessage-bundle".into())));
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_SEND_ENABLED".into(),"1".into())));
         assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage compose *)".into()));
+        assert!(opts.allowed_tools.contains(&"Bash(augmentagent whatsapp compose *)".into()));
+        assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage alerts priority *)".into()));
+        assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage alerts *") || t.contains("imessage alerts configure")));
         assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage approve") || t.contains("imessage *")));
     }
 
@@ -5294,13 +5496,9 @@ mod failover_error_tests {
     /// Write an executable stub script the reasoner spawns instead of the
     /// real `claude` (same override the fault-injection rig uses, #666).
     fn stub_cli(dir: &tempfile::TempDir, name: &str, body: &str) -> String {
-        use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
         let path = dir.path().join(name);
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(f, "#!/usr/bin/env bash").unwrap();
-        f.write_all(body.as_bytes()).unwrap();
-        drop(f);
+        augmentagent_test_support::write_executable(&path, format!("#!/usr/bin/env bash\n{body}")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path.to_string_lossy().into_owned()
     }
@@ -5439,6 +5637,140 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"reviewed\"}
         }
         assert!(!argv.contains("--resume") && !argv.contains("builder-session") && !argv.contains("--add-dir"));
         assert_ne!(std::fs::read_to_string(cwd_path).unwrap().trim(), dir.path().to_str().unwrap());
+    }
+
+    /// Runs `opts` through a stub CLI and returns the argv it was spawned with.
+    async fn spawned_argv(opts: &ReasonerOpts) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let args_path = dir.path().join("argv.txt");
+        let bin = stub_cli(&dir, "fake-claude-argv", &format!(
+            "printf '%s\\0' \"$@\" > '{}'\ncat >/dev/null\n{RESULT_OK}\n", args_path.display()));
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        assert_eq!(reasoner.call(opts, "synthetic question").await.unwrap(), "ok");
+        let raw = std::fs::read_to_string(args_path).unwrap();
+        raw.strip_suffix('\0').unwrap_or(&raw).split('\0').map(str::to_owned).collect()
+    }
+
+    fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1)).map(String::as_str)
+    }
+
+    /// #2287 — `--allowedTools` only grants permission; without `--tools`
+    /// Claude Code still loads every built-in tool plus the host's own
+    /// skills, slash commands and settings (~15k tokens per ask). This one
+    /// checks the spawned argv end to end (needs Linux process tracking).
+    #[tokio::test]
+    async fn ask_opts_spawn_loads_only_the_builtin_tools_it_is_allowed() {
+        let repo = tempfile::tempdir().unwrap();
+        let wiki = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("data.db"), b"").unwrap();
+        let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let argv = spawned_argv(&opts).await;
+        let tools: Vec<&str> = flag_value(&argv, "--tools").expect("--tools passed").split(',').collect();
+        assert_eq!(tools, ["Read", "Grep", "Glob", "Write", "Edit", "WebSearch", "WebFetch", "Bash"]);
+        assert_eq!(flag_value(&argv, "--setting-sources"), Some(""));
+        assert!(argv.iter().any(|a| a == "--disable-slash-commands"), "{argv:?}");
+        // Permissions and MCP servers are unchanged: patterns stay in
+        // --allowedTools and the memory server still comes from --mcp-config.
+        let allowed = flag_value(&argv, "--allowedTools").unwrap();
+        assert!(allowed.contains("Bash(augmentagent finance status)") && allowed.contains("mcp__memory__memory_search"));
+        assert!(flag_value(&argv, "--mcp-config").unwrap().contains("\"memory\""));
+        assert!(flag_value(&argv, "--settings").is_some(), "per-call hook settings must still be passed");
+    }
+
+    #[test]
+    fn ask_opts_tool_scope_lists_exactly_its_builtins() {
+        let repo = tempfile::tempdir().unwrap();
+        let wiki = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("data.db"), b"").unwrap();
+        let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let argv = tool_scope_args(&opts);
+        assert_eq!(flag_value(&argv, "--tools"), Some("Read,Grep,Glob,Write,Edit,WebSearch,WebFetch,Bash"));
+        assert_eq!(flag_value(&argv, "--setting-sources"), Some(""));
+        assert!(argv.iter().any(|a| a == "--disable-slash-commands"), "{argv:?}");
+        // MCP servers still come from the settings split in call_once.
+        assert!(!argv.iter().any(|a| a == "--mcp-config"), "{argv:?}");
+    }
+
+    #[test]
+    fn tool_scope_names_builtins_from_permission_patterns_only() {
+        let mut opts = dummy_opts();
+        opts.allowed_tools = vec!["Read(//fixture/**)".into(), "Grep".into(), "Read".into(),
+            "Bash(git status*)".into(), "Bash(ls *)".into(), "mcp__fixture__search".into()];
+        let argv = tool_scope_args(&opts);
+        assert_eq!(argv, ["--tools", "Read,Grep,Bash", "--setting-sources", "", "--disable-slash-commands"]);
+
+        // A call granted only MCP tools gets no built-ins at all.
+        opts.allowed_tools = vec!["mcp__fixture__search".into()];
+        assert_eq!(flag_value(&tool_scope_args(&opts), "--tools"), Some(""));
+
+        // The Skill tool needs the host's skills, so it keeps them loaded.
+        opts.allowed_tools = vec!["Read".into(), "Skill".into()];
+        assert_eq!(tool_scope_args(&opts), ["--tools", "Read,Skill"]);
+
+        // Text-only calls keep their existing argv.
+        opts.allowed_tools.clear();
+        assert_eq!(tool_scope_args(&opts), ["--tools", "", "--strict-mcp-config", "--mcp-config",
+            r#"{"mcpServers":{}}"#, "--disable-slash-commands"]);
+    }
+
+    /// #2332 — a call with no `Read` can still open the images its prompt
+    /// points at, and nothing else.
+    #[test]
+    fn image_markers_grant_read_on_daemon_downloaded_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("aa-img-77-0.png");
+        std::fs::write(&image, b"\x89PNG fixture").unwrap();
+        let other = dir.path().join("family-photo.png");
+        std::fs::write(&other, b"\x89PNG fixture").unwrap();
+        let prompt = format!(
+            "What is this?\nIMAGE: {}\nIMAGE: {}\nIMAGE: aa-img-relative.png",
+            image.display(),
+            other.display()
+        );
+        let mut opts = ReasonerOpts::pinned(crate::providers::ModelTier::Quality, "draft");
+        let grants = image_read_grants(&opts, &prompt);
+        // Only the file with the daemon's own prefix; a path a sender typed is ignored.
+        assert_eq!(grants, [format!("Read(/{})", image.display())]);
+        assert_eq!(
+            tool_scope_args_with_images(&opts, &grants),
+            ["--tools", "Read", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#,
+                "--setting-sources", "", "--disable-slash-commands"]
+        );
+        // No images: the text-only argv is unchanged.
+        assert!(image_read_grants(&opts, "no pictures here").is_empty());
+        assert_eq!(tool_scope_args_with_images(&opts, &[]), tool_scope_args(&opts));
+        // A preset with other tools just gains Read.
+        opts.allowed_tools = vec!["Grep".into()];
+        assert_eq!(flag_value(&tool_scope_args_with_images(&opts, &grants), "--tools"), Some("Grep,Read"));
+        // A preset that already reads files needs no grant.
+        opts.allowed_tools = vec!["Read".into()];
+        assert!(image_read_grants(&opts, &prompt).is_empty());
+    }
+
+    /// Every built-in a preset is allowed to use stays loaded.
+    #[test]
+    fn tool_scope_keeps_each_preset_builtin() {
+        let wiki = tempfile::tempdir().unwrap();
+        for (name, opts) in [
+            ("triage", triage_opts(Some(wiki.path().to_path_buf()))),
+            ("draft", draft_opts("stub".into(), Some(wiki.path().to_path_buf()))),
+            ("digest", digest_opts(Some(wiki.path().to_path_buf()))),
+            ("wiki_migrate", wiki_migrate_opts("stub".into(), wiki.path().to_path_buf())),
+            ("lint", lint_opts("stub".into(), wiki.path().to_path_buf())),
+            ("ingest", ingest_opts("stub".into(), wiki.path().to_path_buf())),
+            ("resume", resume_opts(wiki.path().to_path_buf())),
+        ] {
+            assert!(!opts.allowed_tools.is_empty(), "{name}");
+            let argv = tool_scope_args(&opts);
+            let tools: Vec<&str> = flag_value(&argv, "--tools").unwrap().split(',').filter(|t| !t.is_empty()).collect();
+            for allowed in &opts.allowed_tools {
+                let builtin = allowed.split('(').next().unwrap();
+                if !builtin.starts_with("mcp__") {
+                    assert!(tools.contains(&builtin), "{name}: {builtin} missing from {tools:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -5717,6 +6049,232 @@ exit 1
         let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
         let err = reasoner.call(&dummy_opts(), "x").await.unwrap_err();
         assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::Unavailable { .. })), "{err:#}");
+    }
+
+    /// #1788 — one host stop, asserted the way the fallback chain reads it:
+    /// typed, named, and never a provider failure worth latching.
+    fn assert_host_stop(err: &anyhow::Error) {
+        let typed = ReasonerError::find_in(err).expect("typed for the fallback chain");
+        assert!(
+            matches!(typed, ReasonerError::Interrupted { provider, signal: 9 } if provider == "claude"),
+            "{err:#}"
+        );
+        assert!(!typed.is_provider_side(), "a host stop never latches claude");
+    }
+
+    /// #1788 — the reported case verbatim: the CLI is SIGKILLed (a deploy
+    /// restart's cgroup kill, the OOM killer) and the call reaches the chain
+    /// as a host stop, not as a provider outage. #1779 already pinned the
+    /// classification for this stub; what is asserted here on top of it is
+    /// the half the title names — the stop must not latch claude.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_not_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-sigkilled", "cat >/dev/null\nkill -KILL $$\n");
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        assert_host_stop(&reasoner.call(&dummy_opts(), "x").await.unwrap_err());
+    }
+
+    /// #1788 — the deploy restart's cgroup kill takes the supervisor with the
+    /// CLI, so the cleanup receipt it would have published never lands. The
+    /// signal already accounts for the missing receipt and stops the chain by
+    /// itself: the call must reach the chain as the host stop it was, not as
+    /// unverified cleanup, which names a reconciliation nothing can perform.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_when_its_supervisor_dies_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-cgroup-killed", "cat >/dev/null\nkill -KILL $PPID\n");
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        assert_host_stop(&reasoner.call(&dummy_opts(), "x").await.unwrap_err());
+    }
+
+    /// #1788 — both halves of that rule on the unreceipted path. A host stop
+    /// the supervisor cannot trap keeps its own signal, and a supervisor that
+    /// died of anything else still reports unverified cleanup: only the stop
+    /// we can name accounts for the receipt that never arrived.
+    #[tokio::test]
+    async fn an_unreceipted_cleanup_keeps_a_host_stop_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let call = |name: &'static str, signal: &'static str| {
+            let bin = stub_cli(&dir, name, &format!("cat >/dev/null\nkill -{signal} $PPID\n"));
+            async move {
+                ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) }
+                    .call(&dummy_opts(), "x").await.unwrap_err()
+            }
+        };
+        let hungup = call("fake-claude-cgroup-hungup", "HUP").await;
+        assert!(
+            matches!(ReasonerError::find_in(&hungup), Some(ReasonerError::Interrupted { signal: 1, .. })),
+            "{hungup:#}"
+        );
+        // A crashed supervisor (SIGSEGV) is not a host stop, so nothing
+        // explains the missing receipt: the chain must still stop for
+        // reconciliation rather than blame a restart that never happened.
+        let crashed = call("fake-claude-supervisor-crashed", "SEGV").await;
+        assert!(
+            matches!(ReasonerError::find_in(&crashed), Some(ReasonerError::CleanupUncertain { .. })),
+            "{crashed:#}"
+        );
+    }
+
+    /// #1788 — cleanup stops the group itself, so afterwards only a signal we
+    /// never send still names a host stop: the supervisor forwards the CLI's
+    /// own SIGKILL as `128 + 9`, reports our SIGTERM as `128 + 15`, and dies
+    /// of the signal itself when our cleanup has to escalate.
+    #[tokio::test]
+    async fn only_a_signal_we_never_send_is_a_host_stop_after_cleanup() {
+        async fn status(script: &str) -> std::process::ExitStatus {
+            tokio::process::Command::new("bash").arg("-c").arg(script).status().await.unwrap()
+        }
+        assert_eq!(stopped_through_cleanup(&status("exit 137").await), Some(9));
+        assert_eq!(stopped_through_cleanup(&status("exit 143").await), None);
+        assert_eq!(stopped_through_cleanup(&status("kill -KILL $$").await), None);
+        assert_eq!(stopped_through_cleanup(&status("exit 1").await), None);
+        // Cleanup sends SIGTERM and escalates to SIGKILL; it never sends
+        // SIGHUP or SIGINT, so a supervisor that died of one names a host
+        // stop as surely as a forwarded `128 + n` exit code does.
+        assert_eq!(stopped_through_cleanup(&status("exit 129").await), Some(1));
+        assert_eq!(stopped_through_cleanup(&status("exit 130").await), Some(2));
+        assert_eq!(stopped_through_cleanup(&status("kill -HUP $$").await), Some(1));
+        assert_eq!(stopped_through_cleanup(&status("kill -INT $$").await), Some(2));
+        assert_eq!(stopped_through_cleanup(&status("kill -SEGV $$").await), None);
+    }
+
+    /// #1788 — the CLI is SIGKILLed mid tool call, so its unmatched intent
+    /// ticket makes the post-exit audit drain fail too. The host stop is
+    /// what happened: observe it before the drain failure can take its
+    /// place and be classified as a provider outage.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_even_when_the_audit_drain_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let use_event = serde_json::json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"killed-mid-call","name":"Bash","input":{"command":"true"}}]}});
+        let bin = stub_cli(&dir, "fake-claude-killed-mid-tool",
+            &format!("cat >/dev/null\nprintf '%s\\n' '{use_event}'\nkill -KILL $$\n"));
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let logger = Arc::new(AuditLogger::protected(
+            dir.path().join("logs/audit.jsonl"),
+            dir.path().join("anchors/anchor.json"),
+            &[],
+        ).unwrap());
+        let mut opts = dummy_opts();
+        opts.audit_logger = Some(logger.clone());
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        assert_host_stop(&reasoner.call(&opts, "x").await.unwrap_err());
+        assert!(logger.protected_health().is_err(), "the dropped intent ticket must stay evidence");
+    }
+
+    /// #1788 — the CLI is SIGKILLed before it reads the prompt, so the first
+    /// thing that fails is our own stdin write (EPIPE), not the wait. The
+    /// host stop still ended the call: it must not reach the chain as a bare
+    /// IO error, which classifies as a provider outage.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_when_the_prompt_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-killed-before-reading", "kill -KILL $$\n");
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        // Larger than the pipe buffer, so the write cannot finish into a
+        // reader that died without ever reading.
+        let prompt = "x".repeat(512 * 1024);
+        assert_host_stop(&reasoner.call(&dummy_opts(), &prompt).await.unwrap_err());
+    }
+
+    /// #1788 — the stream read fails before any exit status is waited for.
+    /// The host stop still ended the call, whether it lands with the failed
+    /// read or only a while after it, so a bare IO error must not reach the
+    /// chain, where the classifier reads it as a provider outage.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_when_the_stream_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            // Invalid UTF-8 fails the line reader where a truncated stream
+            // would merely end it.
+            ("fake-claude-killed-mid-line", "cat >/dev/null\nprintf '\\377\\n'\nkill -KILL $$\n"),
+            // The stop lands well after the read failed: the status naming it
+            // exists only once it is waited for.
+            ("fake-claude-killed-after-mid-line", "cat >/dev/null\nprintf '\\377\\n'\nsleep 0.7\nkill -KILL $$\n"),
+        ] {
+            let bin = stub_cli(&dir, name, script);
+            let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+            let err = reasoner.call(&dummy_opts(), "x").await.unwrap_err();
+            assert_host_stop(&err);
+        }
+    }
+
+    /// #1788 — the other half of the stream rule: a pipe failure the host did
+    /// not cause keeps the IO error it had. Classifying every stream fault as
+    /// a host stop would hide real provider trouble from the chain, which has
+    /// to keep treating a broken CLI as a provider outage.
+    #[tokio::test]
+    async fn a_stream_fault_without_a_host_stop_stays_a_provider_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-bad-byte", "cat >/dev/null\nprintf '\\377\\n'\nexit 1\n");
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = reasoner.call(&dummy_opts(), "x").await.unwrap_err();
+        assert!(
+            matches!(ReasonerError::find_in(&err), Some(ReasonerError::Unavailable { .. })),
+            "{err:#}"
+        );
+    }
+
+    /// #1788 — a readiness refusal and a host stop land together: the CLI is
+    /// SIGKILLed before it terminates the refused tool result, so the daemon
+    /// reads that line only once the supervisor has reaped the CLI and
+    /// reported its death. The stop is what ended the call — reporting the
+    /// refusal instead would blame our own capacity for a killed host, and
+    /// the refusal itself stays covered by
+    /// `protected_claude_yields_on_first_build_readiness_refusal_preserving_edits`.
+    #[tokio::test]
+    async fn a_sigkilled_claude_is_interrupted_rather_than_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let use_event = serde_json::json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"blocked-build","name":"mcp__jarvis__Bash","input":{"command":"cargo test"}}]}});
+        let result_event = serde_json::json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":"blocked-build","is_error":true,
+            "content":"JARVIS_READINESS:build_scratch_space SYNTHETIC_DIAGNOSTIC"}]}});
+        let bin = stub_cli(&dir, "fake-claude-refused-then-killed",
+            &format!("cat >/dev/null\nprintf '%s\\n' '{use_event}'\nprintf '%s' '{result_event}'\nkill -KILL $$\n"));
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let logger = Arc::new(AuditLogger::protected(
+            dir.path().join("logs/audit.jsonl"),
+            dir.path().join("anchors/anchor.json"),
+            &[],
+        ).unwrap());
+        let mut opts = dummy_opts();
+        opts.audit_logger = Some(logger);
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        assert_host_stop(&reasoner.call(&opts, "x").await.unwrap_err());
+    }
+
+    /// #1788 — the reported case through the chain the daemon actually calls:
+    /// a SIGKILLed CLI must neither latch claude (the cooldown file outlives
+    /// this daemon process) nor fail over into the dying unit.
+    #[tokio::test]
+    async fn a_sigkilled_claude_neither_latches_nor_fails_over() {
+        struct Counted(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl Reasoner for Counted {
+            async fn call(&self, _: &ReasonerOpts, _: &str) -> anyhow::Result<String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok("must not run inside a dying unit".into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-sigkilled-chain", "cat >/dev/null\nkill -KILL $$\n");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let latch = crate::cooldown::CooldownLatch::at(dir.path().join("cooldowns.json"));
+        let chain = crate::fallback::FallbackReasoner::for_tests(
+            vec![
+                (crate::providers::ProviderKind::Claude,
+                    Arc::new(ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) }) as Arc<dyn Reasoner>),
+                (crate::providers::ProviderKind::Codex,
+                    Arc::new(Counted(calls.clone())) as Arc<dyn Reasoner>),
+            ],
+            latch.clone(),
+        );
+        assert_host_stop(&chain.call(&dummy_opts(), "triage this").await.unwrap_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "a host stop must not fail over");
+        assert!(latch.latched_until("claude").is_none(), "a host stop must not latch claude");
     }
 
     /// A permit must go back on every exit path: non-zero exit, and the
