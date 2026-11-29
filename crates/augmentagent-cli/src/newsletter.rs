@@ -274,6 +274,16 @@ pub fn trusted_request_id(value: &str) -> bool {
             return true;
         }
     }
+    // #2777 — a Jarvis Dashboard turn: `web:<thread_id>:<turn_id>`.
+    if let Some(rest) = value.strip_prefix("web:") {
+        let mut parts = rest.split(':');
+        let valid = |part: Option<&str>| {
+            part.is_some_and(|p| {
+                !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+        };
+        return valid(parts.next()) && valid(parts.next()) && parts.next().is_none();
+    }
     // #1288 — a Slack owner turn: `slack:<team>:<channel>:<ts>` (Slack IDs
     // are alphanumeric, a ts is digits and one dot).
     if let Some(rest) = value.strip_prefix("slack:") {
@@ -399,24 +409,31 @@ fn browser_task_body(raw: &str, scroll: u8) -> Result<Value> {
 }
 
 fn token_file(path: &std::path::Path) -> Result<String> {
+    private_token_file(path, "NewsletterBuddy")
+}
+
+/// One token from an owner-owned, mode 0600, regular file opened without
+/// following symlinks. `label` names the integration in errors, which never
+/// quote the file's contents.
+pub(crate) fn private_token_file(path: &std::path::Path, label: &str) -> Result<String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
-        .context("NewsletterBuddy credential file cannot be opened")?;
-    let metadata = file.metadata().context("NewsletterBuddy credential file metadata unavailable")?;
+        .with_context(|| format!("{label} credential file cannot be opened"))?;
+    let metadata = file.metadata().with_context(|| format!("{label} credential file metadata unavailable"))?;
     if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o777 != 0o600 || metadata.len() > 4096 {
-        bail!("NewsletterBuddy credential file must be owner-owned, regular, mode 0600 and at most 4096 bytes");
+        bail!("{label} credential file must be owner-owned, regular, mode 0600 and at most 4096 bytes");
     }
     let mut bytes = Vec::new();
     (&mut file).take(4097).read_to_end(&mut bytes)
-        .context("NewsletterBuddy credential file cannot be read")?;
-    if bytes.len() > 4096 { bail!("NewsletterBuddy credential file exceeds 4096 bytes"); }
+        .with_context(|| format!("{label} credential file cannot be read"))?;
+    if bytes.len() > 4096 { bail!("{label} credential file exceeds 4096 bytes"); }
     if bytes.last() == Some(&b'\n') { bytes.pop(); }
     if bytes.is_empty() || bytes.iter().any(|b| !b.is_ascii_graphic()) {
-        bail!("NewsletterBuddy credential file must contain one nonempty token");
+        bail!("{label} credential file must contain one nonempty token");
     }
-    Ok(String::from_utf8(bytes).context("NewsletterBuddy credential file must be ASCII")?)
+    String::from_utf8(bytes).with_context(|| format!("{label} credential file must be ASCII"))
 }
 
 struct Api {
@@ -1123,6 +1140,10 @@ mod tests {
         assert!(!trusted_request_id("123:456; evil"));
         assert!(!trusted_request_id("loop:"));
         assert!(!trusted_request_id("person:123"));
+        assert!(trusted_request_id("web:0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b:turn-1"));
+        for bad in ["web:", "web:thread", "web:a:b:c", "web:a b:c", "web:a:"] {
+            assert!(!trusted_request_id(bad), "{bad}");
+        }
     }
 
     // #1288 — a Slack owner turn's audit ID (`slack:<team>:<event>`) is a
