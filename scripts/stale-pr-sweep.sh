@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One run of the stale PR sweep (docs/autoship/stale-pr-sweep.md). Started
-# hourly by augmentagent-stale-prs.timer; safe to run by hand, e.g.
+# every 10 minutes by augmentagent-stale-prs.timer; safe to run by hand, e.g.
 #   ./scripts/stale-pr-sweep.sh --dry-run true
 #   ./scripts/stale-pr-sweep.sh --pr 123
 set -euo pipefail
