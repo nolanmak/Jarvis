@@ -56,7 +56,10 @@ pub use broker::{DiscordApprovalBroker, DiscordConfig};
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
-pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
+pub use journal_cmd::{
+    execute as execute_journal_command, parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED,
+    JOURNAL_USAGE,
+};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
 // re-exported for the channel/test surface.

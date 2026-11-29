@@ -50,6 +50,43 @@ pub fn parse_journal_command(text: &str) -> Option<JournalCmd> {
     })
 }
 
+/// `!journal done` with no readable conversation to compose from.
+pub const JOURNAL_NO_HISTORY: &str = "I couldn't read any recent conversation to compose from — \
+     write the entry directly with `!journal <text>`.";
+
+/// #2874 — run a parsed `!journal` command and return the reply. Shared by
+/// Discord and Jarvis Dashboard threads; each passes `ops` (`None` when
+/// write-back is not configured) and how to read its own recent
+/// conversation, which is read only for `done`.
+pub async fn execute<F, Fut>(
+    ops: Option<&dyn crate::JournalOps>,
+    cmd: JournalCmd,
+    history: F,
+) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    match (ops, cmd) {
+        (_, JournalCmd::Usage) => JOURNAL_USAGE.to_string(),
+        (None, _) => JOURNAL_NOT_CONFIGURED.to_string(),
+        (Some(ops), JournalCmd::Text(text)) => ops
+            .save_text(None, &text)
+            .await
+            .unwrap_or_else(|user_facing_err| user_facing_err),
+        (Some(ops), JournalCmd::Done { title }) => {
+            let history = history().await;
+            if history.trim().is_empty() {
+                JOURNAL_NO_HISTORY.to_string()
+            } else {
+                ops.compose_and_save(&history, title)
+                    .await
+                    .unwrap_or_else(|user_facing_err| user_facing_err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

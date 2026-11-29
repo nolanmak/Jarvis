@@ -128,6 +128,16 @@ impl WebTurnRunner {
         if let Some(reply) = self.handler.web_owner_command(thread_id, turn_id, text).await {
             return self.answer_command(turn_id, &reply);
         }
+        // A yolo thread's turns go only to the unfiltered model. An
+        // unreadable binding runs nothing rather than a normal turn.
+        match self.store.web_is_yolo_thread(thread_id) {
+            Ok(false) => {}
+            Ok(true) => return self.run_yolo(thread_id, turn_id, text, token).await,
+            Err(error) => {
+                let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                return self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+            }
+        }
         let turn = web_turn_ref(thread_id, turn_id);
         let request = SurfaceTurnRequest {
             turn: &turn,
@@ -180,6 +190,40 @@ impl WebTurnRunner {
             }
         };
         self.end(turn_id, end);
+    }
+
+    /// #2874 — a turn in a yolo thread, as a Discord yolo thread runs one:
+    /// the yolo flag set, only this thread's history, no native session and
+    /// no owner history. Every reply carries the yolo tag.
+    async fn run_yolo(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
+        let answer = async {
+            let history = self.store.web_fallback_history(thread_id, turn_id)?;
+            let _permit = self.permits.acquire().await?;
+            if !self.store.web_start_turn(turn_id)? {
+                return anyhow::Ok(None);
+            }
+            let ctx = web_audit_ctx(thread_id, turn_id);
+            let turn = augmentagent_approval_discord::interaction::yolo_turn(
+                true,
+                in_web_turn(thread_id, self.handler.answer_turn(&ctx, &history, text)),
+            );
+            tokio::select! {
+                _ = token.cancelled() => Ok(None),
+                answer = turn => answer.map(Some),
+            }
+        };
+        match answer.await {
+            Ok(Some(reply)) => {
+                let reply = format!("{}\n{reply}", self.handler.yolo_tag());
+                self.end(turn_id, WebTurnEnd::Done(&reply));
+            }
+            Ok(None) => self.end(turn_id, WebTurnEnd::Cancelled),
+            Err(error) => {
+                tracing::warn!(turn_id, error = %format!("{error:#}"), "web yolo turn failed");
+                let text: String = format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect();
+                self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::ProviderError, &text));
+            }
+        }
     }
 
     /// Record a command reply as the turn's answer. A turn cancelled while

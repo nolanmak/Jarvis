@@ -8,7 +8,16 @@
 //! what Discord's owner allowlist guard stands for.
 
 use augmentagent_approval_discord::owner_commands::OWNER_COMMANDS;
+use augmentagent_approval_discord::{JournalCmd, JournalOps};
 use augmentagent_store::web_chat::web_conversation;
+use augmentagent_store::Store;
+
+/// `!autoship` in a web thread. Autoship admission and every control are
+/// bound to the owner's verified private Discord DM (the same guard that
+/// keeps it out of guild channels), so a web thread changes nothing.
+pub(crate) const AUTOSHIP_DM_ONLY: &str = "Autoship runs only in your private Discord DM with \
+     Jarvis: its workflows are bound to that DM. Send the `!autoship` command there. Nothing was \
+     queued or changed.";
 
 /// The commands a web thread answers: what to type, and the shared owner
 /// command registry entry that describes it.
@@ -16,6 +25,8 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
     ("/model [list | status | set <claude|codex|qwen|glm> [scope:default] | reset [scope:default]]", "model"),
     ("/search [status | list | provider <id|auto> [scope:default] | fetch <id|auto> [scope:default] | reset [scope:default]]", "search"),
     ("!loops [stop <PID> [--force] | stop --all]", "processes"),
+    ("!journal [<text> | done [title]]", "journal"),
+    ("/yolo [status]", "yolo"),
     ("help", "help"),
 ];
 
@@ -24,31 +35,117 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
 pub(crate) async fn run(
     querier: &crate::WikiQuerier,
     thread_id: &str,
-    _turn_id: &str,
+    turn_id: &str,
     text: &str,
 ) -> Option<String> {
     let text = text.trim();
     let scope = format!("web:{thread_id}");
+    let first = text.split_whitespace().next();
+    let Some(store) = querier.conversation_store.as_deref() else {
+        return None;
+    };
+    // #2219 — a yolo thread runs only `/yolo`, `/search` and yolo turns.
+    let yolo_thread = match store.web_is_yolo_thread(thread_id) {
+        Ok(yolo_thread) => yolo_thread,
+        Err(error) => return Some(format!("Thread lookup failed ({error}); nothing was run.")),
+    };
+    if first == Some("/yolo") {
+        return yolo(store, thread_id, text, &crate::yolo_turn::facts());
+    }
+    if yolo_thread && first == Some("/search") {
+        return search(text, &scope);
+    }
+    if yolo_thread {
+        return first
+            .is_some_and(|first| first.starts_with('/') || first.starts_with('!'))
+            .then(|| augmentagent_approval_discord::owner_text::NOT_IN_YOLO_THREAD.to_string());
+    }
     if is_help(text) {
         return Some(help());
     }
-    if matches!(text.split_whitespace().next(), Some("/model" | "model")) {
+    if matches!(first, Some("/model" | "model")) {
         return model(querier, thread_id, &scope, text);
     }
-    let (availability, _) =
-        crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
-    if let Some(reply) = crate::web::command::run(
-        text,
-        &scope,
-        &crate::web::pins::PinStore::new(crate::web::pins::config_path()),
-        &availability,
-    ) {
+    if let Some(reply) = search(text, &scope) {
         return Some(reply);
     }
     if text == "!loops" || text.starts_with("!loops ") {
         return Some(augmentagent_approval_discord::handle_process_command(text, true).await);
     }
+    if let Some(cmd) = augmentagent_approval_discord::parse_journal_command(text) {
+        let ops = match cmd {
+            JournalCmd::Usage => None,
+            _ => crate::journal_ops_for_wiki(Some(querier.wiki_root.clone()), &querier.reasoner).await,
+        };
+        return Some(journal(ops.as_deref(), Some(store), thread_id, turn_id, cmd).await);
+    }
+    if augmentagent_approval_discord::autoship::recognizes(text) {
+        return Some(AUTOSHIP_DM_ONLY.to_string());
+    }
     None
+}
+
+/// `/search` for the thread scope.
+fn search(text: &str, scope: &str) -> Option<String> {
+    let (availability, _) =
+        crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
+    crate::web::command::run(
+        text,
+        scope,
+        &crate::web::pins::PinStore::new(crate::web::pins::config_path()),
+        &availability,
+    )
+}
+
+/// `/yolo` typed in web thread `thread_id`, decided by the same function as
+/// on Discord. Every web thread can open one (it is the dashboard's query
+/// channel); the new thread is linked from the reply.
+pub(crate) fn yolo(
+    store: &Store,
+    thread_id: &str,
+    text: &str,
+    facts: &crate::yolo_command::Facts,
+) -> Option<String> {
+    use augmentagent_approval_discord::owner_text::{OwnerCommandCtx, OwnerCommandOutcome};
+    use augmentagent_store::yolo_threads::ThreadMark;
+    let mark = match store.web_is_yolo_thread(thread_id) {
+        Ok(true) => ThreadMark::Yes,
+        Ok(false) => ThreadMark::No,
+        Err(_) => ThreadMark::Unknown,
+    };
+    let cx = OwnerCommandCtx {
+        guild_id: None,
+        channel_id: 0,
+        message_id: 0,
+        is_dm: false,
+        is_query_channel: true,
+        query_channel_id: None,
+    };
+    Some(match crate::yolo_command::run(text, &cx, mark, facts)? {
+        OwnerCommandOutcome::Reply(reply) => reply,
+        OwnerCommandOutcome::OpenYoloThread { intro } => match store.web_create_yolo_thread() {
+            Ok(thread) => format!("Opened a yolo thread: [{}](/?thread={})\n{intro}", thread.title, thread.id),
+            Err(error) => format!("Yolo thread not opened: {error}"),
+        },
+        _ => return None,
+    })
+}
+
+/// `!journal` for turn `turn_id`: `done` composes from the thread's own
+/// messages before this turn.
+pub(crate) async fn journal(
+    ops: Option<&dyn JournalOps>,
+    store: Option<&Store>,
+    thread_id: &str,
+    turn_id: &str,
+    cmd: JournalCmd,
+) -> String {
+    augmentagent_approval_discord::execute_journal_command(ops, cmd, || async move {
+        store
+            .and_then(|store| store.web_fallback_history(thread_id, turn_id).ok())
+            .unwrap_or_default()
+    })
+    .await
 }
 
 fn is_help(text: &str) -> bool {

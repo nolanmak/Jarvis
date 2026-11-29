@@ -16,6 +16,8 @@ const FENCE_CLOSE = /^```\s*$/;
 const UNORDERED_ITEM = /^\s*[-*+]\s+(.*)$/;
 const ORDERED_ITEM = /^\s*\d+[.)]\s+(.*)$/;
 const SAFE_URL = /^https?:\/\/\S+$/i;
+/** A Jarvis Dashboard thread (#2874 `/yolo`): opens in place. */
+const THREAD_URL = /^\/\?thread=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Placeholder delimiter; stripped from input so it cannot be forged.
 const MARK = '\u0000';
 
@@ -99,7 +101,9 @@ function renderInline(escaped: string): string {
       .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) =>
         SAFE_URL.test(url)
           ? hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(label)}</a>`)
-          : match,
+          : THREAD_URL.test(url)
+            ? hold(`<a href="${url}">${emphasis(label)}</a>`)
+            : match,
       ),
   );
   // A link label may hold a code-span token, so restore until none remain.
