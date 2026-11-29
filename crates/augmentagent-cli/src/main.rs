@@ -29,6 +29,10 @@ mod phone_attention;
 mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
+// Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_surface;
+mod web_surface_transport;
+mod web_turn_runner;
 mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
@@ -45,6 +49,10 @@ mod discord_phone_session_tests;
 mod whatsapp_phone_session_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
+#[cfg(test)]
+mod web_turn_runner_tests;
+#[cfg(test)]
+mod web_surface_action_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -82,7 +90,7 @@ use augmentagent_channel_email::sigextract::{
     SignatureExtractor,
 };
 use augmentagent_channel_email::{
-    GmailChannel, GmailChannelConfig, OutboundObserver,
+    ComposeQueueConfig, GmailChannel, GmailChannelConfig, OutboundObserver,
 };
 use augmentagent_channel_linkedin::{
     build_normshares_body, default_auth_path, is_linkedin_email, ConnectionRequestEngagement,
@@ -120,6 +128,7 @@ mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
 mod imessage_compose;
+mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
@@ -254,6 +263,16 @@ enum Cmd {
     },
     /// List active gmail accounts from the shared db.
     AccountsList,
+    /// Finish stale pull requests: bring each up to date, fix conflicts and
+    /// failing checks, and merge on green checks plus a reviewer LGTM.
+    StalePrSweep {
+        /// Log what would be done without changing anything.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        dry_run: bool,
+        /// Work only this pull request, whether or not it is stale.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
     /// Run opted-in auto-ship independently of the serving daemon.
     AutoPrWorker {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -797,7 +816,7 @@ enum Cmd {
     #[command(hide = true)]
     ModelTool {
         #[arg(long)]
-        channel: u64,
+        channel: String,
         #[arg(long)]
         readiness: String,
     },
@@ -1544,6 +1563,10 @@ enum WhatsappOp {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// #2829 — start a new WhatsApp message to a person (`me`, a wiki name,
+    /// or a number) as an approval card. Nothing is sent automatically:
+    /// Approve hands you the text and a WhatsApp link to send it.
+    Compose(whatsapp_compose::ComposeArgs),
 }
 
 #[derive(Subcommand)]
@@ -3081,7 +3104,7 @@ enum WikiOp {
     ///
     /// - Conversation and memory recall through the memory MCP server (search and read only, no memory writes).
     ///
-    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
+    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card), `whatsapp compose` (a WhatsApp message, as an approval card that hands you the text to send) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
     ///
     /// Some of these act outside the wiki: sending email, filing or commenting on GitHub issues, and changing or stopping loops. Calendar events, social DMs and comments, and iMessage texts are raised as Discord approval cards and happen only when approved.
     Ask {
@@ -3253,7 +3276,7 @@ async fn main() -> Result<()> {
         let pacing = linkedin_archive::pacing(page_delay_secs, hourly_requests, daily_requests);
         return linkedin_archive::dry_run(category.as_deref(), max_pages, refresh, pacing).await;
     }
-    if let Cmd::ModelTool { channel, ref readiness } = cli.cmd {
+    if let Cmd::ModelTool { ref channel, ref readiness } = cli.cmd {
         return model_tool::serve(channel, readiness);
     }
     if let Cmd::WebTool { ref conversation, ref tools, ref unfiltered } = cli.cmd {
@@ -3318,6 +3341,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Autopr { op: AutoprOp::Status { ref workflow, json } } = cli.cmd {
         std::process::exit(autoship_commands::run_status(workflow, json));
+    }
+    if let Cmd::StalePrSweep { dry_run, pr } = cli.cmd {
+        return self_improve::stale_pr_sweep(&std::env::current_dir()?, dry_run, pr).await;
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
@@ -4090,6 +4116,20 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // Jarvis Dashboard socket: restart sweep, then listen.
+            if !dry_run {
+                let web_store = store.clone();
+                if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
+                    Arc::new(wiki_querier(build_reasoner(), wiki,
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), web_store, false))
+                        as Arc<dyn QueryHandler>
+                }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
+                    "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
+                    as Arc<dyn ApprovalActionHandler>), shutdown.clone()) {
+                    tasks.push(worker);
+                }
+            }
+
             if let (Some(endpoint), Some(wiki), Some(socket)) = (
                 phone.as_ref(), cli.wiki_dir.as_ref(), std::env::var_os("AUGMENTAGENT_PHONE_LOCAL_SOCKET"),
             ) {
@@ -4135,6 +4175,13 @@ async fn main() -> Result<()> {
             // #1412 — drop action bodies that only repeat the stored email,
             // shortly after start and hourly, in small batches.
             tasks.push(tokio::spawn(db_compact::run_loop(Arc::clone(&store), shutdown.clone())));
+
+            // #2188 — finish Hosted Link sessions and import the newly linked
+            // accounts without a CLI step. Each tick skips while a `finance`
+            // command holds the lock, and costs nothing with no live session.
+            tasks.push(tokio::spawn(finance::worker_loop(
+                db_path.clone(), cli.wiki_dir.clone(), shutdown.clone(),
+            )));
 
             // #1434 — task leases recover at startup and at most 30 seconds
             // apart; retained compute artifacts expire after 24 hours.
@@ -5293,6 +5340,9 @@ async fn main() -> Result<()> {
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
             }
+            WhatsappOp::Compose(args) => {
+                whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -5997,7 +6047,7 @@ async fn main() -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Env { ref op, json } => env_cfg::run_env(op, json),
-        Cmd::ModelTool { channel, ref readiness } => model_tool::serve(channel, readiness),
+        Cmd::ModelTool { ref channel, ref readiness } => model_tool::serve(channel, readiness),
         Cmd::WebTool { ref conversation, ref tools, ref unfiltered } => web::tool::serve(conversation, tools, unfiltered == "1").await,
         Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
         Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
@@ -6008,6 +6058,7 @@ async fn main() -> Result<()> {
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
+        Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
             run_reasoner_selftest(prompt, profile.as_deref(), tool_probe).await,
         Cmd::Install { component } => installers::run_install(component).await,
@@ -12438,6 +12489,8 @@ fn configure_newsletter_tools(
     let Some(url) = url else { return; };
     if newsletter::validated_url_for_agent(url).is_err() { return; }
     if !newsletter::trusted_request_id(&ctx.session_id) { return; }
+    // #2777 — a web request id is trusted only inside the web turn it names.
+    if ctx.session_id.starts_with("web:") && web_turn_runner::web_thread_scope().is_none() { return; }
     opts.env.push(("NEWSLETTERBUDDY_URL".into(), url.to_string()));
     opts.env.push(("NEWSLETTERBUDDY_REQUEST_ID".into(), ctx.session_id.clone()));
     let bin = std::env::current_exe().ok();
@@ -15399,10 +15452,10 @@ impl ReplyApprover {
         if action.email.platform == imessage_send::PLATFORM {
             return self.approve_imessage(action_id, action).await;
         }
-        // #1765 — WhatsApp archive cards have no sender: Approve hands the
-        // owner the text to paste. Never the live sidecar, never Gmail.
+        // #1765 — WhatsApp archive and compose cards (#2829) go through the
+        // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
-            return whatsapp_history::approve(&self.store, action_id, &action);
+            return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
@@ -17183,6 +17236,8 @@ fn build_channel(
         poll_interval: Duration::from_secs(interval_secs),
         wiki_root,
         wiki_schema_path,
+        // #2389 — off unless AUGMENTAGENT_GMAIL_COMPOSE_QUEUE says otherwise.
+        compose_queue: ComposeQueueConfig::from_env(),
         ..Default::default()
     };
     let channel = GmailChannel::new(Arc::clone(&store), gmail, reasoner, broker, config);
