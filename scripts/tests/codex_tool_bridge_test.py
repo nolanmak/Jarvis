@@ -3320,6 +3320,46 @@ class AbandonedCleanupProcTests(unittest.TestCase):
             finally:
                 child.kill(); child.wait()
 
+    def test_only_an_argument_at_or_beneath_the_session_holds_it(self):
+        """#2803: a qemu option naming a lookalike path elsewhere is not this session."""
+        import time
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            lookalike = Path(temporary) / 'mirror' / str(session).lstrip('/')
+            lookalike.mkdir(parents=True)
+            for holder, expected in [(lookalike, False), (session, True)]:
+                option = f'if=none,format=raw,file={holder}/build-cache.img'
+                with self.subTest(holder=str(holder)):
+                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', option])
+                    try:
+                        deadline = time.monotonic() + 5
+                        while option not in Path(f'/proc/{child.pid}/cmdline').read_bytes().decode():
+                            self.assertLess(time.monotonic(), deadline, 'the child never reached its arguments')
+                            time.sleep(0.02)
+                        self.assertEqual(bridge.session_in_use(session), expected, option)
+                    finally:
+                        child.kill(); child.wait()
+
+    def test_a_process_whose_entry_denies_inspection_holds_no_session(self):
+        """#2803: /proc denies the descriptors of a process this bridge never started."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir(mode=0o700)
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            listdir = bridge.os.listdir
+            def denied(path):
+                if path == '/proc':
+                    return [str(child.pid)]
+                if path.endswith('/fd'):
+                    raise PermissionError(13, 'Permission denied')
+                return listdir(path)
+            try:
+                with patch.object(bridge.os, 'listdir', side_effect=denied):
+                    self.assertFalse(bridge.session_in_use(session),
+                                     'an unrelated process no one can inspect wedged every later build')
+            finally:
+                child.kill(); child.wait()
+
 
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
