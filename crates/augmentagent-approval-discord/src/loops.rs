@@ -94,6 +94,9 @@ pub use delivery::{
 #[cfg(test)]
 #[path = "loop_delivery_tests.rs"]
 mod delivery_tests;
+#[cfg(test)]
+#[path = "web_loops_tests.rs"]
+mod web_tests;
 
 fn loop_request_id(id: &str, created_at_ms: i64, last_run_ms: Option<i64>) -> String {
     // Until record_user_loop_run commits, retrying a crashed occurrence must
