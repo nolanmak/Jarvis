@@ -115,7 +115,8 @@ fn top_level_key(front: &str, key: &str) -> bool {
 fn inactive(front: &str) -> bool {
     front.lines().any(|l| {
         let l = l.trim();
-        l == "kind: redirect" || l == "status: deprecated"
+        // crm_exclude marks the owner's own pages, bots and services.
+        l == "kind: redirect" || l == "status: deprecated" || l.starts_with("crm_exclude:")
     })
 }
 
