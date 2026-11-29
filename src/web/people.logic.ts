@@ -27,6 +27,25 @@ export const TAG_VOCABULARY = [
 export type Tag = (typeof TAG_VOCABULARY)[number];
 export const OWNER_ONLY_TAGS: readonly string[] = ["romantic"];
 
+// `roles:` is a second facet: what the person does, independent of the
+// relationship tags above. Mirrors crates/augmentagent-wiki/src/roles.rs.
+export const ROLE_VOCABULARY = [
+  "engineer",
+  "founder",
+  "designer",
+  "product",
+  "sales-gtm",
+  "marketing",
+  "operator",
+  "researcher",
+  "investor",
+  "creator",
+  "artist",
+  "student",
+  "other",
+] as const;
+export type Role = (typeof ROLE_VOCABULARY)[number];
+
 export const CADENCE_DAYS: Readonly<Record<string, number | null>> = {
   weekly: 7,
   "bi-weekly": 14,
@@ -356,6 +375,8 @@ export interface Person {
   tagsClassifier: string[];
   tagsSuggested: string[];
   tagEvidence: Record<string, string[]>;
+  /** What the person does (`roles:`), known values only. */
+  roles: string[];
   cadence: string | null;
   close: boolean;
   trust: number | null;
@@ -379,6 +400,8 @@ const strList = (v: unknown): string[] =>
   Array.isArray(v) ? v.map(str).filter((s): s is string => s !== null) : typeof v === "string" && v.trim() ? [v.trim()] : [];
 const isTag = (t: string): t is Tag => (TAG_VOCABULARY as readonly string[]).includes(t);
 const tagList = (v: unknown): string[] => [...new Set(strList(v).filter(isTag))];
+export const isRole = (r: string): r is Role => (ROLE_VOCABULARY as readonly string[]).includes(r);
+const roleList = (v: unknown): string[] => [...new Set(strList(v).map((r) => r.toLowerCase()).filter(isRole))];
 
 export function strengthBand(score: number | null): Band {
   if (score === null) return "unscored";
@@ -479,6 +502,7 @@ export function toPerson(
     tagsClassifier,
     tagsSuggested: tagList(data.tags_suggested),
     tagEvidence,
+    roles: roleList(data.roles),
     cadence,
     close: data.close === true,
     trust: num(data.trust),
@@ -517,6 +541,7 @@ export interface ExportPerson {
   name: string;
   tags: string[];
   tagsSource: "user" | "classifier";
+  roles: string[];
   score: number | null;
   band: Band;
   msgs365d: number | null;
@@ -544,6 +569,7 @@ export function sanitizeForExport(p: Person): ExportPerson {
     name: c.name,
     tags: c.tags,
     tagsSource: c.tagsSource,
+    roles: c.roles,
     score: c.score,
     band: c.band,
     msgs365d: c.msgs365d,
@@ -564,7 +590,7 @@ export function sanitizeForExport(p: Person): ExportPerson {
   };
 }
 
-const CSV_COLUMNS = ["slug", "name", "tags", "score", "band", "msgs_365d", "days_since_last", "drifting", "cadence", "channels", "email", "phone"];
+const CSV_COLUMNS = ["slug", "name", "tags", "roles", "score", "band", "msgs_365d", "days_since_last", "drifting", "cadence", "channels", "email", "phone"];
 
 function csvCell(v: unknown): string {
   const s = v === null || v === undefined ? "" : String(v);
@@ -579,6 +605,7 @@ export function peopleCsv(people: ExportPerson[]): string {
       p.slug,
       p.name,
       p.tags.join(";"),
+      p.roles.join(";"),
       p.score,
       p.band,
       p.msgs365d,
@@ -602,6 +629,8 @@ export type Sort = (typeof SORTS)[number];
 
 export interface Filters {
   tag: string | undefined;
+  /** A role, or "none" for people without one. */
+  role: string | undefined;
   band: Band | undefined;
   drifting: boolean;
   q: string | undefined;
@@ -612,11 +641,13 @@ export interface Filters {
 export function parseFilters(query: Record<string, unknown>): Filters {
   const one = (k: string) => (typeof query[k] === "string" ? (query[k] as string) : "");
   const tag = one("tag");
+  const role = one("role");
   const band = one("band");
   const sort = (SORTS as readonly string[]).includes(one("sort")) ? (one("sort") as Sort) : "score";
   const dir = one("dir") === "asc" || one("dir") === "desc" ? (one("dir") as "asc" | "desc") : sort === "score" || sort === "msgs" ? "desc" : "asc";
   return {
     tag: isTag(tag) || tag === "untagged" ? tag : undefined,
+    role: isRole(role) || role === "none" ? role : undefined,
     band: (BANDS as readonly string[]).includes(band) ? (band as Band) : undefined,
     drifting: one("drifting") === "1" || one("drifting") === "true",
     q: one("q").trim() || undefined,
@@ -629,10 +660,11 @@ export function filterPeople(people: Person[], f: Partial<Filters>): Person[] {
   const q = f.q?.toLowerCase();
   return people.filter((p) => {
     if (f.tag === "untagged" ? p.tags.length > 0 : f.tag && !p.tags.includes(f.tag)) return false;
+    if (f.role === "none" ? p.roles.length > 0 : f.role && !p.roles.includes(f.role)) return false;
     if (f.band && p.band !== f.band) return false;
     if (f.drifting && !p.drifting) return false;
     if (q) {
-      const hay = [p.name, p.slug, ...p.tags, ...Object.values(p.identities).flat()].join(" ").toLowerCase();
+      const hay = [p.name, p.slug, ...p.tags, ...p.roles, ...Object.values(p.identities).flat()].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -664,6 +696,13 @@ export interface KanbanColumn {
 export function kanbanByTag(people: Person[], tags: readonly string[] = TAG_VOCABULARY): KanbanColumn[] {
   const cols: KanbanColumn[] = tags.map((t) => ({ key: t, label: t, people: people.filter((p) => p.tags.includes(t)) }));
   cols.push({ key: "untagged", label: "untagged", people: people.filter((p) => p.tags.length === 0) });
+  return cols;
+}
+
+/** One column per role (a person appears under each of theirs), then "no role". */
+export function kanbanByRole(people: Person[], roles: readonly string[] = ROLE_VOCABULARY): KanbanColumn[] {
+  const cols: KanbanColumn[] = roles.map((r) => ({ key: r, label: r, people: people.filter((p) => p.roles.includes(r)) }));
+  cols.push({ key: "none", label: "no role", people: people.filter((p) => p.roles.length === 0) });
   return cols;
 }
 
@@ -800,6 +839,7 @@ export interface Stats {
   drifting: PersonSummary[];
   histogram: Array<{ label: string; count: number }>;
   perTag: Array<{ tag: string; count: number }>;
+  perRole: Array<{ role: string; count: number }>;
   weeklyByTier: { tiers: Band[]; weeks: Array<{ wk: number; start: string; counts: Record<string, number> }> };
   top: PersonSummary[];
   channelMix: Array<{ channel: string; count: number }>;
@@ -825,6 +865,8 @@ export function computeStats(people: Person[], activity: Map<string, PersonActiv
     count: people.filter((p) => p.tags.includes(tag)).length,
   }));
   perTag.push({ tag: "untagged", count: people.filter((p) => !p.tags.length).length });
+  const perRole = ROLE_VOCABULARY.map((role) => ({ role: role as string, count: people.filter((p) => p.roles.includes(role)).length }));
+  perRole.push({ role: "none", count: people.filter((p) => !p.roles.length).length });
 
   const cur = weekIndex(now);
   const first = cur - weeks + 1;
@@ -845,6 +887,7 @@ export function computeStats(people: Person[], activity: Map<string, PersonActiv
     scored: people.filter((p) => p.score !== null).length,
     histogram,
     perTag,
+    perRole,
     weeklyByTier: { tiers: [...BANDS], weeks: tierWeeks },
     top: sortPeople(people.filter((p) => p.score !== null), "score", "desc").slice(0, 20).map(summary),
     drifting: people

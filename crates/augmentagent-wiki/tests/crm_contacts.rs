@@ -407,8 +407,15 @@ fn page_path_rejects_traversal_and_follows_redirects() {
 fn roles_are_a_separate_facet_parsed_filtered_and_serialized() {
     let src = "---\nkind: person\ntags: [friend, tech-friend]\nroles: [Engineer, founder, ninja, engineer]\n---\n# Riley Fixture\n";
     let c = crm_contacts::parse_contact(std::path::Path::new("riley-fixture.md"), src).unwrap();
-    assert_eq!(c.roles, vec!["engineer", "founder"], "unknown dropped, deduped");
-    assert_eq!(c.visible_tags(Audience::Shared), vec!["friend", "tech-friend"]);
+    assert_eq!(
+        c.roles,
+        vec!["engineer", "founder"],
+        "unknown dropped, deduped"
+    );
+    assert_eq!(
+        c.visible_tags(Audience::Shared),
+        vec!["friend", "tech-friend"]
+    );
 
     let view = serde_json::to_value(c.view(Audience::Shared, today())).unwrap();
     assert_eq!(view["roles"], serde_json::json!(["engineer", "founder"]));
