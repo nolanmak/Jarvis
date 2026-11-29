@@ -139,10 +139,14 @@ pub fn mentions_alias(text: &str, aliases: &[String]) -> bool {
 /// a card for a group conversation AND store every group member's messages
 /// with sender, time and the card's thread id (#1701 inventory). iMessage
 /// joined with group reply cards (#1738), WhatsApp archive cards with #1766
-/// (senders stored as `Name <+phone>` once the exporter maps `@lid`).
-/// LinkedIn drops groups before drafting; SocialAPI, Twitter and Instagram
-/// cannot attribute group senders — all inert here.
-pub const CHAT_PLATFORMS: [&str; 5] = ["slack", "discord", "telegram", "imessage", "whatsapp"];
+/// (senders stored as `Name <+phone>` once the exporter maps `@lid`),
+/// Instagram and SocialAPI with #1721 (per-message senders plus a persisted
+/// group/1:1 verdict, gated by
+/// [`augmentagent_store::team_coverage::CLASSIFIED_CHAT_PLATFORMS`]).
+/// LinkedIn drops groups before drafting. Twitter states nothing about group
+/// vs 1:1 (docs/twitter-protocol.md), so it stays inert here.
+pub const CHAT_PLATFORMS: [&str; 7] =
+    ["slack", "discord", "telegram", "imessage", "whatsapp", "instagram", "socialapi"];
 
 pub fn supported(platform: &str) -> bool {
     platform == augmentagent_channel_email::inbound::PLATFORM || CHAT_PLATFORMS.contains(&platform)
@@ -222,6 +226,12 @@ pub fn find_coverage(
     };
     let email = row.platform == augmentagent_channel_email::inbound::PLATFORM;
     if !supported(&row.platform) || one_to_one_by_id(&row.platform, thread) {
+        return Ok(None);
+    }
+    // #1721 — adapters with no group/1:1 id shape must have said so when the
+    // row was stored. Unclassified (legacy, webhook-only, malformed) never
+    // retires a card.
+    if !store.clears_group_gate(&row.platform, &row.message_id)? {
         return Ok(None);
     }
     let asker_addr = augmentagent_store::recipients::parse_addresses(&row.from_email).into_iter().next();
@@ -323,7 +333,7 @@ pub fn summary_line(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use augmentagent_store::{ActionStatus, Email};
+    use augmentagent_store::{ActionStatus, ConversationKind, Email};
 
     const ASKER: &str = "Dana Rivera <dana@labs.example.com>"; // pii-ok: synthetic
     const T0: &str = "2026-01-01T00:00:00Z";
@@ -853,11 +863,58 @@ mod tests {
     #[test]
     fn unsupported_platforms_are_inert() {
         let (_d, store) = temp_store();
-        store.upsert_email(&chat_email("socialapi", "conv", "s-in", "Dana <socialapi:instagram:222>", "2026-01-01T00:00:00Z", "hi")).unwrap();
-        let card = card_for(&store, "s-in", "conv", "Dana <socialapi:instagram:222>");
-        store.upsert_email(&chat_email("socialapi", "conv", "s-ana", "Ana <slack:UANA>", "2026-01-02T00:00:00Z", "sent")).unwrap();
+        store.upsert_email(&chat_email("linkedin", "conv", "l-in", "Dana <linkedin:urn:li:fsd_profile:D>", "2026-01-01T00:00:00Z", "hi")).unwrap();
+        let card = card_for(&store, "l-in", "conv", "Dana <linkedin:urn:li:fsd_profile:D>");
+        store.upsert_email(&chat_email("linkedin", "conv", "l-ana", "Ana <slack:UANA>", "2026-01-02T00:00:00Z", "sent")).unwrap();
         assert_eq!(tick(&store, &chat_cfg()), 0);
         assert_eq!(status(&store, &card).0, "pending");
+        // #1721 — Twitter DMs carry their own sender, but nothing in that
+        // feed states group vs 1:1, so the platform stays unenrolled too.
+        assert!(!supported("twitter"));
     }
 
+    // ---- #1721: Instagram and SocialAPI group cards ----
+
+    /// Instagram and socialapi rows canonicalize to the same `instagram:`
+    /// namespace, so one roster entry covers both.
+    fn ig_cfg() -> Config {
+        Config { roster: TeamRoster::parse("Ana=instagram:111"), ..chat_cfg() }
+    }
+
+    /// A chat row plus the group/1:1 verdict its source adapter stated.
+    fn classified(store: &Store, platform: &str, thread: &str, id: &str, from: &str, date: &str, kind: Option<ConversationKind>) {
+        let email = chat_email(platform, thread, id, from, date, "where is the deck?");
+        store.upsert_email_with_conversation_kind(&email, kind).unwrap();
+    }
+
+    /// One group thread per platform: the asker, a stranger and a rostered
+    /// teammate, each message stored under its own sender.
+    const IG_THREAD: [&str; 4] =
+        ["instagram", "340282", "Dana <instagram:222>", "Ana <instagram:111>"];
+    const SAPI_THREAD: [&str; 4] =
+        ["socialapi", "conv_g", "Dana <socialapi:instagram:222>", "Ana <socialapi:instagram:111>"];
+
+    /// The teammate's answer on a group thread retires the card — but only
+    /// once the adapter has stated the conversation IS a group. A stranger
+    /// never covers, and an unclassified row (legacy, or a webhook push that
+    /// stated nothing) and a stated 1:1 both fail closed.
+    #[test]
+    fn instagram_and_socialapi_group_teammate_reply_retires_only_when_stated_group() {
+        for [platform, thread, dana, ana] in [IG_THREAD, SAPI_THREAD] {
+            let (_d, store) = temp_store();
+            let asker = |kind| classified(&store, platform, thread, "in", dana, "2026-01-01T00:00:00Z", kind);
+            asker(None);
+            let card = card_for(&store, "in", thread, dana);
+            classified(&store, platform, thread, "eli", "Eli <instagram:333>", "2026-01-02T00:00:00Z", None);
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: a stranger never covers");
+            classified(&store, platform, thread, "ana", ana, "2026-01-03T00:00:00Z", None);
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: unclassified never retires");
+            asker(Some(ConversationKind::OneToOne));
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: a stated 1:1 is not a group");
+            assert_eq!(status(&store, &card).0, "pending");
+            asker(Some(ConversationKind::Group));
+            assert_eq!(tick(&store, &ig_cfg()), 1, "{platform}");
+            assert_eq!(status(&store, &card), ("superseded".into(), Some("superseded: covered by teammate Ana".into())));
+        }
+    }
 }

@@ -153,6 +153,18 @@ Response (partial): `inbox_initial_state` with:
 Parser: `api.rs::parse_dm_inbox`. Non-message entries
 (`trust_conversation`, etc.) and incomplete entries are skipped, not fatal.
 
+### Group DMs and teammate coverage (#1721)
+
+Each entry carries its own `message_data.sender_id`, so a group DM's messages
+are already stored under the member who sent them, on the conversation's id.
+No sender is inferred from the conversation.
+
+Twitter is nonetheless deliberately **absent from
+`team_coverage::CHAT_PLATFORMS`**, so no Twitter row can retire an approval
+card: nothing in this feed states whether a conversation is a group or a 1:1,
+and the teammate-coverage rule refuses to guess. Enrolling Twitter needs a
+recorded fixture that states it, persisted the way Instagram does.
+
 > **VALIDATION TODO:** `inbox_initial_state.json` returns only the *initial*
 > page; large/older inboxes need `dm/user_updates.json` or
 > `dm/conversation/<id>.json` for full history. The exact pagination cursor
