@@ -16,6 +16,8 @@
 //!   augmentagent-digest.timer                -- daily wiki digest schedule
 //!   augmentagent-tone-refresh.service        -- tone-mirror refresh oneshot
 //!   augmentagent-tone-refresh.timer          -- tone-mirror refresh schedule
+//!   augmentagent-crm-tags.service            -- CRM contact tags oneshot (#2793)
+//!   augmentagent-crm-tags.timer              -- CRM contact tags nightly schedule
 //!   augmentagent-browser-sidecar.service     -- headless-browser sidecar
 //!   augmentagent-tenant-<name>.service       -- per-tenant daemon (multi-tenant)
 //!
@@ -66,7 +68,7 @@ impl ServiceOp {
 ///
 /// `unit` is the user-facing alias. `all` expands to every installed
 /// `augmentagent*` unit; bare friendly names (`daemon`, `dashboard`, `updater`,
-/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `browser-sidecar`, `tenant:<name>`) are mapped to
+/// `digest`, `wiki-sync`, `finance-sync`, `tone-refresh`, `crm-tags`, `browser-sidecar`, `tenant:<name>`) are mapped to
 /// the concrete service/timer pair. Anything containing a `.` is forwarded
 /// verbatim so power users can target a specific unit file.
 pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
@@ -77,7 +79,7 @@ pub async fn run_service(op: ServiceOp, unit: &str, json: bool) -> Result<()> {
     if units.is_empty() {
         anyhow::bail!(
             "no augmentagent units matched `--unit {unit}` (try `--unit all` or \
-             one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, \
+             one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
              browser-sidecar, tenant:<name>)"
         );
     }
@@ -163,6 +165,10 @@ fn resolve_alias(unit: &str) -> Vec<String> {
         "tone-refresh" | "tone" => vec![
             "augmentagent-tone-refresh.timer".into(),
             "augmentagent-tone-refresh.service".into(),
+        ],
+        "crm-tags" => vec![
+            "augmentagent-crm-tags.timer".into(),
+            "augmentagent-crm-tags.service".into(),
         ],
         "browser-sidecar" | "browser" => vec!["augmentagent-browser-sidecar.service".into()],
         // Bare `augmentagent-foo` → `augmentagent-foo.service` (best-effort).
@@ -285,7 +291,7 @@ mod launchd {
         if labels.is_empty() {
             anyhow::bail!(
                 "no augmentagent launchd agents matched `--unit {unit}` (try `--unit all` or \
-                 one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, \
+                 one of: daemon, dashboard, updater, digest, wiki-sync, finance-sync, tone-refresh, crm-tags, \
                  browser-sidecar, tenant:<name>)"
             );
         }
@@ -533,6 +539,13 @@ mod tests {
             vec![
                 "augmentagent-tone-refresh.timer",
                 "augmentagent-tone-refresh.service",
+            ]
+        );
+        assert_eq!(
+            resolve_alias("crm-tags"),
+            vec![
+                "augmentagent-crm-tags.timer",
+                "augmentagent-crm-tags.service",
             ]
         );
         assert_eq!(

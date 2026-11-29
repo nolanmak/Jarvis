@@ -5,6 +5,7 @@
 
 import Database from "better-sqlite3";
 import type { TurnStatus, WebThread } from "./daemonClient";
+import type { IndexRow } from "./people.logic";
 
 export const DEFAULT_MESSAGE_LIMIT = 100;
 export const MAX_MESSAGE_LIMIT = 200;
@@ -44,7 +45,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: web_/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index)/.test(err.message);
 }
 
 export class ReadDb {
@@ -133,5 +134,28 @@ export class ReadDb {
         .get(cursor) as { changed_at: number | null };
       return row.changed_at;
     });
+  }
+
+  /**
+   * People view (#2797): message_index counts per (platform, kind, handle,
+   * direction, Monday-based week) since `sinceMs`. DMs key on the counterpart;
+   * group/channel rows count only messages the other person sent. Counts only,
+   * never bodies. A missing table (daemon not migrated) reads as empty.
+   */
+  messageIndexWeekly(sinceMs: number): IndexRow[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT platform, conv_kind,
+                  CASE WHEN conv_kind = 'dm' THEN counterpart_handle ELSE sender_handle END AS handle,
+                  from_me, (ts_ms - 345600000) / 604800000 AS wk, count(*) AS n, max(ts_ms) AS last_ms
+           FROM message_index
+           WHERE ts_ms >= ?
+             AND ((conv_kind = 'dm' AND coalesce(counterpart_handle, '') <> '')
+                  OR (conv_kind <> 'dm' AND from_me = 0 AND sender_handle <> ''))
+           GROUP BY platform, conv_kind, handle, from_me, wk`,
+        )
+        .all(sinceMs) as IndexRow[],
+    );
   }
 }

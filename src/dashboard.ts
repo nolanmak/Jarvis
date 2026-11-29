@@ -73,6 +73,7 @@ import { accessModeEnabled, requireAuth } from "./security";
 import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
+import { createPeopleRoutes } from "./web/people";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
@@ -157,6 +158,8 @@ router.use(createModelRouterRoutes());
 router.use(createWebRoutes());
 // GET / serves the Jarvis Dashboard app (#2717); legacy pages sit under "More".
 router.use(createFragmentRoutes());
+// People / CRM view and relationship stats (#2797).
+router.use(createPeopleRoutes());
 
 function getComposioClient(): Composio | null {
   const apiKey = getConfig("composio_api_key") || process.env.COMPOSIO_API_KEY;

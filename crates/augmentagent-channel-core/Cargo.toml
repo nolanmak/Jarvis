@@ -66,3 +66,5 @@ chrono-tz = { workspace = true }
 # Tests pre-create the Node-tree-owned tables before opening Store, so the
 # additive migrations don't trip on missing parent tables.
 rusqlite = { workspace = true }
+# #2793 — capture tracing output to prove owner-only tags stay out of logs.
+tracing-subscriber = { workspace = true }

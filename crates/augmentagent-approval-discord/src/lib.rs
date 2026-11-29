@@ -21,6 +21,7 @@ mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
+mod crm_cmd;
 mod custom_id;
 mod event_handler;
 mod journal_cmd;
