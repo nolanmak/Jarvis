@@ -121,6 +121,54 @@ fn configure_requires_owner_channel_session_url_and_token() {
     }
 }
 
+#[tokio::test]
+async fn configure_in_a_web_turn_routes_the_handoff_to_the_web_thread() {
+    let bin = std::path::Path::new("/fixture/augmentagent");
+    let (_dir, file) = private_file("fixture-scoped-value\n");
+    let env = env_with(&file, None);
+    let mut web_ctx = ctx(true);
+    web_ctx.channel_id = None;
+    web_ctx.session_id = "web:thread-1:turn-1".into();
+    let mut opts = ask();
+    crate::web_turn_runner::in_web_turn("thread-1", async {
+        configure_with(&mut opts, &web_ctx, bin, &env);
+    })
+    .await;
+    let settings: Value = serde_json::from_str(opts.settings_json.as_deref().unwrap()).unwrap();
+    let server_env = &settings["mcpServers"]["tabagent"]["env"];
+    assert_eq!(server_env[crate::tabagent_handoff::WEB_THREAD_ENV], "thread-1");
+    assert!(server_env.get(crate::tabagent_handoff::CHANNEL_ENV).is_none());
+    assert!(server_env[crate::tabagent_handoff::ROUTE_ENV]
+        .as_str()
+        .unwrap()
+        .ends_with("tabagent-handoff-route.json"));
+}
+
+#[tokio::test]
+async fn auth_handoff_records_the_web_thread_for_the_webhook() {
+    let mock = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let route = dir.path().join("tabagent-handoff-route.json");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let probe = std::sync::Arc::clone(&seen);
+    let route_at_request = route.clone();
+    Mock::given(method("POST"))
+        .and(path("/v1/auth.handoff"))
+        .respond_with(move |_: &Request| {
+            *probe.lock().unwrap() = std::fs::read_to_string(&route_at_request).ok();
+            ResponseTemplate::new(200).set_body_json(json!({"ok": true, "result": {"done": true}}))
+        })
+        .mount(&mock)
+        .await;
+    let server = server_for(&mock.uri(), TOOLS)
+        .with_handoff_route(route.clone(), crate::tabagent_handoff::Route::Web("thread-1".into()));
+    let (error, _) = text(&server.handle(&call(1, "auth_handoff", json!({"reason": "Passkey"}))).await.unwrap());
+    assert!(!error);
+    let written: Value = serde_json::from_str(seen.lock().unwrap().as_deref().expect("route written before the request")).unwrap();
+    assert_eq!(written["webThread"], "thread-1");
+    assert!(written.get("channel").is_none());
+}
+
 #[test]
 fn configure_lists_exact_tools_and_never_sensitive_ones() {
     let bin = std::path::Path::new("/fixture/augmentagent");
