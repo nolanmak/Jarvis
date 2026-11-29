@@ -183,6 +183,9 @@ pub(crate) async fn apply(repo: &Path, request: &Request) -> Result<Value> {
     if issue["labels"].as_array().is_some_and(|labels|labels.iter().any(|label|label["name"]==MANUAL_ENGINEERING_LABEL || label.as_str()==Some(MANUAL_ENGINEERING_LABEL))) {
         return Err(refuse(3,"autoship-manual","manual engineering issues cannot be readopted"));
     }
+    if agent_claims::routed_away(&issue)==Some(agent_claims::RoutedAway::CiAgent) {
+        return Err(refuse(3,"ci-agent","issues owned by the CI agent cannot be readopted"));
+    }
     if !has_gave_up_label(&issue) {
         if let Some(hold)=owner_checkout_recovery::apply(repo,request,&principal).await? {
             return Ok(output(request,&principal,&hold,false));
@@ -359,6 +362,15 @@ else: sys.exit(2)
         write("timeline.json", &json!(history(GIVE_UP_BLAST_RADIUS_NAMED, 1)));
         assert_eq!(refusal(apply(&root, &request("security")).await.unwrap_err()), "protected-hold");
         assert_eq!(edits(), "");
+
+        // An issue the CI agent owns is refused before any hold is examined.
+        let mut owned = issue(true);
+        owned["labels"].as_array_mut().unwrap().push(json!({"name":"ci-agent"}));
+        write("issue.json", &owned);
+        write("timeline.json", &json!(history(GIVE_UP_SCOPER_PREDICTS_REFUSAL, 1)));
+        assert_eq!(refusal(apply(&root, &request("ci-agent")).await.unwrap_err()), "ci-agent");
+        assert_eq!(edits(), "");
+        write("issue.json", &issue(true));
 
         // Write access is required before any state is read or recorded.
         std::fs::write(root.join("permission"), "READ").unwrap();

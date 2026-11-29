@@ -31,10 +31,12 @@ import {
   computeStats,
   filterPeople,
   kanbanByStage,
+  kanbanByRole,
   kanbanByTag,
   OWNER_ONLY_TAGS,
   parseFilters,
   parseFrontmatter,
+  ROLE_VOCABULARY,
   peopleCsv,
   sanitizeForExport,
   setFrontmatterField,
@@ -57,6 +59,17 @@ export const PEOPLE_POLL_MS = 5_000;
 export const PEOPLE_HEARTBEAT_MS = 25_000;
 const TIMELINE_WEEKS = 52;
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+/** Owner-only tags render as a small red dot instead of the word (name kept in title/aria-label). */
+export const DOT_COLOR = "#ef4444";
+export function tagLabel(tag: string): string {
+  if (OWNER_ONLY_TAGS.includes(tag)) {
+    return `<span class="j-tag-dot" role="img" aria-label="${esc(tag)}" title="${esc(tag)}" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${DOT_COLOR};vertical-align:middle"></span>`;
+  }
+  return esc(tag);
+}
+/** Plain-text label for places that cannot hold markup (`<option>`). */
+export const tagText = (tag: string): string => (OWNER_ONLY_TAGS.includes(tag) ? "●" : tag);
+
 const TIER_COLORS: Record<string, string> = { strong: "#2fb67c", medium: "#4f8cff", weak: "#e0a526", unscored: "#8a94a6" };
 
 class HttpError extends Error {
@@ -182,6 +195,8 @@ export interface PersonEdit {
   /** null removes cadence. */
   cadence?: string | null;
   close?: boolean;
+  /** Owner-edited roles; an empty list removes the key. */
+  roles?: string[];
 }
 
 function validateTags(tags: unknown, allowOwnerOnly: boolean): string[] {
@@ -191,6 +206,13 @@ function validateTags(tags: unknown, allowOwnerOnly: boolean): string[] {
     if (!(TAG_VOCABULARY as readonly string[]).includes(t)) throw badRequest(`Unknown tag: ${t}`);
     if (!allowOwnerOnly && OWNER_ONLY_TAGS.includes(t)) throw badRequest("That tag can only be set on the dashboard page");
   }
+  return out;
+}
+
+function validateRoles(roles: unknown): string[] {
+  if (!Array.isArray(roles) || !roles.every((r) => typeof r === "string")) throw badRequest("roles must be a list of roles");
+  const out = [...new Set(roles as string[])];
+  for (const r of out) if (!(ROLE_VOCABULARY as readonly string[]).includes(r)) throw badRequest(`Unknown role: ${r}`);
   return out;
 }
 
@@ -214,6 +236,7 @@ export function parseJsonEdit(body: unknown, current: Person): PersonEdit {
       edit.tags_user = [...validateTags(b.tags_user, false), ...hidden];
     }
   }
+  if ("roles" in b) edit.roles = validateRoles(b.roles);
   if ("cadence" in b) edit.cadence = validateCadence(b.cadence);
   if ("close" in b) {
     if (typeof b.close !== "boolean") throw badRequest("close must be true or false");
@@ -228,8 +251,11 @@ export function parseFormEdit(body: unknown): PersonEdit {
   const b = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
   const raw = b.tags_user;
   const list = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+  const rawRoles = b.roles;
+  const roles = rawRoles === undefined ? [] : Array.isArray(rawRoles) ? rawRoles : [rawRoles];
   return {
     tags_user: b.tags_mode === "classifier" ? null : validateTags(list, true),
+    roles: validateRoles(roles),
     cadence: validateCadence(b.cadence ?? ""),
     close: b.close === "on" || b.close === "true",
   };
@@ -241,6 +267,7 @@ export function applyEdit(raw: string, edit: PersonEdit): string {
     out = setFrontmatterField(out, k, v === null ? undefined : v);
   };
   if (edit.tags_user !== undefined) set("tags_user", edit.tags_user);
+  if (edit.roles !== undefined) set("roles", edit.roles.length ? edit.roles : null);
   if (edit.cadence !== undefined) set("cadence", edit.cadence);
   if (edit.close !== undefined) set("close", edit.close);
   return out;
@@ -382,6 +409,10 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     meter,
     platformLabel,
     vocabulary: TAG_VOCABULARY,
+    tagLabel,
+    tagText,
+    ownerOnlyTags: OWNER_ONLY_TAGS,
+    roleVocabulary: ROLE_VOCABULARY,
     bands: BANDS,
     cadences: CADENCES,
     kbUrl: res.locals.kbUrl ?? "",
@@ -394,7 +425,9 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     const f = parseFilters(req.query as Record<string, unknown>);
     const list = sortPeople(filterPeople(people, f), f.sort, f.dir);
     const view = req.query.view === "kanban" ? "kanban" : "table";
-    const columns = view === "kanban" ? (f.tag === "ship-lead" ? kanbanByStage(list) : kanbanByTag(list)) : [];
+    const group = view === "kanban" && req.query.group === "role" ? "role" : "tag";
+    const byStage = view === "kanban" && group === "tag" && f.tag === "ship-lead";
+    const columns = view !== "kanban" ? [] : group === "role" ? kanbanByRole(list) : byStage ? kanbanByStage(list) : kanbanByTag(list);
     res.render("web/people", {
       ...viewLocals(res),
       people: list,
@@ -403,7 +436,8 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       filters: f,
       view,
       columns,
-      byStage: view === "kanban" && f.tag === "ship-lead",
+      group,
+      byStage,
       query: req.query,
       active: view === "kanban" ? "board" : "table",
     });
@@ -421,7 +455,8 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       active: "stats",
       charts: {
         histogram: columnChart("Strength distribution", stats.histogram.map((b) => ({ label: b.label, value: b.count }))),
-        perTag: barChart("People per tag", stats.perTag.map((r) => ({ label: r.tag, value: r.count, href: r.tag === "untagged" ? "/people?tag=untagged" : `/people?tag=${encodeURIComponent(r.tag)}` }))),
+        perTag: barChart("People per tag", stats.perTag.map((r) => ({ label: r.tag, value: r.count, dot: OWNER_ONLY_TAGS.includes(r.tag) ? DOT_COLOR : undefined, href: r.tag === "untagged" ? "/people?tag=untagged" : `/people?tag=${encodeURIComponent(r.tag)}` }))),
+        perRole: barChart("People per role", stats.perRole.map((r) => ({ label: r.role === "none" ? "no role" : r.role, value: r.count, href: `/people?role=${encodeURIComponent(r.role)}` }))),
         weekly: stackedColumns("Messages per week by tier", stats.weeklyByTier.weeks, stats.weeklyByTier.tiers, TIER_COLORS),
         top: barChart("Top 20 by strength", stats.top.map((p) => ({ label: p.name, value: Math.round(p.score ?? 0), href: `/people/${encodeURIComponent(p.slug)}` }))),
         channels: barChart("Channel mix", stats.channelMix.map((c, i) => ({ label: platformLabel(c.channel), value: c.count, color: SERIES_COLORS[i % SERIES_COLORS.length] }))),

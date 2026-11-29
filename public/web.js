@@ -220,8 +220,33 @@
     var rail = e.detail.elt;
     if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
   });
+  // A revise redraft takes several seconds: show which button is working so
+  // the card does not look frozen, and restore it if the request fails.
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    var card = e.detail.elt;
+    if (!card.classList || !card.classList.contains("j-card")) return;
+    var ev = e.detail.requestConfig && e.detail.requestConfig.triggeringEvent;
+    var btn = ev && ev.submitter;
+    card.classList.add("is-busy");
+    if (btn && btn.dataset.busyLabel) {
+      btn.dataset.idleLabel = btn.textContent;
+      btn.textContent = btn.dataset.busyLabel;
+    }
+  });
   body.addEventListener("htmx:afterRequest", function (e) {
-    if (!e.detail.successful && e.detail.elt.closest(".j-card")) refresh("#approvals");
+    // Schedule chips sit inside the card, so find the card from the element.
+    var card = e.detail.elt.closest && e.detail.elt.closest(".j-card");
+    if (!card) return;
+    card.classList.remove("is-busy");
+    card.querySelectorAll("[data-idle-label]").forEach(function (b) {
+      b.textContent = b.dataset.idleLabel;
+      delete b.dataset.idleLabel;
+    });
+    if (!e.detail.successful) refresh("#approvals");
+  });
+  body.addEventListener("htmx:afterSwap", function (e) {
+    var fresh = e.detail.target && e.detail.target.querySelector && e.detail.target.querySelector(".j-card.is-fresh");
+    if (fresh) fresh.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
   // The count badges and the thread header are swapped in by htmx; keep the
   // header toggle's badge and aria-expanded in step.
