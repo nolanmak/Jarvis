@@ -1,7 +1,7 @@
 //! Jarvis Dashboard turn runner (spec web-dashboard-v2 D1, §5.2.1).
 //!
 //! `submit` records the turn and returns at once; a background task runs it
-//! through `run_surface_turn_with_history` with the turn ref `web:<turn_id>`,
+//! through `run_surface_turn_with_fallback` with the turn ref `web:<turn_id>`,
 //! this registry's cancel token and the thread's fallback history. The
 //! per-conversation queue runs first, so at most one turn per thread is past
 //! it; inside the answer closure a global semaphore caps concurrent web
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use augmentagent_approval_discord::{AuditCtx, QueryHandler};
 use augmentagent_channel_core::reasoner::ReasonerError;
 use augmentagent_channel_core::surface_turn::{
-    run_surface_turn_with_history, SurfaceTurnOutcome, SurfaceTurnRequest,
+    run_surface_turn_with_fallback, SurfaceTurnOutcome, SurfaceTurnRequest,
 };
 use augmentagent_store::web_chat::{
     web_conversation, web_turn_ref, WebChatResult, WebSubmitted, WebThread, WebTurnEnd,
@@ -133,7 +133,7 @@ impl WebTurnRunner {
         let store = &self.store;
         let failed_flag = AtomicBool::new(false);
         let answer_failed = &failed_flag;
-        let result = run_surface_turn_with_history(
+        let result = run_surface_turn_with_fallback(
             store,
             request,
             || {
@@ -142,6 +142,8 @@ impl WebTurnRunner {
                 )
                 .selected(Some(&format!("web:{thread_id}")))
             },
+            // #2812 — a latched native provider falls back like Discord.
+            |provider| self.handler.native_provider_ready(provider.name()),
             Some(&token),
             |prompt: String| async move {
                 let _permit = self.permits.acquire().await?;
