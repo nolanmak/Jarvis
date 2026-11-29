@@ -57,11 +57,11 @@
       <% if (saved) { %><p class="text-sm text-j-ok">Saved.</p><% } %>
       <form method="post" action="/people/<%= encodeURIComponent(person.slug) %>" class="flex flex-col gap-3 text-sm">
         <fieldset class="flex flex-col gap-2">
-          <legend class="mb-1 text-j-muted">Tags <span class="text-xs text-j-faint">(yours win over the classifier's: <%= person.tagsClassifier.join(', ') || 'none' %>)</span></legend>
+          <legend class="mb-1 text-j-muted">Tags <span class="text-xs text-j-faint">(yours win over the classifier's: <% if (person.tagsClassifier.length) { %><%- person.tagsClassifier.map((t) => tagLabel(t)).join(', ') %><% } else { %>none<% } %>)</span></legend>
           <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="user"<%= person.tagsUser ? ' checked' : '' %>> Use my tags</label>
           <div class="flex flex-wrap gap-2 pl-6">
             <% vocabulary.forEach((t) => { const on = (person.tagsUser || person.tagsClassifier).includes(t); %>
-            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="tags_user" value="<%= t %>"<%= on ? ' checked' : '' %>> <%= t %><%= person.tagsSuggested.includes(t) ? ' (suggested)' : '' %></label>
+            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="tags_user" value="<%= t %>"<%= on ? ' checked' : '' %><% if (ownerOnlyTags.includes(t)) { %> aria-label="<%= t %>" title="<%= t %>"<% } %>> <%- tagLabel(t) %><%= person.tagsSuggested.includes(t) ? ' (suggested)' : '' %></label>
             <% }) %>
           </div>
           <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="classifier"<%= person.tagsUser ? '' : ' checked' %>> Use the classifier's tags</label>

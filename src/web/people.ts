@@ -59,6 +59,17 @@ export const PEOPLE_POLL_MS = 5_000;
 export const PEOPLE_HEARTBEAT_MS = 25_000;
 const TIMELINE_WEEKS = 52;
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+/** Owner-only tags render as a small red dot instead of the word (name kept in title/aria-label). */
+export const DOT_COLOR = "#ef4444";
+export function tagLabel(tag: string): string {
+  if (OWNER_ONLY_TAGS.includes(tag)) {
+    return `<span class="j-tag-dot" role="img" aria-label="${esc(tag)}" title="${esc(tag)}" style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${DOT_COLOR};vertical-align:middle"></span>`;
+  }
+  return esc(tag);
+}
+/** Plain-text label for places that cannot hold markup (`<option>`). */
+export const tagText = (tag: string): string => (OWNER_ONLY_TAGS.includes(tag) ? "●" : tag);
+
 const TIER_COLORS: Record<string, string> = { strong: "#2fb67c", medium: "#4f8cff", weak: "#e0a526", unscored: "#8a94a6" };
 
 class HttpError extends Error {
@@ -398,6 +409,9 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
     meter,
     platformLabel,
     vocabulary: TAG_VOCABULARY,
+    tagLabel,
+    tagText,
+    ownerOnlyTags: OWNER_ONLY_TAGS,
     roleVocabulary: ROLE_VOCABULARY,
     bands: BANDS,
     cadences: CADENCES,
@@ -441,7 +455,7 @@ export function createPeopleRoutes(opts: PeopleRoutesOptions = {}): Router {
       active: "stats",
       charts: {
         histogram: columnChart("Strength distribution", stats.histogram.map((b) => ({ label: b.label, value: b.count }))),
-        perTag: barChart("People per tag", stats.perTag.map((r) => ({ label: r.tag, value: r.count, href: r.tag === "untagged" ? "/people?tag=untagged" : `/people?tag=${encodeURIComponent(r.tag)}` }))),
+        perTag: barChart("People per tag", stats.perTag.map((r) => ({ label: r.tag, value: r.count, dot: OWNER_ONLY_TAGS.includes(r.tag) ? DOT_COLOR : undefined, href: r.tag === "untagged" ? "/people?tag=untagged" : `/people?tag=${encodeURIComponent(r.tag)}` }))),
         perRole: barChart("People per role", stats.perRole.map((r) => ({ label: r.role === "none" ? "no role" : r.role, value: r.count, href: `/people?role=${encodeURIComponent(r.role)}` }))),
         weekly: stackedColumns("Messages per week by tier", stats.weeklyByTier.weeks, stats.weeklyByTier.tiers, TIER_COLORS),
         top: barChart("Top 20 by strength", stats.top.map((p) => ({ label: p.name, value: Math.round(p.score ?? 0), href: `/people/${encodeURIComponent(p.slug)}` }))),

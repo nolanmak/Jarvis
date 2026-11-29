@@ -580,6 +580,43 @@ test("romantic never appears in any JSON or export payload, and filtering by it 
   assert.deepEqual(exp.json.people.find((p) => p.slug === "blake-rivers").tags, ["investor"]);
 });
 
+// Visible text only: drop <title>/<script>/<style> elements, then every tag
+// (attributes such as title=, aria-label=, value=, data-*, href go with it).
+const visibleText = (html) =>
+  html
+    .replace(/<(title|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ");
+
+test("romantic renders as a red dot, never the visible word, on every owner HTML view", async (t) => {
+  const { call } = await startApp(t);
+  const views = {
+    table: "/people",
+    filtered: "/people?tag=romantic",
+    board: "/people?view=kanban",
+    roleBoard: "/people?view=kanban&group=role",
+    person: "/people/avery-stone",
+    stats: "/people/stats",
+  };
+  for (const [name, url] of Object.entries(views)) {
+    const res = await call("GET", url);
+    assert.equal(res.status, 200, name);
+    assert.ok(!/romantic/i.test(visibleText(res.text)), `${name}: visible "romantic" text`);
+  }
+  const dot = /<span class="j-tag-dot" role="img" aria-label="romantic" title="romantic" style="[^"]*background:#ef4444/;
+  const table = (await call("GET", "/people")).text;
+  assert.match(table, dot, "table chip");
+  assert.match(table, /<option value="romantic"[^>]*title="romantic"[^>]*aria-label="romantic"[^>]*>●<\/option>/, "filter option");
+  const board = (await call("GET", "/people?view=kanban")).text;
+  assert.match(board, /data-column="romantic"[\s\S]*?<h2[^>]*title="romantic"[^>]*><span class="j-tag-dot"/, "board heading");
+  const page = (await call("GET", "/people/avery-stone")).text;
+  assert.match(page, dot, "person header");
+  assert.match(page, /name="tags_user" value="romantic"[^>]*aria-label="romantic"[^>]*> <span class="j-tag-dot"/, "edit checkbox");
+  const stats = (await call("GET", "/people/stats")).text;
+  assert.match(stats, /<circle [^>]*style="fill:#ef4444" role="img" aria-label="romantic">/, "stats row label");
+  // Other tags keep their words.
+  assert.match(visibleText(table), /\bfriend\b/);
+});
+
 test("the owner-authenticated HTML views do show romantic", async (t) => {
   const { call } = await startApp(t);
   const list = await call("GET", "/people");

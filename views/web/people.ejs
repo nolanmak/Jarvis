@@ -10,7 +10,7 @@
     <label class="flex flex-col text-xs text-j-faint">Tag
       <select name="tag" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
         <option value="">All tags</option>
-        <% vocabulary.forEach((t) => { %><option value="<%= t %>"<%= filters.tag === t ? ' selected' : '' %>><%= t %></option><% }) %>
+        <% vocabulary.forEach((t) => { %><option value="<%= t %>"<%= filters.tag === t ? ' selected' : '' %><% if (ownerOnlyTags.includes(t)) { %> title="<%= t %>" aria-label="<%= t %>" style="color:#ef4444"<% } %>><%= tagText(t) %></option><% }) %>
         <option value="untagged"<%= filters.tag === 'untagged' ? ' selected' : '' %>>untagged</option>
       </select></label>
     <label class="flex flex-col text-xs text-j-faint">Role
@@ -34,7 +34,7 @@
   <div class="flex gap-3 overflow-x-auto pb-4" style="scroll-snap-type:x proximity">
     <% columns.forEach((col) => { %>
     <section class="flex w-64 flex-none flex-col gap-2 rounded-xl bg-j-panel p-2" data-column="<%= col.key %>" style="scroll-snap-align:start">
-      <h2 class="j-section" style="padding:4px 6px"><%= col.label %> <span class="text-j-faint">· <%= col.people.length %></span></h2>
+      <h2 class="j-section" style="padding:4px 6px"<% if (group !== 'role' && !byStage && ownerOnlyTags.includes(col.key)) { %> title="<%= col.key %>"<% } %>><%- group !== 'role' && !byStage ? tagLabel(col.key) : esc(col.label) %> <span class="text-j-faint">· <%= col.people.length %></span></h2>
       <% col.people.forEach((p) => { %>
       <a href="/people/<%= encodeURIComponent(p.slug) %>" class="j-card" style="padding:10px;gap:4px">
         <span class="font-semibold"><%= p.name %></span>
