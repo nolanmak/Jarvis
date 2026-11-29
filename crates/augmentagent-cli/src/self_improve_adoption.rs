@@ -38,7 +38,7 @@ pub(super) fn source_references(row:&serde_json::Value,repository:&str)->Vec<u64
         .filter_map(|issue| {
             let number=issue.get("number")?.as_u64().filter(|n|*n>0)?;
             let url=issue.get("url")?.as_str()?;
-            url.eq_ignore_ascii_case(&format!("https://github.com/{repository}/issues/{number}")).then_some(number)
+            repository_identity::same_repository_url(url,repository,"issues",number).then_some(number)
         }).collect()
 }
 

@@ -32,7 +32,7 @@ fn routed_sources(row:&serde_json::Value,repository:&str,pr:u64,source:Option<u6
         linked_claims::validate_reference(reference)?;
         let number=reference["number"].as_u64().filter(|n|*n>0).context("automatic PR source number malformed")?;
         let raw=reference["url"].as_str().context("automatic PR source URL unavailable")?;
-        ensure!(raw.eq_ignore_ascii_case(&format!("https://github.com/{repository}/issues/{number}")),
+        ensure!(repository_identity::same_repository_url(raw,repository,"issues",number),
             "cross-repository automatic source is unsupported");
         sources.insert(number);
     }
