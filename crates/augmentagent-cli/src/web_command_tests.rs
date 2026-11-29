@@ -125,6 +125,7 @@ async fn web_search_command_matches_discord_without_a_model_call() {
     for (turn, text) in [
         ("list", "/search list"),
         ("status", "/search status"),
+        ("auto", "/search provider auto"),
         ("reset", "/search reset"),
         ("bad", "/search nonsense"),
     ] {
@@ -146,7 +147,7 @@ async fn web_loops_command_matches_discord_without_a_model_call() {
     // The dashboard is owner-authenticated, so the Discord allowlist guard
     // is satisfied; the unknown-subcommand reply is deterministic.
     let text = "!loops bogus";
-    let discord = augmentagent_approval_discord::process_loops::handle(text, true).await;
+    let discord = augmentagent_approval_discord::handle_process_command(text, true).await;
     assert_eq!(web.say("bogus", text).await, discord);
     let list = web.say("list", "!loops").await;
     assert!(!list.contains("disabled"), "{list}");

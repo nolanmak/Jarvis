@@ -34,7 +34,7 @@ pub mod phone;
 pub mod autoship;
 pub mod nonce;
 pub mod phone_delivery;
-pub mod process_loops;
+mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
@@ -605,6 +605,14 @@ pub trait QueryHandler: Send + Sync {
         _cx: owner_text::OwnerCommandCtx,
         _text: &str,
     ) -> Option<owner_text::OwnerCommandOutcome> {
+        None
+    }
+
+    /// #2874 — an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, asked before any model call. `Some`
+    /// is the reply, stored as the turn's answer; `None` sends the text to
+    /// the model.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }
 

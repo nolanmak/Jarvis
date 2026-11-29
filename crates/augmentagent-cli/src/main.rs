@@ -33,6 +33,7 @@ mod local_phone;
 mod web_surface;
 mod web_surface_transport;
 mod web_turn_runner;
+mod web_commands;
 mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
@@ -12384,6 +12385,10 @@ impl QueryHandler for WikiQuerier {
             augmentagent_store::yolo_threads::mark(cx.channel_id),
             &yolo_turn::facts(),
         )
+    }
+
+    async fn web_owner_command(&self, thread_id: &str, turn_id: &str, text: &str) -> Option<String> {
+        web_commands::run(self, thread_id, turn_id, text).await
     }
 
     fn yolo_tag(&self) -> String {
