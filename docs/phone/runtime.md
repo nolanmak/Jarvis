@@ -249,7 +249,7 @@ rejects missing targets, zero/insufficient executed tests, skipped required test
 and nonzero exits. Entire integration targets must be unfiltered; explicitly
 named CLI test modules may filter only unrelated tests in the shared binary. The `phone` job in `.github/workflows/rust.yml` runs the required targets on
 Linux for every PR; `channels (macos-latest)` in `.github/workflows/macos.yml`
-runs them on macOS for every push to `main`, nightly, on demand, and on PRs
+runs them on macOS batched on `main`, nightly, on demand, and on PRs
 that touch macOS-sensitive paths. A workflow definition is not a passing CI run; neither offline
 CI nor local sockets substitute for the issue's live acceptance matrix.
 
