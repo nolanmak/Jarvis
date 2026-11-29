@@ -4334,7 +4334,7 @@
   {
     "id": "cli:stale-pr-sweep",
     "source": "crates/augmentagent-cli/src/main.rs",
-    "linux_baseline": "Linux runs augmentagent stale-pr-sweep from a systemd timer every 10 minutes; it finishes and merges stale pull requests independently of the auto-ship worker.",
+    "linux_baseline": "Linux runs augmentagent stale-pr-sweep from a systemd timer every 2 minutes; it finishes and merges stale pull requests independently of the auto-ship worker.",
     "macos_target": "Mac exposes the same command; a launchd schedule is not installed, so it runs by hand only.",
     "prerequisites": [
       "Rust CLI",
@@ -4349,7 +4349,7 @@
   {
     "id": "installer:install-stale-prs.sh",
     "source": "scripts/install-stale-prs.sh",
-    "linux_baseline": "Linux install-stale-prs.sh installs the augmentagent-stale-prs systemd timer (every 10 minutes).",
+    "linux_baseline": "Linux install-stale-prs.sh installs the augmentagent-stale-prs systemd timer (every 2 minutes).",
     "macos_target": "Mac install-stale-prs.sh installs nothing and says so; a launchd equivalent is not implemented.",
     "prerequisites": [
       "feature-specific runtime",

@@ -123,6 +123,14 @@ pub(super) struct Tracked {
     /// The reviewer's finding for the builder to address, bound to a head.
     #[serde(default)]
     pub rework: Option<(String, String)>,
+    /// The change the reviewer approved, as (diff fingerprint, reason). It is
+    /// bound to the diff, not the head, so bringing the branch up to date with
+    /// `main` does not need a second review.
+    #[serde(default)]
+    pub approved: Option<(String, String)>,
+    /// The head whose diff was last matched against `approved`.
+    #[serde(default)]
+    pub seen_head: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -230,6 +238,18 @@ pub(super) fn eligible(raw: &str, now: DateTime<Utc>, allowlist: &[String]) -> V
     prs.sort_by_key(|pr| pr.number);
     prs.dedup_by_key(|pr| pr.number);
     prs
+}
+
+/// Identifies a change across merges of `main`: the diff without the blob ids
+/// and hunk positions that move when unrelated lines land around it.
+pub(super) fn diff_fingerprint(diff: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for line in diff.lines().filter(|line| !line.starts_with("index ") && !line.starts_with("@@")) {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// The open PR whose head branch is `base`, if any.
@@ -528,6 +548,43 @@ impl Sweep<'_> {
         self.build_round(pr, &task, "Address review finding").await
     }
 
+    /// The reviewer's approval of the PR's current change, asking only when
+    /// this change has not been reviewed yet. `None` means it was rejected and
+    /// the finding is recorded for the builder.
+    async fn approval(&self, pr: &Pr, state: &mut State) -> Result<Option<String>> {
+        let tracked = state.prs.get(&pr.number).cloned().unwrap_or_default();
+        if tracked.seen_head.as_deref() == Some(pr.head.as_str()) {
+            if let Some((_, reason)) = &tracked.approved {
+                return Ok(Some(reason.clone()));
+            }
+        }
+        let diff = self.diff(pr).await?;
+        let fingerprint = diff_fingerprint(&diff);
+        if let Some((approved, reason)) = tracked.approved {
+            if approved == fingerprint {
+                state.prs.entry(pr.number).or_default().seen_head = Some(pr.head.clone());
+                return Ok(Some(reason));
+            }
+        }
+        let prompt = format!("Pull request #{}: {}\n\nDescription:\n{}\n\n```diff\n{diff}\n```",
+            pr.number, pr.title, truncate(&pr.body, 4000));
+        let verdict = parse_verdict(&self.agent.judge(REVIEW_SYSTEM_PROMPT, &prompt).await?);
+        let entry = state.prs.entry(pr.number).or_default();
+        match verdict {
+            Some((word, reason)) if word == "APPROVE" => {
+                entry.approved = Some((fingerprint, reason.clone()));
+                entry.seen_head = Some(pr.head.clone());
+                Ok(Some(reason))
+            }
+            Some((word, reason)) if word == "REJECT" => {
+                entry.approved = None;
+                entry.rework = Some((pr.head.clone(), reason));
+                Ok(None)
+            }
+            _ => anyhow::bail!("unparseable review verdict"),
+        }
+    }
+
     /// Advance one PR by one step.
     async fn advance(&mut self, pr: &Pr, all: &[Pr], state: &mut State, report: &mut Report) -> Result<()> {
         let ahead = self.ahead_of_main(&pr.head).await?;
@@ -590,10 +647,8 @@ impl Sweep<'_> {
                     if self.rework(pr, &finding).await? { report.advanced.push(pr.number); } else { report.waiting.push(pr.number); }
                     return Ok(());
                 }
-                let prompt = format!("Pull request #{}: {}\n\nDescription:\n{}\n\n```diff\n{}\n```",
-                    pr.number, pr.title, truncate(&pr.body, 4000), self.diff(pr).await?);
-                match parse_verdict(&self.agent.judge(REVIEW_SYSTEM_PROMPT, &prompt).await?) {
-                    Some((word, reason)) if word == "APPROVE" => {
+                match self.approval(pr, state).await? {
+                    Some(reason) => {
                         self.gh(&["pr", "merge", &number, "--merge", "--match-head-commit", &pr.head]).await?;
                         self.comment(pr, &format!("merged after sitting {} days. Required checks were green and the \
                             reviewer approved: {reason}", pr.idle_days)).await;
@@ -602,14 +657,20 @@ impl Sweep<'_> {
                         state.last_scan_ms = None;
                         report.merged.push(pr.number);
                     }
-                    Some((word, reason)) if word == "REJECT" => {
-                        state.prs.entry(pr.number).or_default().rework = Some((pr.head.clone(), reason));
-                        report.waiting.push(pr.number);
-                    }
-                    _ => anyhow::bail!("unparseable review verdict"),
+                    None => report.waiting.push(pr.number),
                 }
             }
-            Step::Wait(_) => report.waiting.push(pr.number),
+            Step::Wait(_) => {
+                // Review while the checks run, so the merge can follow the
+                // moment they pass. On a busy `main` the PR is only current
+                // for minutes, and a review started then would miss them.
+                if base == Base::Main && !pr.conflicting && rework.is_none() {
+                    if let Err(error) = self.approval(pr, state).await {
+                        warn!(pr = pr.number, "stale PR sweep: early review failed: {error:#}");
+                    }
+                }
+                report.waiting.push(pr.number);
+            }
             Step::GiveUp(reason) => {
                 self.comment(pr, &format!("stopping work on this PR: {reason}. It stays open and labelled \
                     `{MANUAL_ENGINEERING_LABEL}` for a person to finish or close.")).await;
@@ -981,6 +1042,34 @@ mod tests {
             vec!["api repos/o/r/issues/70"; 2], "only the source issue is read: {calls}");
         assert!(agent.calls.lock().unwrap().is_empty());
         assert!(State::load(&dir.path().join("state.json")).prs.is_empty(), "nothing is tracked");
+    }
+
+    #[tokio::test]
+    async fn a_pr_reviewed_while_checks_run_merges_without_a_second_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut running = with(row(1, OLD), "mergeStateStatus", "BLOCKED".into());
+        running["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "IN_PROGRESS"});
+        let gh = fake_gh(dir.path(), serde_json::json!([running]));
+        let agent = agent("VERDICT: APPROVE | reads fine");
+        let first = pass(dir.path(), &gh, &agent).await;
+        assert_eq!((first.merged.len(), first.waiting), (0, vec![1]));
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "reviewed while the checks run");
+        // Checks pass on a new head: main was merged in, the change is the same.
+        std::fs::write(dir.path().join("open.json"),
+            serde_json::json!([with(row(1, OLD), "headRefOid", "head1b".into())]).to_string()).unwrap();
+        let second = pass(dir.path(), &gh, &agent).await;
+        assert_eq!(second.merged, vec![1]);
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "the approval follows the change, not the head");
+        assert!(log(dir.path()).contains("pr merge 1 --merge --match-head-commit head1b"));
+    }
+
+    #[test]
+    fn fingerprint_ignores_positions_but_not_content() {
+        let a = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1,2 +1,3 @@\n+fn a() {}\n";
+        let moved = "diff --git a/x b/x\nindex 333..444 100644\n@@ -9,2 +9,3 @@\n+fn a() {}\n";
+        let changed = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1,2 +1,3 @@\n+fn b() {}\n";
+        assert_eq!(diff_fingerprint(a), diff_fingerprint(moved));
+        assert_ne!(diff_fingerprint(a), diff_fingerprint(changed));
     }
 
     #[tokio::test]

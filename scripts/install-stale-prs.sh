@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the stale PR sweep (docs/autoship/stale-pr-sweep.md) as a
-# systemd --user timer that wakes it every 10 minutes. The sweep decides for
+# systemd --user timer that wakes it every 2 minutes. The sweep decides for
 # itself what is due. The short interval matters once a PR is being worked: a
 # merge needs green checks on a head that is current with main, and on a busy
 # main that window can be minutes long. Linux only: the sweep runs where auto-ship runs.
@@ -43,11 +43,11 @@ UNIT_EOF
 
 cat > "$UNIT_DIR/$TIMER_NAME" <<TIMER_EOF
 [Unit]
-Description=Wake the AugmentAgent stale PR sweep every 10 minutes
+Description=Wake the AugmentAgent stale PR sweep every 2 minutes
 
 [Timer]
-OnCalendar=*:0/10
-RandomizedDelaySec=60
+OnCalendar=*:0/2
+RandomizedDelaySec=15
 Persistent=true
 Unit=$SERVICE_NAME
 
@@ -58,5 +58,5 @@ TIMER_EOF
 systemctl --user daemon-reload
 systemctl --user enable "$TIMER_NAME" >/dev/null
 systemctl --user restart "$TIMER_NAME"
-log "Installed $TIMER_NAME (every 10 minutes). Log: $LOG_DIR/stale-prs.log"
+log "Installed $TIMER_NAME (every 2 minutes). Log: $LOG_DIR/stale-prs.log"
 log "Run now: systemctl --user start $SERVICE_NAME   Uninstall: ./scripts/uninstall-stale-prs.sh"

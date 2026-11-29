@@ -1,7 +1,7 @@
 # Stale PR sweep
 
 The stale PR sweep finishes pull requests nobody is working. It is its own
-command, `augmentagent stale-pr-sweep`, on its own timer, every 10 minutes. It does not
+command, `augmentagent stale-pr-sweep`, on its own timer, every 2 minutes. It does not
 use the issue lanes: no workflow lease, no adoption, no issue scheduling. A
 busy auto-ship worker cannot delay it, and it cannot delay the worker.
 
@@ -48,13 +48,18 @@ makes every commit, push and GitHub change itself, and GitHub's required checks
 are the test gate. A merge names the reviewed head, so a push after the review
 stops it.
 
-## Why every 10 minutes
+## Why every 2 minutes, and why the review runs early
 
 A run with nothing to work costs one PR listing. Once a PR is being worked the
 short interval is what lets it merge: branch protection wants green required
 checks on a head that is current with `main`, and when `main` moves about as
 often as CI finishes, that window is short. An hourly run kept finding the PR
 behind again and restarting its checks.
+
+For the same reason the reviewer reads the diff while the checks are still
+running. The approval is tied to the change itself (a fingerprint of the diff),
+not to the head commit, so merging `main` into the branch does not need a new
+review, and the sweep can merge on the first run after the checks pass.
 
 ## Limits
 
@@ -68,7 +73,7 @@ behind again and restarting its checks.
 
 | | |
 | --- | --- |
-| Timer | `augmentagent-stale-prs.timer`, every 10 minutes, installed by `scripts/install-stale-prs.sh` (the updater registers it) |
+| Timer | `augmentagent-stale-prs.timer`, every 2 minutes, installed by `scripts/install-stale-prs.sh` (the updater registers it) |
 | By hand | `./scripts/stale-pr-sweep.sh` |
 | See what it would do | `./scripts/stale-pr-sweep.sh --dry-run true` |
 | One PR, stale or not | `./scripts/stale-pr-sweep.sh --pr 123` |
