@@ -145,7 +145,7 @@ fn one_to_one<'a>(conversations: &'a [Conversation], handle: &str) -> Option<&'a
 }
 
 /// The first `# Title` of a person page, else the slug.
-fn display_name(wiki_root: &Path, slug: &str) -> String {
+pub(crate) fn display_name(wiki_root: &Path, slug: &str) -> String {
     std::fs::read_to_string(wiki_root.join("people").join(format!("{slug}.md")))
         .ok()
         .and_then(|raw| {
@@ -651,7 +651,7 @@ fn pending_compose_card(
     ))
 }
 
-async fn post_card_now(store: &Store, action_id: &str) -> anyhow::Result<()> {
+pub(crate) async fn post_card_now(store: &Store, action_id: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let token = std::env::var("DISCORD_BOT_TOKEN")
         .ok()
