@@ -1,0 +1,8 @@
+<section class="j-pane j-inbox" data-pane-name="inbox" aria-label="Inbox">
+  <header class="j-head"><div class="j-head-title"><h1>Inbox <%- include('inbox-count', { id: 'inbox-count-head', count: unread, oob: false }) %></h1></div>
+    <button type="button" class="j-chip" hx-post="/web/inbox/read" hx-vals='{"all":"true"}' hx-target="#inbox" hx-swap="outerHTML">Mark all read</button>
+    <button type="button" class="j-btn j-inbox-close" data-pane-target="chat" aria-label="Close inbox" title="Close inbox">×</button></header>
+  <div class="j-scroll">
+    <%- include('inbox', { ...locals, oob: false }) %>
+  </div>
+</section>

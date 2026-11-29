@@ -204,3 +204,28 @@ export async function actionResolve(
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
 }
+
+export interface MarkReadResult { marked: number; unread: number }
+export interface NotificationActResult { summary: string; notification: Record<string, unknown>; unread: number }
+
+/** `notifications.mark_read` (#2873): the given ids, or every unread row. */
+export async function notificationsMarkRead(
+  args: { ids: number[] } | { all: true },
+  opts?: RequestOptions,
+): Promise<MarkReadResult> {
+  const res = await request("notifications.mark_read", args, RESPONSE_TIMEOUT_MS, opts);
+  return { marked: res.marked as number, unread: res.unread as number };
+}
+
+/** `notifications.act` (#2873): runs the row's control through the daemon's handler. */
+export async function notificationsAct(
+  args: { id: number; verb: string },
+  opts?: RequestOptions,
+): Promise<NotificationActResult> {
+  const res = await request("notifications.act", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return {
+    summary: res.summary as string,
+    notification: res.notification as Record<string, unknown>,
+    unread: res.unread as number,
+  };
+}

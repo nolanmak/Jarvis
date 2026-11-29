@@ -3926,6 +3926,90 @@
     "evidence": null
   },
   {
+    "id": "route:web/inbox:GET:/api/web/notifications",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/notifications with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/notifications with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise GET /api/web/notifications in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/inbox:POST:/api/web/notifications/read",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/notifications/read with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/notifications/read with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise POST /api/web/notifications/read in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/inbox:POST:/api/web/notifications/:id/act",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/notifications/:id/act with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/notifications/:id/act with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise POST /api/web/notifications/:id/act in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/inbox:GET:/web/inbox",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/inbox with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/inbox with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise GET /web/inbox in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/inbox:POST:/web/inbox/read",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/inbox/read with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/inbox/read with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise POST /web/inbox/read in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/inbox:POST:/web/inbox/:id/act",
+    "source": "src/web/inbox.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/inbox/:id/act with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/inbox/:id/act with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2873",
+    "test_plan": "Exercise POST /web/inbox/:id/act in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/routes:GET:/api/web/events",
     "source": "src/web/routes.ts",
     "linux_baseline": "Linux dashboard serves GET /api/web/events with its current auth and response contract.",

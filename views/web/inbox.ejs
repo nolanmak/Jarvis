@@ -1,0 +1,30 @@
+<div id="inbox" class="j-inbox-list" hx-get="/web/inbox" hx-trigger="sse:inbox_changed, every 60s, jarvis:refresh" hx-swap="outerHTML">
+<% if (!notifications.length) { %>
+  <div class="j-empty"><p class="j-empty-title">No notifications</p><p>Owner alerts, flags, digests, autoship progress and phone transcripts that Jarvis sends to Discord show up here too.</p></div>
+<% } %>
+<% notifications.forEach((n) => { const link = safeLink(n.link); %>
+  <article class="j-card j-notice<%= n.read_at ? '' : ' is-unread' %>" data-notification-id="<%= n.id %>">
+    <div class="j-card-head">
+      <% if (!n.read_at) { %><span class="j-unread-dot" aria-label="Unread"></span><% } %>
+      <span class="j-tag"><%= kindLabel(n.kind) %></span>
+      <span class="j-card-to"></span>
+      <time class="j-card-time" datetime="<%= new Date(n.updated_at).toISOString() %>"><%= shortTime(n.updated_at, now) %></time>
+    </div>
+    <p class="j-card-subject"><%= n.title %></p>
+    <% if (n.body) { %><div class="j-notice-body"><%- renderPlainText(n.body) %></div><% } %>
+    <% if (n.acted_summary) { %><p class="j-notice-acted"><%= n.acted_summary %></p><% } %>
+    <% if (n.actions.length) { %>
+    <form class="j-card-actions" hx-post="/web/inbox/<%= n.id %>/act" hx-target="#inbox" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <% n.actions.forEach((a, i) => { %><button type="submit" name="verb" value="<%= a.verb %>" class="j-btn-text<%= i === 0 ? ' j-btn-solid' : '' %>"><%= a.label %></button><% }) %>
+    </form>
+    <% } %>
+    <% if (!n.read_at || link) { %>
+    <div class="j-notice-foot">
+      <% if (link) { %><a class="j-notice-link" href="<%= link %>" target="_blank" rel="noopener noreferrer">Open in Discord <%- include('icon', { name: 'external' }) %></a><% } %>
+      <% if (!n.read_at) { %><button type="button" class="j-notice-read" hx-post="/web/inbox/read" hx-vals='{"ids":"<%= n.id %>"}' hx-target="#inbox" hx-swap="outerHTML">Mark read</button><% } %>
+    </div>
+    <% } %>
+  </article>
+<% }) %>
+</div>
+<% if (locals.oob) { %><%- include('inbox-count', { count: unread, oob: true }) %><%- include('inbox-count', { id: 'inbox-count-head', count: unread, oob: true }) %><%- include('inbox-count', { id: 'inbox-count-side', count: unread, oob: true }) %><% } %>

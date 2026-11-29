@@ -31,6 +31,49 @@ export interface ThreadLog {
   turns: WebTurn[];
 }
 
+export const DEFAULT_NOTIFICATION_LIMIT = 50;
+export const MAX_NOTIFICATION_LIMIT = 100;
+
+/** A notification button; the control it runs stays in the daemon. */
+export interface WebNotificationAction {
+  verb: string;
+  label: string;
+}
+
+/** One row of the daemon-owned inbox (#2873). */
+export interface WebNotification {
+  id: number;
+  kind: string;
+  title: string;
+  body: string;
+  actions: WebNotificationAction[];
+  link: string | null;
+  created_at: number;
+  updated_at: number;
+  read_at: number | null;
+  acted_verb: string | null;
+  acted_summary: string | null;
+  acted_at: number | null;
+}
+
+const NOTIFICATION_COLUMNS =
+  "id, kind, title, body, actions, link, created_at, updated_at, read_at, acted_verb, acted_summary, acted_at";
+
+function toNotification(row: Omit<WebNotification, "actions"> & { actions: string }): WebNotification {
+  let actions: WebNotificationAction[] = [];
+  try {
+    const parsed = JSON.parse(row.actions);
+    if (Array.isArray(parsed)) {
+      actions = parsed
+        .filter((a) => a && typeof a.verb === "string" && typeof a.label === "string")
+        .map((a) => ({ verb: a.verb, label: a.label }));
+    }
+  } catch {
+    // A malformed row shows without buttons.
+  }
+  return { ...row, actions };
+}
+
 interface ThreadRow extends Omit<WebThread, "pinned" | "archived"> {
   pinned: number;
   archived: number;
@@ -123,6 +166,35 @@ export class ReadDb {
         )
         .all(cursor) as Array<{ thread_id: string; updated_at: number }>,
     );
+  }
+
+  /** The inbox, newest update first. */
+  listNotifications(opts: { limit?: number; offset?: number } = {}): WebNotification[] {
+    const limit = Math.min(opts.limit ?? DEFAULT_NOTIFICATION_LIMIT, MAX_NOTIFICATION_LIMIT);
+    return this.read([], () =>
+      (this.db
+        .prepare(
+          `SELECT ${NOTIFICATION_COLUMNS} FROM web_notifications
+           ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`,
+        )
+        .all(limit, opts.offset ?? 0) as Array<Omit<WebNotification, "actions"> & { actions: string }>).map(toNotification),
+    );
+  }
+
+  unreadNotifications(): number {
+    return this.read(0, () =>
+      (this.db.prepare("SELECT COUNT(*) AS n FROM web_notifications WHERE read_at IS NULL").get() as { n: number }).n,
+    );
+  }
+
+  /** Watcher query: latest web_notifications.changed_at at or after `cursor`, or null. */
+  notificationsChangedSince(cursor: number): number | null {
+    return this.read(null, () => {
+      const row = this.db
+        .prepare("SELECT max(changed_at) AS changed_at FROM web_notifications WHERE changed_at >= ?")
+        .get(cursor) as { changed_at: number | null };
+      return row.changed_at;
+    });
   }
 
   /** Watcher query: latest web_threads.changed_at at or after `cursor`, or null. */
