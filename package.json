@@ -32,7 +32,7 @@
   "dependencies": {
     "@ai-sdk/groq": "^4.0.77",
     "@ai-sdk/provider": "^4.0.36",
-    "@composio/client": "^2.1.0",
+    "@composio/client": "^0.1.0-alpha.62",
     "@openai/agents": "^0.21.0",
     "@openai/agents-extensions": "^0.21.0",
     "better-sqlite3": "^13.0.3",
@@ -50,8 +50,8 @@
     "@types/multer": "^2.3.0",
     "@types/node": "^26.6.6",
     "nodemon": "^3.1.14",
-    "tailwindcss": "^4.3.4",
+    "tailwindcss": "^3.4.19",
     "ts-node": "^10.9.2",
-    "typescript": "^7.0.2"
+    "typescript": "^5.9.3"
   }
 }
