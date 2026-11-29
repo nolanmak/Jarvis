@@ -42,15 +42,23 @@ def resolve(value, matrix):
     return re.sub(r'\$\{\{(.*?)\}\}', replace, value)
 
 
-def on_main(github, prefix, head):
+def on_main(github, prefix, head, cache, repository):
     """`head` is main's tip or a first-parent ancestor of it. Auto-ship reads
     a recent main commit's CI while the tip's own run is still pending; a
-    diverged or unrelated commit is never main evidence."""
+    diverged or unrelated commit is never main evidence. The tip is read
+    fresh every time; ancestry between two exact commits cannot change, so
+    a confirmed one is not compared again."""
     branch = github.api(f'{prefix}/branches/main')['commit']['sha']
     if branch == head:
         return True
+    key = cache.key('onmain', repository, head, branch) if cache.key('onmain', repository, branch) else None
+    if cache.get(key) is True:
+        return True
     compared = github.api(f'{prefix}/compare/{head}...{branch}')
-    return compared.get('status') == 'ahead' and compared.get('behind_by') == 0
+    if compared.get('status') == 'ahead' and compared.get('behind_by') == 0:
+        cache.put(key, True)
+        return True
+    return False
 
 
 def expected_jobs(contract, changed, event):
@@ -123,8 +131,9 @@ def rate_limited(stderr):
 
 class Cache:
     """Controller-held answers to reads that cannot change: file bytes at a
-    commit SHA, a PR's changed paths at an exact head/base pair, and the jobs
-    of a completed run attempt. The controller passes prior answers in and
+    commit SHA, a PR's changed paths at an exact head/base pair, the jobs of
+    a completed run attempt, and that one exact commit is on main below
+    another. The controller passes prior answers in and
     keeps `updates`; mutable state (PR identity, run inventory, required
     branch checks) is always read fresh. Policy hashes are still compared on
     every observation, so a cached read never certifies anything by itself."""
@@ -217,7 +226,7 @@ def evaluate(request, github, cache=None):
             changed.extend(f['previous_filename'] for f in files if 'previous_filename' in f)
             cache.put(key, changed)
     else:
-        if not on_main(github, prefix, head):
+        if not on_main(github, prefix, head, cache, repository):
             raise ValueError('main source moved')
     if not pull:
         # The commit API exposes the diff to the first parent, including the
@@ -314,10 +323,13 @@ def evaluate(request, github, cache=None):
         current = github.api(f'{prefix}/pulls/{pr}')
         if current['head']['sha'] != head or current['base']['sha'] != pull['base']['sha'] or current['state'] != 'open':
             raise ValueError('PR moved during CI observation')
-    elif not on_main(github, prefix, head):
+    elif not on_main(github, prefix, head, cache, repository):
         raise ValueError('main moved during CI observation')
+    # `active`: a run of this commit is unfinished, so the verdict can change
+    # without a new run. The controller re-reads an older commit only then.
     return {'state': 'failed' if failures else 'pending' if pending else 'passed',
-            'head': head, 'failures': failures, 'receipts': receipts}
+            'head': head, 'failures': failures, 'receipts': receipts,
+            'active': any(r.get('status') != 'completed' for r in all_runs)}
 
 
 def main():

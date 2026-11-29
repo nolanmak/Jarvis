@@ -184,6 +184,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
