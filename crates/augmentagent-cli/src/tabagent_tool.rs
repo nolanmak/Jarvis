@@ -31,6 +31,10 @@ use std::time::Duration;
 
 pub const URL_ENV: &str = "AUGMENTAGENT_TABAGENT_URL";
 pub const TOKEN_FILE_ENV: &str = "AUGMENTAGENT_TABAGENT_TOKEN_FILE";
+/// The TabAgent run id of the turn (nolanmak/tabagent#176), set by the
+/// daemon on the MCP child and sent as `x-tabagent-run` on every request, so
+/// the dashboard can find the turn's browser recordings (#2845).
+pub const RUN_ENV: &str = "AUGMENTAGENT_TABAGENT_RUN";
 /// TabAgent's daemon binds here and accepts only a `127.0.0.1:<port>` or
 /// `localhost:<port>` Host header.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:47615";
@@ -136,6 +140,9 @@ pub(crate) fn configure_with(
         return;
     };
     let mut env = json!({URL_ENV: base.as_str().trim_end_matches('/'), TOKEN_FILE_ENV: file});
+    if let Some(run) = run_id(ctx) {
+        env[RUN_ENV] = json!(run);
+    }
     if let Some(route) = crate::tabagent_handoff::route_path() {
         match ctx.channel_id {
             Some(channel) => {
@@ -176,6 +183,28 @@ pub(crate) fn configure_with(
 
 fn valid_session(session: &str) -> bool {
     !session.is_empty() && session.len() <= 100 && session.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// TabAgent's run id format: `[A-Za-z0-9:_-]{1,128}`. TabAgent refuses
+/// anything else with 400, so an id that does not match is never sent.
+pub fn valid_run_id(run: &str) -> bool {
+    (1..=128).contains(&run.len())
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+/// The run id for a turn: the dashboard's turn ref `web:<turn_id>` for a web
+/// turn (session `web:<thread_id>:<turn_id>`, see
+/// [`crate::web_turn_runner::web_audit_ctx`]). Other surfaces have no replay
+/// view yet and send no run id.
+pub fn run_id(ctx: &AuditCtx) -> Option<String> {
+    if ctx.channel_id.is_some() {
+        return None;
+    }
+    let (_thread, turn) = ctx.session_id.strip_prefix("web:")?.rsplit_once(':')?;
+    let run = format!("web:{turn}");
+    (!turn.is_empty() && valid_run_id(&run)).then_some(run)
 }
 
 /// The explicit file, else `$XDG_CONFIG_HOME` (or `~/.config`)
@@ -507,6 +536,8 @@ pub struct Server {
     base: reqwest::Url,
     credential: String,
     session: String,
+    /// `x-tabagent-run`, when the turn has a valid run id.
+    run: Option<String>,
     tools: Vec<String>,
     deadline: Duration,
     captcha_deadline: Duration,
@@ -529,6 +560,7 @@ impl Server {
             base,
             credential,
             session,
+            run: None,
             tools,
             deadline: call_deadline(""),
             captcha_deadline: call_deadline("captcha_solve"),
@@ -551,6 +583,14 @@ impl Server {
         self.deadline = default;
         self.captcha_deadline = captcha;
         self.handoff_deadline = handoff;
+        self
+    }
+
+    /// Tag every request (tool calls and `session/end`) with the turn's run
+    /// id. An id TabAgent would refuse is dropped here rather than failing
+    /// every browser call of the turn.
+    pub fn with_run(mut self, run: Option<String>) -> Self {
+        self.run = run.filter(|run| valid_run_id(run));
         self
     }
 
@@ -594,12 +634,16 @@ impl Server {
         name: &str,
         body: &Value,
     ) -> reqwest::RequestBuilder {
-        client
+        let request = client
             .post(self.endpoint(name))
             .bearer_auth(&self.credential)
             .header("x-tabagent-session", &self.session)
-            .header("x-tabagent-client", "jarvis")
-            .json(body)
+            .header("x-tabagent-client", "jarvis");
+        match &self.run {
+            Some(run) => request.header("x-tabagent-run", run),
+            None => request,
+        }
+        .json(body)
     }
 
     /// One attempt, never retried: a retry could repeat a navigation or
@@ -763,7 +807,8 @@ pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
         read_token(&file)?,
         session.to_string(),
         served_tools(tools),
-    );
+    )
+    .with_run(lookup(RUN_ENV));
     let channel = lookup(crate::tabagent_handoff::CHANNEL_ENV)
         .and_then(|c| c.parse::<u64>().ok())
         .map(crate::tabagent_handoff::Route::Discord);

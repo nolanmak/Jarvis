@@ -23,3 +23,24 @@ Both packages are licensed under the BSD Zero Clause License (0BSD).
 2. Copy the minified file here unmodified.
 3. Recompute the hash: `openssl dgst -sha384 -binary <file> | base64`.
 4. Update the table above and the `integrity` attribute in `views/partials/header.ejs`.
+
+## TabAgent replay player
+
+`tabagent-replay-player.js` plays a turn's browser recording in the dashboard
+(#2845). It is TabAgent's standalone `replay-player.js`, a dependency-free
+browser script, and is not listed in `package.json`. Unlike the htmx files it
+is not on the npm registry yet, so it was built from source with TabAgent's
+own build (`packages/bridge/build.mjs`) and a header comment naming the source
+was prepended. `test/webReplay.test.js` checks the hash below, and the
+`integrity` attribute in `views/web/app.ejs` must match.
+
+- Package: `@nolmak/tabagent` 0.2.0, player `TabAgentReplay.version` 1.0.0, recording format 1
+- Source: https://github.com/nolanmak/tabagent at commit `e1254e4929f48d10c8b6c225241fe430e935cefc`,
+  file `packages/bridge/dist/replay-player/replay-player.js`
+- License: MIT
+- SRI: `sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/`
+
+To update: build TabAgent (`npm run build -w @nolmak/tabagent`), copy the file
+here with the header comment updated, recompute the hash
+(`openssl dgst -sha384 -binary <file> | base64`), and update this section and
+`views/web/app.ejs`.

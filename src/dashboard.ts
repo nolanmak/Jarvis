@@ -73,6 +73,7 @@ import { accessModeEnabled, requireAuth } from "./security";
 import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
+import { createReplayRoutes } from "./web/replay";
 import { createPeopleRoutes } from "./web/people";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
@@ -158,6 +159,8 @@ router.use(createModelRouterRoutes());
 router.use(createWebRoutes());
 // GET / serves the Jarvis Dashboard app (#2717); legacy pages sit under "More".
 router.use(createFragmentRoutes());
+// A turn's TabAgent browser replay (#2845), loaded lazily by the log.
+router.use(createReplayRoutes());
 // People / CRM view and relationship stats (#2797).
 router.use(createPeopleRoutes());
 
