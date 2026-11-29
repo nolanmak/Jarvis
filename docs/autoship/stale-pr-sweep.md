@@ -1,7 +1,7 @@
 # Stale PR sweep
 
 The stale PR sweep finishes pull requests nobody is working. It is its own
-command, `augmentagent stale-pr-sweep`, on its own hourly timer. It does not
+command, `augmentagent stale-pr-sweep`, on its own timer, every 2 minutes. It does not
 use the issue lanes: no workflow lease, no adoption, no issue scheduling. A
 busy auto-ship worker cannot delay it, and it cannot delay the worker.
 
@@ -20,7 +20,7 @@ a source issue cannot be read, the PR is left for a later run.
 
 A picked-up PR is labelled `autoship-manual`, which keeps the issue lanes off
 it, and gets a comment saying the sweep has it. From then on the sweep works
-that PR on every hourly run until it is merged, closed or given up.
+that PR on every run until it is merged, closed or given up.
 
 ## What one run does to a PR
 
@@ -36,6 +36,7 @@ Each run takes the single next step for each PR it is working:
 | Conflicts with `main` | Merge `main`; the builder resolves the conflicts; push. |
 | Required checks failing | The builder fixes them from the failed CI logs; push. |
 | Required checks running | Wait. |
+| Required checks cancelled | Re-run the cancelled runs. |
 | Required checks green | A reviewer reads the diff. On approve, merge. On reject, the builder fixes the finding next run. |
 
 When a PR that is conflicting or failing is first picked up, a triage reviewer
@@ -46,6 +47,23 @@ The builder edits files in a throwaway checkout and runs no commands. The sweep
 makes every commit, push and GitHub change itself, and GitHub's required checks
 are the test gate. A merge names the reviewed head, so a push after the review
 stops it.
+
+## Why every 2 minutes, and why the review runs early
+
+A run with nothing to work costs one PR listing. Once a PR is being worked the
+short interval is what lets it merge: branch protection wants green required
+checks on a head that is current with `main`, and when `main` moves about as
+often as CI finishes, that window is short. An hourly run kept finding the PR
+behind again and restarting its checks.
+
+For the same reason the reviewer reads the diff while the checks are still
+running. The approval is tied to the change itself (a fingerprint of the diff),
+not to the head commit, so merging `main` into the branch does not need a new
+review, and the sweep can merge on the first run after the checks pass. The
+fingerprint drops the hunk positions that move when unrelated lines land
+around the change, but keeps the blob ids of a binary file, whose diff says
+only that it differs: without them any two binaries at one path would look
+like the same approved change.
 
 ## Limits
 
@@ -59,7 +77,7 @@ stops it.
 
 | | |
 | --- | --- |
-| Timer | `augmentagent-stale-prs.timer`, hourly, installed by `scripts/install-stale-prs.sh` (the updater registers it) |
+| Timer | `augmentagent-stale-prs.timer`, every 2 minutes, installed by `scripts/install-stale-prs.sh` (the updater registers it) |
 | By hand | `./scripts/stale-pr-sweep.sh` |
 | See what it would do | `./scripts/stale-pr-sweep.sh --dry-run true` |
 | One PR, stale or not | `./scripts/stale-pr-sweep.sh --pr 123` |

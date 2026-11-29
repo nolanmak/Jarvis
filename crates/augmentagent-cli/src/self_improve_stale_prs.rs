@@ -63,7 +63,7 @@ request's intent, and do not add unrelated changes. When you are done, reply wit
 you changed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Checks { Green, Red, Pending }
+pub(super) enum Checks { Green, Red, Pending, Cancelled }
 
 /// One open PR as the sweep sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +107,8 @@ pub(super) enum Step {
     UpdateBranch,
     ResolveConflicts,
     FixChecks,
+    /// Re-run check runs that were cancelled.
+    RerunChecks,
     Review,
     Wait(String),
     GiveUp(String),
@@ -118,9 +120,18 @@ pub(super) struct Tracked {
     pub rounds: u32,
     #[serde(default)]
     pub gave_up: bool,
-    /// The reviewer's finding for the builder to address, bound to a head.
+    /// The reviewer's finding for the builder to address, with the head it was
+    /// raised on. It stays until the builder has had a round at it.
     #[serde(default)]
     pub rework: Option<(String, String)>,
+    /// The change the reviewer approved, as (diff fingerprint, reason). It is
+    /// bound to the diff, not the head, so bringing the branch up to date with
+    /// `main` does not need a second review.
+    #[serde(default)]
+    pub approved: Option<(String, String)>,
+    /// The head whose diff was last matched against `approved`.
+    #[serde(default)]
+    pub seen_head: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -178,7 +189,10 @@ fn checks(row: &serde_json::Value) -> Checks {
         matches!(text("conclusion"), "FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE" | "ACTION_REQUIRED")
             || matches!(text("state"), "FAILURE" | "ERROR")
     });
-    if failed { Checks::Red } else { Checks::Pending }
+    // A cancelled run never finishes: nothing re-triggers it unless the head moves.
+    let cancelled = row["statusCheckRollup"].as_array().into_iter().flatten()
+        .any(|check| check["conclusion"].as_str() == Some("CANCELLED"));
+    if failed { Checks::Red } else if cancelled { Checks::Cancelled } else { Checks::Pending }
 }
 
 /// Every open PR the sweep may touch: same repository (GitHub's own flag), a
@@ -227,6 +241,35 @@ pub(super) fn eligible(raw: &str, now: DateTime<Utc>, allowlist: &[String]) -> V
     prs
 }
 
+/// Identifies a change across merges of `main`: the diff without the blob ids
+/// and hunk positions that move when unrelated lines land around it.
+pub(super) fn diff_fingerprint(diff: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    // A binary file's diff states only that it differs, so the blob ids on its
+    // `index` line are the only record of the content: keep that one line, or
+    // every change to the same binary path would share one fingerprint.
+    let mut index_line: Option<&str> = None;
+    for line in diff.lines() {
+        if line.starts_with("index ") {
+            index_line = Some(line);
+            continue;
+        }
+        if line.starts_with("@@") {
+            index_line = None;
+            continue;
+        }
+        let binary = line.starts_with("Binary files ") || line.starts_with("GIT binary patch");
+        if let Some(index) = index_line.take().filter(|_| binary) {
+            hasher.update(index.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// The open PR whose head branch is `base`, if any.
 pub(super) fn open_parent(prs: &[Pr], base: &str) -> Option<u64> {
     prs.iter().find(|pr| pr.branch == base).map(|pr| pr.number)
@@ -269,10 +312,23 @@ pub(super) fn next_step(pr: &Pr, ahead: u64, base: &Base, tracked: &Tracked) -> 
         "BLOCKED" => match pr.checks {
             Checks::Red => Step::FixChecks,
             Checks::Pending => Step::Wait("required checks are still running".into()),
+            Checks::Cancelled => Step::RerunChecks,
             Checks::Green => Step::GiveUp("every check is green but a branch rule still blocks the merge".into()),
         },
         other => Step::Wait(format!("GitHub has not computed mergeability yet ({other})")),
     }
+}
+
+/// The workflow runs behind a PR's cancelled checks, from `gh pr checks --json bucket,link`.
+pub(super) fn cancelled_runs(raw: &str) -> Vec<String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap_or_default();
+    let runs: std::collections::BTreeSet<String> = rows.iter()
+        .filter(|row| row["bucket"].as_str() == Some("cancel"))
+        // https://github.com/<owner>/<repo>/actions/runs/<run>/job/<job>
+        .filter_map(|row| row["link"].as_str()?.split("/runs/").nth(1)?.split('/').next().map(str::to_string))
+        .filter(|run| !run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit()))
+        .collect();
+    runs.into_iter().collect()
 }
 
 /// The model calls and the checkout work, separable from the decision logic.
@@ -510,6 +566,46 @@ impl Sweep<'_> {
         self.build_round(pr, &task, "Address review finding").await
     }
 
+    /// The reviewer's approval of the PR's current change, asking only when
+    /// this change has not been reviewed yet. `None` means it was rejected and
+    /// the finding is recorded for the builder.
+    async fn approval(&self, pr: &Pr, state: &mut State) -> Result<Option<String>> {
+        let tracked = state.prs.get(&pr.number).cloned().unwrap_or_default();
+        if tracked.seen_head.as_deref() == Some(pr.head.as_str()) {
+            if let Some((_, reason)) = &tracked.approved {
+                return Ok(Some(reason.clone()));
+            }
+        }
+        let diff = self.diff(pr).await?;
+        let fingerprint = diff_fingerprint(&diff);
+        if let Some((approved, reason)) = tracked.approved {
+            if approved == fingerprint {
+                state.prs.entry(pr.number).or_default().seen_head = Some(pr.head.clone());
+                return Ok(Some(reason));
+            }
+        }
+        let prompt = format!("Pull request #{}: {}\n\nDescription:\n{}\n\n```diff\n{diff}\n```",
+            pr.number, pr.title, truncate(&pr.body, 4000));
+        let verdict = parse_verdict(&self.agent.judge(REVIEW_SYSTEM_PROMPT, &prompt).await?);
+        let entry = state.prs.entry(pr.number).or_default();
+        match verdict {
+            Some((word, reason)) if word == "APPROVE" => {
+                entry.approved = Some((fingerprint, reason.clone()));
+                entry.seen_head = Some(pr.head.clone());
+                Ok(Some(reason))
+            }
+            Some((word, reason)) if word == "REJECT" => {
+                info!(pr = pr.number, %reason, "stale PR sweep: reviewer rejected");
+                entry.approved = None;
+                entry.rework = Some((pr.head.clone(), reason.clone()));
+                self.comment(pr, &format!("the reviewer will not approve this yet: {reason}\n\nThe builder \
+                    addresses it on the next run.")).await;
+                Ok(None)
+            }
+            _ => anyhow::bail!("unparseable review verdict"),
+        }
+    }
+
     /// Advance one PR by one step.
     async fn advance(&mut self, pr: &Pr, all: &[Pr], state: &mut State, report: &mut Report) -> Result<()> {
         let ahead = self.ahead_of_main(&pr.head).await?;
@@ -522,7 +618,9 @@ impl Sweep<'_> {
             return Ok(());
         }
         let number = pr.number.to_string();
-        let rework = tracked.rework.clone().filter(|(head, _)| head == &pr.head).map(|(_, finding)| finding);
+        // A finding outlives the head it was raised on: merging `main` in
+        // moves the head without touching the defect.
+        let rework = tracked.rework.clone().map(|(_, finding)| finding);
         let needs_builder = matches!(step, Step::ResolveConflicts | Step::FixChecks)
             || (step == Step::Review && rework.is_some());
         if needs_builder && self.builds_left == 0 {
@@ -550,6 +648,14 @@ impl Sweep<'_> {
                 self.gh(&["pr", "update-branch", &number]).await?;
                 report.advanced.push(pr.number);
             }
+            Step::RerunChecks => {
+                let raw = self.gh(&["pr", "checks", &number, "--json", "bucket,link"]).await?;
+                for run_id in cancelled_runs(&raw) {
+                    // The whole run, not `--failed`: that flag leaves cancelled jobs cancelled.
+                    self.gh(&["run", "rerun", &run_id]).await?;
+                }
+                report.advanced.push(pr.number);
+            }
             Step::ResolveConflicts | Step::FixChecks => {
                 self.builds_left -= 1;
                 state.prs.entry(pr.number).or_default().rounds += 1;
@@ -565,10 +671,8 @@ impl Sweep<'_> {
                     if self.rework(pr, &finding).await? { report.advanced.push(pr.number); } else { report.waiting.push(pr.number); }
                     return Ok(());
                 }
-                let prompt = format!("Pull request #{}: {}\n\nDescription:\n{}\n\n```diff\n{}\n```",
-                    pr.number, pr.title, truncate(&pr.body, 4000), self.diff(pr).await?);
-                match parse_verdict(&self.agent.judge(REVIEW_SYSTEM_PROMPT, &prompt).await?) {
-                    Some((word, reason)) if word == "APPROVE" => {
+                match self.approval(pr, state).await? {
+                    Some(reason) => {
                         self.gh(&["pr", "merge", &number, "--merge", "--match-head-commit", &pr.head]).await?;
                         self.comment(pr, &format!("merged after sitting {} days. Required checks were green and the \
                             reviewer approved: {reason}", pr.idle_days)).await;
@@ -577,14 +681,20 @@ impl Sweep<'_> {
                         state.last_scan_ms = None;
                         report.merged.push(pr.number);
                     }
-                    Some((word, reason)) if word == "REJECT" => {
-                        state.prs.entry(pr.number).or_default().rework = Some((pr.head.clone(), reason));
-                        report.waiting.push(pr.number);
-                    }
-                    _ => anyhow::bail!("unparseable review verdict"),
+                    None => report.waiting.push(pr.number),
                 }
             }
-            Step::Wait(_) => report.waiting.push(pr.number),
+            Step::Wait(_) => {
+                // Review while the checks run, so the merge can follow the
+                // moment they pass. On a busy `main` the PR is only current
+                // for minutes, and a review started then would miss them.
+                if base == Base::Main && !pr.conflicting && rework.is_none() {
+                    if let Err(error) = self.approval(pr, state).await {
+                        warn!(pr = pr.number, "stale PR sweep: early review failed: {error:#}");
+                    }
+                }
+                report.waiting.push(pr.number);
+            }
             Step::GiveUp(reason) => {
                 self.comment(pr, &format!("stopping work on this PR: {reason}. It stays open and labelled \
                     `{MANUAL_ENGINEERING_LABEL}` for a person to finish or close.")).await;
@@ -646,7 +756,11 @@ pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist:
     let mut state = State::load(state_path);
     let mut report = Report::default();
     // A tracked PR that is no longer open (merged or closed by someone) is done.
+    let tracked = state.prs.len();
     state.prs.retain(|number, _| all.iter().any(|pr| pr.number == *number));
+    if state.prs.len() != tracked && !dry_run {
+        state.save(state_path)?;
+    }
 
     if only.is_some() || scan_due(now, &state, days) {
         for pr in &all {
@@ -802,6 +916,18 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_checks_name_each_run_once() {
+        let raw = serde_json::json!([
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/11/job/1"},
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/11/job/2"},
+            {"bucket": "cancel", "link": "https://github.com/o/r/actions/runs/12/job/3"},
+            {"bucket": "pass", "link": "https://github.com/o/r/actions/runs/13/job/4"},
+            {"bucket": "cancel", "link": "https://example.com/external"},
+        ]).to_string();
+        assert_eq!(cancelled_runs(&raw), ["11", "12"]);
+    }
+
+    #[test]
     fn verdict_line_is_parsed() {
         assert_eq!(parse_verdict("thinking\n- VERDICT: approve | reads fine"), Some(("APPROVE".into(), "reads fine".into())));
         assert_eq!(parse_verdict("VERDICT: CLOSE"), Some(("CLOSE".into(), String::new())));
@@ -827,7 +953,9 @@ mod tests {
         red["statusCheckRollup"][0]["conclusion"] = "FAILURE".into();
         assert_eq!(next_step(&one(red.clone()), 3, &Base::Main, &fresh), Step::FixChecks);
         red["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "IN_PROGRESS"});
-        assert!(matches!(next_step(&one(red), 3, &Base::Main, &fresh), Step::Wait(_)));
+        assert!(matches!(next_step(&one(red.clone()), 3, &Base::Main, &fresh), Step::Wait(_)));
+        red["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "CANCELLED"});
+        assert_eq!(next_step(&one(red), 3, &Base::Main, &fresh), Step::RerunChecks);
         assert_eq!(next_step(&one(with(row(1, OLD), "isDraft", true.into())), 3, &Base::Main, &fresh), Step::MarkReady);
         let conflicting = one(with(row(1, OLD), "mergeable", "CONFLICTING".into()));
         assert_eq!(next_step(&conflicting, 3, &Base::Main, &fresh), Step::ResolveConflicts);
@@ -941,6 +1069,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pr_reviewed_while_checks_run_merges_without_a_second_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut running = with(row(1, OLD), "mergeStateStatus", "BLOCKED".into());
+        running["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "IN_PROGRESS"});
+        let gh = fake_gh(dir.path(), serde_json::json!([running]));
+        let agent = agent("VERDICT: APPROVE | reads fine");
+        let first = pass(dir.path(), &gh, &agent).await;
+        assert_eq!((first.merged.len(), first.waiting), (0, vec![1]));
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "reviewed while the checks run");
+        // Checks pass on a new head: main was merged in, the change is the same.
+        std::fs::write(dir.path().join("open.json"),
+            serde_json::json!([with(row(1, OLD), "headRefOid", "head1b".into())]).to_string()).unwrap();
+        let second = pass(dir.path(), &gh, &agent).await;
+        assert_eq!(second.merged, vec![1]);
+        assert_eq!(agent.calls.lock().unwrap().len(), 1, "the approval follows the change, not the head");
+        assert!(log(dir.path()).contains("pr merge 1 --merge --match-head-commit head1b"));
+    }
+
+    #[test]
+    fn fingerprint_ignores_positions_but_not_content() {
+        let a = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1,2 +1,3 @@\n+fn a() {}\n";
+        let moved = "diff --git a/x b/x\nindex 333..444 100644\n@@ -9,2 +9,3 @@\n+fn a() {}\n";
+        let changed = "diff --git a/x b/x\nindex 111..222 100644\n@@ -1,2 +1,3 @@\n+fn b() {}\n";
+        assert_eq!(diff_fingerprint(a), diff_fingerprint(moved));
+        assert_ne!(diff_fingerprint(a), diff_fingerprint(changed));
+    }
+
+    #[test]
+    fn fingerprint_separates_binary_changes_to_one_path() {
+        let binary = |blobs: &str| {
+            format!("diff --git a/logo.png b/logo.png\nindex {blobs} 100644\nBinary files a/logo.png and b/logo.png differ\n")
+        };
+        let one = binary("1111111..2222222");
+        assert_eq!(diff_fingerprint(&one), diff_fingerprint(&binary("1111111..2222222")));
+        assert_ne!(diff_fingerprint(&one), diff_fingerprint(&binary("1111111..3333333")),
+            "an approval of one binary must not cover different content at the same path");
+    }
+
+    #[tokio::test]
     async fn a_rejected_pr_records_the_finding_instead_of_merging() {
         let dir = tempfile::tempdir().unwrap();
         let gh = fake_gh(dir.path(), serde_json::json!([row(1, OLD)]));
@@ -968,6 +1135,18 @@ mod tests {
         let state = State::load(&dir.path().join("state.json"));
         assert_eq!(state.prs.len(), 2);
         assert!(state.last_scan_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_pr_closed_by_someone_else_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = fake_gh(dir.path(), serde_json::json!([]));
+        let mut state = State { last_scan_ms: Some(now().timestamp_millis()), ..State::default() };
+        state.prs.insert(9, Tracked::default());
+        state.save(&dir.path().join("state.json")).unwrap();
+        let report = pass(dir.path(), &gh, &agent("VERDICT: APPROVE | ok")).await;
+        assert_eq!(report, Report::default());
+        assert!(State::load(&dir.path().join("state.json")).prs.is_empty(), "the closed PR no longer holds a slot on disk");
     }
 
     #[tokio::test]
