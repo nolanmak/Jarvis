@@ -86,28 +86,31 @@ fn is_query_thread(kind: ChannelType, parent: Option<ChannelId>, query: ChannelI
         && parent == Some(query)
 }
 
-async fn is_query_conversation(ctx: &Context, msg: &Message, query: Option<ChannelId>) -> bool {
-    is_query_channel(ctx, msg.guild_id, msg.channel_id, query).await
+async fn is_query_conversation(ctx: &Context, msg: &Message, queries: &[ChannelId]) -> bool {
+    is_query_channel(ctx, msg.guild_id, msg.channel_id, queries).await
 }
 
+/// `channel_id` is one of `queries` or a thread directly under one.
 async fn is_query_channel(
     ctx: &Context,
     guild_id: Option<serenity::all::GuildId>,
     channel_id: ChannelId,
-    query: Option<ChannelId>,
+    queries: &[ChannelId],
 ) -> bool {
-    let Some(query) = query else { return false; };
-    if channel_id == query { return true; }
+    if queries.is_empty() { return false; }
+    if queries.contains(&channel_id) { return true; }
     let Some(guild_id) = guild_id else { return false; };
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(thread) = guild.threads.iter().find(|thread| thread.id == channel_id) {
-            return is_query_thread(thread.kind, thread.parent_id, query);
-        }
-    }
-    match channel_id.to_channel(&ctx.http).await {
-        Ok(Channel::Guild(channel)) => is_query_thread(channel.kind, channel.parent_id, query),
-        _ => false,
-    }
+    let cached = ctx.cache.guild(guild_id).and_then(|guild| {
+        guild.threads.iter().find(|thread| thread.id == channel_id).map(|t| (t.kind, t.parent_id))
+    });
+    let (kind, parent) = match cached {
+        Some(found) => found,
+        None => match channel_id.to_channel(&ctx.http).await {
+            Ok(Channel::Guild(channel)) => (channel.kind, channel.parent_id),
+            _ => return false,
+        },
+    };
+    queries.iter().any(|query| is_query_thread(kind, parent, *query))
 }
 
 pub struct Handler {
@@ -125,7 +128,7 @@ impl Handler {
         let Some(guild_id) = command.guild_id else {
             return "Voice requires a server channel; group calls and DMs are unsupported.".into();
         };
-        if !is_query_channel(ctx, Some(guild_id), command.channel_id, self.state.query_channel_id).await {
+        if !is_query_channel(ctx, Some(guild_id), command.channel_id, &self.state.conversation_channels()).await {
             return "Run `/voice` from the configured conversation channel or one of its threads.".into();
         }
         let Some(bridge) = &self.state.voice_bridge else {
@@ -315,6 +318,36 @@ pub fn failed_turn_reply(error: &impl std::fmt::Display, interrupted: bool) -> S
     }
 }
 
+/// #2413 — the prefix of a hosted bank-link URL. A hosted link authorizes a
+/// bank connection for whoever opens it, so a generated reply carrying one is
+/// never posted. Mirrors
+/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_URL` but kept local
+/// so the approval crate doesn't take a dependency on channel-core (the dep
+/// edge runs the other way); the test pins the two together.
+const HOSTED_LINK_URL: &str = "secure.plaid.com/";
+
+/// What we log and show for a reply [`HOSTED_LINK_URL`] made unsendable. The
+/// matched URL never reaches a log line, the notice, or the channel.
+const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
+
+/// Name the condition that makes `answer` unsendable whole, if any. The whole
+/// reply goes rather than the line carrying the link: an answer with that line
+/// removed is still an answer written around handing the link over.
+fn unsendable_reply_classification(answer: &str) -> Option<&'static str> {
+    answer
+        .contains(HOSTED_LINK_URL)
+        .then_some(HOSTED_LINK_CLASSIFICATION)
+}
+
+/// #2413 — the owner-facing text for a withheld reply. It names the
+/// classification and nothing of what matched.
+fn withheld_reply_notice(classification: &str) -> String {
+    format!(
+        "This answer was withheld before posting: it carried a {classification} that must not \
+         be published to a channel. Ask again without it."
+    )
+}
+
 /// Where to post the notice for an interrupted turn: its channel, and the
 /// message to reply to when the turn is a text turn (`<channel>:<message>`).
 /// Any other turn ID (speech) gets a channel-level notice. `None` only when
@@ -477,7 +510,20 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        if msg.author.bot {
+        // #2398 — a question the owner relayed through a trusted webhook.
+        // Decided first, from the webhook id alone, because the message is
+        // bot-authored and never carries the owner's id. `Some` only for a
+        // listed webhook posting in the query channel itself.
+        let relay = crate::relay::relayed_query(&crate::relay::trusted_ids(), crate::relay::Facts {
+            webhook_id: msg.webhook_id.map(|id| id.get()),
+            application_id: msg.application_id.map(|id| id.get()),
+            channel_id: msg.channel_id.get(),
+            is_dm: msg.guild_id.is_none(),
+            query_channel_id: self.state.query_channel_id.map(|id| id.get()),
+            bot_user_id: self.state.bot_user_id.get().map(|id| id.get()),
+            owner_configured: self.state.allowed_user_id.is_some(),
+        });
+        if msg.author.bot && relay.is_none() {
             if self.state.bot_user_id.get()==Some(&msg.author.id) {
                 if let Some(store)=self.state.store.as_ref() {
                     let surface=crate::imessage_owner::OwnerSurface::new(store.clone());
@@ -499,7 +545,7 @@ impl EventHandler for Handler {
             return;
         };
 
-        if !is_authorized(self.state.allowed_user_id, msg.author.id) {
+        if relay.is_none() && !is_authorized(self.state.allowed_user_id, msg.author.id) {
             debug!(
                 "ignoring message from unauthorized user {} (allowlist configured: {})",
                 msg.author.id.get(),
@@ -509,12 +555,29 @@ impl EventHandler for Handler {
         }
 
         let is_dm = msg.guild_id.is_none();
-        let in_query_channel = is_query_conversation(&ctx, &msg, self.state.query_channel_id).await;
+        let in_query_channel = is_query_conversation(&ctx, &msg, &self.state.conversation_channels()).await;
         if !is_dm && !in_query_channel {
             return;
         }
 
         let user_text = msg.content.trim().to_string();
+        // #2398 — a relayed message is a question and nothing else. Text that
+        // would be an owner command is refused here, before any dispatcher,
+        // and every dispatcher below is also skipped for it.
+        if let Some(webhook_id) = relay {
+            info!(via_relay = true, webhook_id, channel_id = %msg.channel_id, msg_id = %msg.id,
+                "discord query relayed through trusted webhook");
+            if crate::relay::is_command_like(&user_text) {
+                info!(via_relay = true, webhook_id, "relayed command refused");
+                let builder = CreateMessage::new().content(crate::relay::NO_COMMANDS)
+                    .reference_message(MessageReference::from((msg.channel_id, msg.id)));
+                if msg.channel_id.send_message(&ctx.http, builder).await.is_err() {
+                    warn!("failed to post relay command refusal");
+                }
+                return;
+            }
+        }
+        let relayed = relay.is_some();
         // #2219 — the yolo-thread gate. In a yolo thread only `/yolo`,
         // `/search` and plain text (a yolo turn) are handled; no other owner
         // command runs there. An unreadable registry pauses every thread under
@@ -523,7 +586,9 @@ impl EventHandler for Handler {
         let is_query_root = self.state.query_channel_id == Some(msg.channel_id);
         let thread_mark = augmentagent_store::yolo_threads::mark(msg.channel_id.get());
         let yolo_thread = thread_mark == augmentagent_store::yolo_threads::ThreadMark::Yes;
-        if thread_mark == augmentagent_store::yolo_threads::ThreadMark::Unknown && !is_dm && !is_query_root {
+        // Extra conversation channels are roots too: never yolo threads.
+        let is_conversation_root = is_query_root || self.state.extra_query_channel_ids.contains(&msg.channel_id);
+        if thread_mark == augmentagent_store::yolo_threads::ThreadMark::Unknown && !is_dm && !is_conversation_root {
             let builder = CreateMessage::new()
                 .content(format!("Yolo thread registry is unreadable ({}); threads are paused until it is fixed.",
                     augmentagent_store::yolo_threads::config_path().display()))
@@ -539,7 +604,7 @@ impl EventHandler for Handler {
             author: msg.author.id.get(), channel: msg.channel_id.get(), message: msg.id.get(),
             guild: msg.guild_id.map(|id| id.get()),
         };
-        if !yolo_thread {
+        if !yolo_thread && !relayed {
         match crate::autoship::dispatch(handler.as_ref(), &crate::autoship::DiscordTransport(Arc::clone(&ctx.http)),
             &autoship_context, &user_text).await {
             Ok(false) => {},
@@ -556,7 +621,7 @@ impl EventHandler for Handler {
             author_id: msg.author.id.get(),
             message_id: msg.id.get(),
         };
-        let phone_reply = if yolo_thread { None } else {
+        let phone_reply = if yolo_thread || relayed { None } else {
             crate::phone::dispatch(handler.as_ref(), &phone_context, &user_text).await
         };
         if let Some(reply) = phone_reply {
@@ -570,7 +635,7 @@ impl EventHandler for Handler {
         // Model selection is an owner control, never part of the model prompt.
         // This runs after the existing fail-closed allowlist and before any
         // attachment download or history collection.
-        let model_reply = if yolo_thread { None } else {
+        let model_reply = if yolo_thread || relayed { None } else {
             crate::phone::model_command(handler.as_ref(), &phone_context, &user_text).await
         };
         if let Some(reply) = model_reply {
@@ -591,7 +656,8 @@ impl EventHandler for Handler {
             is_query_channel: is_query_root,
             query_channel_id: self.state.query_channel_id.map(|channel| channel.get()),
         };
-        if let Some(outcome) = handler.owner_text_command(command_ctx, &user_text).await {
+        let owner_command = if relayed { None } else { handler.owner_text_command(command_ctx, &user_text).await };
+        if let Some(outcome) = owner_command {
             let reply = match outcome {
                 crate::owner_text::OwnerCommandOutcome::Reply(reply) => reply,
                 crate::owner_text::OwnerCommandOutcome::OpenYoloThread { intro } => {
@@ -651,7 +717,7 @@ impl EventHandler for Handler {
         // `!journal` — ShadowNote journaling write-back (#428).
         // Handled inline, never routed to wiki-ask. The slow
         // path (compose LLM call + KMS + AppSync) runs off the event loop.
-        if let Some(cmd) = crate::journal_cmd::parse_journal_command(&user_text) {
+        if let Some(cmd) = crate::journal_cmd::parse_journal_command(&user_text).filter(|_| !relayed) {
             use crate::journal_cmd::{JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
             let ops = self.state.journal_ops.clone();
             let ctx_for_history = ctx.clone();
@@ -709,7 +775,7 @@ impl EventHandler for Handler {
         // refusal in `process_loops::handle` covers the no-allowlist case
         // (without an allowlist, *anyone* DMing the bot could kill host
         // processes — refuse the command entirely in that mode).
-        if user_text == "!loops" || user_text.starts_with("!loops ") {
+        if !relayed && (user_text == "!loops" || user_text.starts_with("!loops ")) {
             let allowlist_active = self.state.allowed_user_id.is_some();
             let text = user_text.clone();
             let http = ctx.http.clone();
@@ -734,7 +800,7 @@ impl EventHandler for Handler {
         // inline; never routed to the wiki query handler.
         // Leading `/` is optional — `match_loop_prefix` accepts either form
         // as long as it's word-bounded (so `loops are nice` isn't matched).
-        if !yolo_thread && crate::loops::match_loop_prefix(&user_text).is_some() {
+        if !yolo_thread && !relayed && crate::loops::match_loop_prefix(&user_text).is_some() {
             let owner = msg.author.id.get().to_string();
             let channel_ref = msg.channel_id.get().to_string();
             let subcommand = crate::loops::match_loop_prefix(&user_text)
@@ -807,7 +873,9 @@ impl EventHandler for Handler {
             // attachments are registered under the wiki, which normal turns
             // read, and the model is text-only.
             let had_attachments = !images.is_empty() || !text_files.is_empty() || !docs.is_empty();
-            let (images, text_files, docs) = if yolo_thread {
+            // #2398 — nor does a relayed query: documents are registered
+            // under the wiki, which is a change the owner did not make.
+            let (images, text_files, docs) = if yolo_thread || relayed {
                 (Vec::new(), Vec::new(), Vec::new())
             } else {
                 (images, text_files, docs)
@@ -821,6 +889,12 @@ impl EventHandler for Handler {
             let mut current = build_prompt(&user_text, &downloaded_imgs, &downloaded_txts);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
+            }
+            if let Some(webhook_id) = relay {
+                if had_attachments {
+                    current.push_str("\n[attachments on a relayed message are not read]");
+                }
+                current = format!("{}{current}", crate::relay::prompt_note(webhook_id));
             }
             for notice in &extracted_docs.notices {
                 current.push('\n');
@@ -863,7 +937,12 @@ impl EventHandler for Handler {
                     crate::compute_inputs::SELECTED.scope(selected, crate::phone::answer_turn(handler.as_ref(), &phone_context, &audit_ctx, &history, &current)))),
             ).await;
             // Every message posted for a yolo turn starts with this line.
-            let yolo_tag = yolo_thread.then(|| handler.yolo_tag());
+            // A reply to a relayed query says so on its first line.
+            let yolo_tag = if yolo_thread {
+                Some(handler.yolo_tag())
+            } else {
+                relayed.then(|| crate::relay::REPLY_TAG.to_string())
+            };
             info!(%channel_id, %msg_id, success = result.is_ok(), "discord query completed");
 
             // Best-effort cleanup. Tempfiles aren't load-bearing for the reply
@@ -881,6 +960,22 @@ impl EventHandler for Handler {
 
             match result {
                 Ok(answer) => {
+                    // #2413 — refuse the answer whole before any of it is
+                    // prepared, posted or spoken.
+                    if let Some(classification) = unsendable_reply_classification(&answer) {
+                        warn!(%channel_id, %msg_id, classification, "withheld generated reply");
+                        let mut notice = withheld_reply_notice(classification);
+                        if let Some(tag) = &yolo_tag {
+                            notice = format!("{tag}\n{notice}");
+                        }
+                        let builder = CreateMessage::new()
+                            .content(notice)
+                            .reference_message(MessageReference::from((channel_id, msg_id)));
+                        if let Err(post_err) = channel_id.send_message(&*http, builder).await {
+                            warn!("failed to post withheld-reply notice: {post_err}");
+                        }
+                        return;
+                    }
                     // #440 — pull `ATTACH:` markers out of the answer and
                     // deliver the referenced wiki files on the first chunk.
                     let (mut answer, attachments) =
@@ -3435,6 +3530,52 @@ mod tests {
             "wiki query failed: reasoner chain exhausted for FullAgentic: claude: attempted"
         );
     }
+
+    /// #2413 — a generated reply carrying a hosted bank-link URL is withheld
+    /// whole: the link authorizes a bank connection for whoever opens it, and
+    /// a reply with the line removed would still be an answer written around
+    /// handing it over. The notice names the classification and never the URL,
+    /// and the gate runs before the answer is prepared for delivery, so
+    /// nothing is posted and no reply text leaves this handler.
+    #[test]
+    fn reply_containing_hosted_link_url_is_refused() {
+        let answer = "Open https://secure.plaid.com/hl/session-token to connect your bank, \
+                      then say so here.";
+        let classification =
+            unsendable_reply_classification(answer).expect("the hosted link must be refused");
+        let notice = withheld_reply_notice(classification);
+        assert!(notice.contains(classification), "the notice must name the classification: {notice}");
+        assert!(!notice.contains("plaid"), "the notice echoed the URL: {notice}");
+        assert!(!notice.contains("session-token"), "the notice echoed the URL: {notice}");
+
+        for sendable in [
+            "Thursday at 2 works on my end.",
+            "The overview is at https://plaid.example.com/docs/hosted-link.",
+            "",
+        ] {
+            assert_eq!(unsendable_reply_classification(sendable), None, "{sendable:?}");
+        }
+
+        // The refusal precedes every outbound step of the answer path:
+        // delivery preparation, chunking, the post, and the voice bridge.
+        let src = include_str!("event_handler.rs");
+        let start = src.find("async fn message(&self, ctx: Context").expect("message handler");
+        let handler = &src[start..start + src[start..].find("\n    }\n").expect("handler end")];
+        let gate = handler
+            .find("unsendable_reply_classification(&answer)")
+            .expect("the answer path must carry the #2413 gate");
+        let deliver = handler.find("prepare_answer_delivery(").expect("answer delivery");
+        assert!(gate < deliver, "the #2413 gate must precede answer delivery");
+
+        // The literal is duplicated from channel-core (the dep edge runs the
+        // other way); pin them together so neither can drift.
+        assert!(
+            include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs")
+                .contains(&format!("{HOSTED_LINK_URL:?}")),
+            "channel-core no longer classifies this hosted-link prefix"
+        );
+    }
+
     use augmentagent_docs::doc_command_for;
 
     #[test]

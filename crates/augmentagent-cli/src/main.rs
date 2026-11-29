@@ -29,8 +29,14 @@ mod phone_attention;
 mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
+// Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_surface;
+mod web_surface_transport;
+mod web_turn_runner;
 mod discord_phone;
 mod computer_tool;
+mod tabagent_handoff;
+mod tabagent_tool;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
@@ -43,6 +49,10 @@ mod discord_phone_session_tests;
 mod whatsapp_phone_session_tests;
 #[cfg(test)]
 mod surface_conformance_tests;
+#[cfg(test)]
+mod web_turn_runner_tests;
+#[cfg(test)]
+mod web_surface_action_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
@@ -80,7 +90,7 @@ use augmentagent_channel_email::sigextract::{
     SignatureExtractor,
 };
 use augmentagent_channel_email::{
-    GmailChannel, GmailChannelConfig, OutboundObserver,
+    ComposeQueueConfig, GmailChannel, GmailChannelConfig, OutboundObserver,
 };
 use augmentagent_channel_linkedin::{
     build_normshares_body, default_auth_path, is_linkedin_email, ConnectionRequestEngagement,
@@ -109,6 +119,8 @@ use async_trait::async_trait;
 mod whatsapp_history;
 mod whatsapp_phone;
 mod socialapi_compose_identity;
+#[cfg(test)]
+mod socialapi_compose_identity_approver_tests;
 mod messages_cmd;
 mod embeddings_cmd;
 mod triage_prefilter_cmd;
@@ -116,6 +128,7 @@ mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
 mod imessage_compose;
+mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
@@ -250,6 +263,16 @@ enum Cmd {
     },
     /// List active gmail accounts from the shared db.
     AccountsList,
+    /// Finish stale pull requests: bring each up to date, fix conflicts and
+    /// failing checks, and merge on green checks plus a reviewer LGTM.
+    StalePrSweep {
+        /// Log what would be done without changing anything.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        dry_run: bool,
+        /// Work only this pull request, whether or not it is stale.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
     /// Run opted-in auto-ship independently of the serving daemon.
     AutoPrWorker {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -735,7 +758,9 @@ enum Cmd {
     /// Rotate and compress the state dir's logs and append-only sinks
     /// (#1413): anything at `AUGMENTAGENT_LOG_ROTATE_MB` (default 50) or
     /// not rotated since last month. Rotated files are kept for
-    /// `AUGMENTAGENT_LOG_KEEP_MONTHS` (default 3).
+    /// `AUGMENTAGENT_LOG_KEEP_MONTHS` (default 3). The same pass covers the
+    /// scheduled-sync job logs (#1431) at `AUGMENTAGENT_SYNC_LOG_ROTATE_MB`
+    /// (default 10), keeping `AUGMENTAGENT_SYNC_LOG_KEEP` archives (default 5).
     LogRotate {
         /// Report what would happen; change nothing.
         #[arg(long, default_value_t = false)]
@@ -791,7 +816,7 @@ enum Cmd {
     #[command(hide = true)]
     ModelTool {
         #[arg(long)]
-        channel: u64,
+        channel: String,
         #[arg(long)]
         readiness: String,
     },
@@ -805,6 +830,18 @@ enum Cmd {
         #[arg(long)]
         unfiltered: String,
     },
+    /// Internal owner-authorized MCP server for TabAgent browser tools.
+    #[command(hide = true)]
+    TabagentTool {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        tools: String,
+    },
+    /// Print the loopback URL for TabAgent's `handoff.webhook`: Jarvis posts
+    /// each remote-handoff link it receives there to the owner in Discord.
+    /// Run `tabagent config handoff.webhook "$(augmentagent tabagent-handoff-url)"`.
+    TabagentHandoffUrl,
     /// Internal owner-authorized MCP server for Composio hosted consent links.
     #[command(hide = true)]
     ComposioAuthTool,
@@ -912,9 +949,10 @@ enum Cmd {
         #[command(subcommand)]
         op: loop_cmd::LoopOp,
     },
-    /// #1317 — the heartbeat: a periodic open-ended check-in that reads
-    /// `<wiki>/HEARTBEAT.md` and stays silent unless something needs the
-    /// operator. `run-once` wakes it now; `status --check` is a liveness
+    /// #1317/#2285 — the heartbeat: a daily safety net that surfaces things
+    /// that slipped through the cracks days ago, judged against
+    /// `<wiki>/HEARTBEAT.md`. `run-once` sweeps now; `items`, `done` and
+    /// `snooze` manage what it surfaced; `status --check` is a liveness
     /// probe for cron or an external healthcheck.
     Heartbeat {
         #[command(subcommand)]
@@ -1525,6 +1563,10 @@ enum WhatsappOp {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// #2829 — start a new WhatsApp message to a person (`me`, a wiki name,
+    /// or a number) as an approval card. Nothing is sent automatically:
+    /// Approve hands you the text and a WhatsApp link to send it.
+    Compose(whatsapp_compose::ComposeArgs),
 }
 
 #[derive(Subcommand)]
@@ -3062,7 +3104,7 @@ enum WikiOp {
     ///
     /// - Conversation and memory recall through the memory MCP server (search and read only, no memory writes).
     ///
-    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
+    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card), `whatsapp compose` (a WhatsApp message, as an approval card that hands you the text to send) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
     ///
     /// Some of these act outside the wiki: sending email, filing or commenting on GitHub issues, and changing or stopping loops. Calendar events, social DMs and comments, and iMessage texts are raised as Discord approval cards and happen only when approved.
     Ask {
@@ -3211,6 +3253,12 @@ async fn main() -> Result<()> {
     }
     if let Cmd::ComputeTool = cli.cmd { return compute_tool::serve(); }
     let _ = dotenvy::dotenv();
+    // #2422 — the iMessage poll loop resolves DM senders through the wiki
+    // identity index. Export `--wiki-dir` here, before anything spawns,
+    // instead of threading it through every poll signature.
+    if let Some(dir) = &cli.wiki_dir {
+        std::env::set_var(augmentagent_channel_imessage::WIKI_DIR_ENV, dir);
+    }
     // Send tracing to stderr so JSON-mode subcommands (consumed by the
     // dashboard via shell-out) don't get their stdout polluted with log
     // lines. Production systemd captures both streams to log files; in dev
@@ -3228,11 +3276,17 @@ async fn main() -> Result<()> {
         let pacing = linkedin_archive::pacing(page_delay_secs, hourly_requests, daily_requests);
         return linkedin_archive::dry_run(category.as_deref(), max_pages, refresh, pacing).await;
     }
-    if let Cmd::ModelTool { channel, ref readiness } = cli.cmd {
+    if let Cmd::ModelTool { ref channel, ref readiness } = cli.cmd {
         return model_tool::serve(channel, readiness);
     }
     if let Cmd::WebTool { ref conversation, ref tools, ref unfiltered } = cli.cmd {
         return web::tool::serve(conversation, tools, unfiltered == "1").await;
+    }
+    if let Cmd::TabagentTool { ref session, ref tools } = cli.cmd {
+        return tabagent_tool::serve(session, tools).await;
+    }
+    if let Cmd::TabagentHandoffUrl = cli.cmd {
+        return tabagent_handoff::print_url();
     }
     if let Cmd::Autopr { op: AutoprOp::RecoverAdoptionCache {ref workflow_db,apply,ref evidence,json} } = cli.cmd {
         let result=async {
@@ -3287,6 +3341,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Autopr { op: AutoprOp::Status { ref workflow, json } } = cli.cmd {
         std::process::exit(autoship_commands::run_status(workflow, json));
+    }
+    if let Cmd::StalePrSweep { dry_run, pr } = cli.cmd {
+        return self_improve::stale_pr_sweep(&std::env::current_dir()?, dry_run, pr).await;
     }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
@@ -4046,9 +4103,30 @@ async fn main() -> Result<()> {
             } else { None };
 
 
+            // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
+            if !dry_run {
+                if let Some(webhook) = tabagent_handoff::start(shutdown.clone()).await {
+                    tasks.push(webhook);
+                }
+            }
+
             if phone.is_none() {
                 if let Some(cleanup) = phone_runtime::cleanup_when_unavailable(store.clone(), dry_run) {
                     tasks.push(cleanup);
+                }
+            }
+
+            // Jarvis Dashboard socket: restart sweep, then listen.
+            if !dry_run {
+                let web_store = store.clone();
+                if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
+                    Arc::new(wiki_querier(build_reasoner(), wiki,
+                        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), web_store, false))
+                        as Arc<dyn QueryHandler>
+                }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
+                    "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
+                    as Arc<dyn ApprovalActionHandler>), shutdown.clone()) {
+                    tasks.push(worker);
                 }
             }
 
@@ -4097,6 +4175,13 @@ async fn main() -> Result<()> {
             // #1412 — drop action bodies that only repeat the stored email,
             // shortly after start and hourly, in small batches.
             tasks.push(tokio::spawn(db_compact::run_loop(Arc::clone(&store), shutdown.clone())));
+
+            // #2188 — finish Hosted Link sessions and import the newly linked
+            // accounts without a CLI step. Each tick skips while a `finance`
+            // command holds the lock, and costs nothing with no live session.
+            tasks.push(tokio::spawn(finance::worker_loop(
+                db_path.clone(), cli.wiki_dir.clone(), shutdown.clone(),
+            )));
 
             // #1434 — task leases recover at startup and at most 30 seconds
             // apart; retained compute artifacts expire after 24 hours.
@@ -5255,6 +5340,9 @@ async fn main() -> Result<()> {
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
             }
+            WhatsappOp::Compose(args) => {
+                whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
+            }
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -5959,8 +6047,10 @@ async fn main() -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Env { ref op, json } => env_cfg::run_env(op, json),
-        Cmd::ModelTool { channel, ref readiness } => model_tool::serve(channel, readiness),
+        Cmd::ModelTool { ref channel, ref readiness } => model_tool::serve(channel, readiness),
         Cmd::WebTool { ref conversation, ref tools, ref unfiltered } => web::tool::serve(conversation, tools, unfiltered == "1").await,
+        Cmd::TabagentTool { ref session, ref tools } => tabagent_tool::serve(session, tools).await,
+        Cmd::TabagentHandoffUrl => tabagent_handoff::print_url(),
         Cmd::ComposioAuthTool => composio_auth_tool::serve().await,
         Cmd::VoiceTool => voice_tool::serve(),
         Cmd::PhoneTool => Ok(augmentagent_phone::mcp::serve()?),
@@ -5968,6 +6058,7 @@ async fn main() -> Result<()> {
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
+        Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
             run_reasoner_selftest(prompt, profile.as_deref(), tool_probe).await,
         Cmd::Install { component } => installers::run_install(component).await,
@@ -8371,6 +8462,8 @@ async fn run_socialapi_dm(
     // message, so there is no platform message id to key on. `compose:`
     // mirrors the gmail convention and can never collide with a real one.
     let message_id = format!("compose:socialapi:dm:{conversation_id}");
+    // #2331 — read before posting, so the new card is never in this list.
+    let prior = socialapi_compose_identity::pending_compose_cards(&store, &conversation_id)?;
     let action_id = post_social_approval_card(
         &store,
         augmentagent_channel_socialapi::PLATFORM,
@@ -8384,6 +8477,9 @@ async fn run_socialapi_dm(
         &draft,
     )
     .await?;
+    // Only once the replacement card is up, as `gmail compose` does: a failed
+    // post leaves the earlier card live.
+    let superseded = socialapi_compose_identity::supersede_prior_compose_cards(&store, &prior);
     if json {
         println!(
             "{}",
@@ -8392,10 +8488,17 @@ async fn run_socialapi_dm(
                 "conversation_id": conversation_id,
                 "subject": subject,
                 "approval_card_posted": true,
+                "superseded": superseded,
             })
         );
     } else {
         println!("approval card posted to Discord (action {action_id})");
+        if !superseded.is_empty() {
+            println!(
+                "replaced {} earlier pending DM card(s) for this conversation",
+                superseded.len()
+            );
+        }
     }
     Ok(())
 }
@@ -10040,6 +10143,7 @@ async fn run_wiki_ask(cli: &Cli, question: String, post: bool) -> Result<()> {
     computer_ctx.channel_id = Some(serenity::model::id::ChannelId::new(1));
     computer_ctx.session_id = format!("local:{}", uuid::Uuid::new_v4());
     computer_tool::configure(&mut opts, &computer_ctx, &repo_root);
+    tabagent_tool::configure(&mut opts, &computer_ctx, &std::env::current_exe().context("current_exe")?);
     info!(wiki = %wiki_root.display(), "wiki ask");
     // #389 — same owner-rules preamble the Discord query path injects, so
     // CLI asks behave identically (and the injection is testable headless).
@@ -12027,6 +12131,7 @@ impl QueryHandler for WikiQuerier {
         let auth_bin = self.repo_root.join("target/release/augmentagent");
         #[cfg(not(test))]
         let auth_bin = std::env::current_exe()?;
+        tabagent_tool::configure(&mut opts, ctx, &auth_bin);
         composio_auth_tool::configure(
             &mut opts,
             ctx,
@@ -12384,6 +12489,8 @@ fn configure_newsletter_tools(
     let Some(url) = url else { return; };
     if newsletter::validated_url_for_agent(url).is_err() { return; }
     if !newsletter::trusted_request_id(&ctx.session_id) { return; }
+    // #2777 — a web request id is trusted only inside the web turn it names.
+    if ctx.session_id.starts_with("web:") && web_turn_runner::web_thread_scope().is_none() { return; }
     opts.env.push(("NEWSLETTERBUDDY_URL".into(), url.to_string()));
     opts.env.push(("NEWSLETTERBUDDY_REQUEST_ID".into(), ctx.session_id.clone()));
     let bin = std::env::current_exe().ok();
@@ -14709,13 +14816,17 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
-        let _ = self.store.reset_nudge_schedule(action_id);
+        // #2538 — only while still pending: a follow-up compose that retired
+        // this card mid-redraft must not be undone into a second live card.
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(e) => {
+                return ApprovalActionOutcome::Failed {
+                    message: format!("revise: persist failed: {e}"),
+                }
+            }
+        }
         tracing::info!(action_id, "socialapi revise: new draft persisted");
         ApprovalActionOutcome::Revised {
             email: action.email,
@@ -15092,6 +15203,16 @@ impl ReplyApprover {
         }
     }
 
+    /// #2538 — before Send / Revise runs (and is audited), give a card a
+    /// follow-up social DM compose replaced a live action where that is safe.
+    fn reopen_replaced_social_card(&self, action_id: &str, take_over: bool) {
+        match socialapi_compose_identity::reopen_replaced_card(&self.store, action_id, take_over) {
+            Ok(true) => info!(action_id, take_over, "socialapi dm: reopened replaced card"),
+            Ok(false) => {}
+            Err(e) => warn!(action_id, "socialapi dm: reopen replaced card failed: {e:#}"),
+        }
+    }
+
     fn skip_github(
         &self,
         action_id: &str,
@@ -15116,6 +15237,7 @@ impl ReplyApprover {
 #[async_trait]
 impl ApprovalActionHandler for ReplyApprover {
     async fn approve(&self, action_id: &str) -> ApprovalActionOutcome {
+        self.reopen_replaced_social_card(action_id, false);
         let outcome = self.audited(action_id, "approve", self.run_approve(action_id)).await;
         // Scheduled: Approve on a --send-at proposal armed the timer (#502)
         // — the card leaves the queue either way, so advance the carousel.
@@ -15145,6 +15267,7 @@ impl ApprovalActionHandler for ReplyApprover {
         // Revise does NOT advance the queue — the card stays active until the
         // user finally approves or skips. The instant-new-draft response is
         // handled by the broker's event handler from the Revised outcome.
+        self.reopen_replaced_social_card(action_id, true);
         self.audited(action_id, "revise", self.run_revise(action_id, feedback)).await
     }
 
@@ -15329,10 +15452,10 @@ impl ReplyApprover {
         if action.email.platform == imessage_send::PLATFORM {
             return self.approve_imessage(action_id, action).await;
         }
-        // #1765 — WhatsApp archive cards have no sender: Approve hands the
-        // owner the text to paste. Never the live sidecar, never Gmail.
+        // #1765 — WhatsApp archive and compose cards (#2829) go through the
+        // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
-            return whatsapp_history::approve(&self.store, action_id, &action);
+            return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
@@ -15511,13 +15634,18 @@ impl ReplyApprover {
     }
 
     fn recover_calendar_receipt(action: &augmentagent_store::ActionWithEmail) -> ApprovalActionOutcome {
-        // #1436 appends these two terminal lines only after confirmed creation.
-        // Use the last suffix so proposal text cannot shadow the saved receipt.
+        // #1436 appends these terminal lines only after confirmed creation
+        // (#2514 adds an optional trailing `meet:` line). Use the last suffix
+        // so proposal text cannot shadow the saved receipt.
         let receipt = action.action.draft_body.as_deref()
             .and_then(|body| body.rsplit_once("\ncreated: "))
             .and_then(|(_, suffix)| suffix.split_once("\nevent ID: "))
-            .filter(|(_, id)| !id.is_empty() && !id.chars().any(char::is_whitespace));
-        let Some((link, event_id)) = receipt else {
+            .map(|(link, rest)| match rest.split_once("\nmeet: ") {
+                Some((id, url)) => (link, id, augmentagent_channel_calendar::join_url(Some(url), None)),
+                None => (link, rest, None),
+            })
+            .filter(|(_, id, _)| !id.is_empty() && !id.chars().any(char::is_whitespace));
+        let Some((link, event_id, join_url)) = receipt else {
             // Historical false-success rows have no ID. Never create on a sent
             // row or rewrite history based on the old empty-link placeholder.
             return ApprovalActionOutcome::Failed {
@@ -15527,6 +15655,7 @@ impl ReplyApprover {
         ApprovalActionOutcome::CalendarCreated {
             event_id: event_id.into(),
             html_link: Self::calendar_account_link(Some(link), &action.email.from),
+            join_url,
             organizer_account: action.email.from.clone(),
             already_existed: true,
         }
@@ -15568,8 +15697,23 @@ impl ReplyApprover {
                 let html_link =
                     Self::calendar_account_link(created.html_link.as_deref(), &action.email.from);
                 let link = html_link.clone().unwrap_or_else(|| event_id.clone());
+                // #2514 — surface the Meet join URL so a follow-up email can
+                // carry it. Google normally echoes it on insert; if a Meet was
+                // requested and the echo lacks it, read the event back once.
+                let join_url = match created.join_url() {
+                    Some(url) => Some(url),
+                    None if draft.create_meeting_room => self
+                        .calendar
+                        .get_event(entity_id, "primary", &event_id)
+                        .await
+                        .map_err(|e| tracing::warn!(action_id, event_id, "Meet link read-back failed: {e}"))
+                        .ok()
+                        .and_then(|ev| ev.join_url()),
+                    None => None,
+                };
+                let meet_line = join_url.as_deref().map(|u| format!("\nmeet: {u}")).unwrap_or_default();
                 let base_body = action.action.draft_body.clone().unwrap_or_default();
-                let final_body = format!("{base_body}\ncreated: {link}\nevent ID: {event_id}");
+                let final_body = format!("{base_body}\ncreated: {link}\nevent ID: {event_id}{meet_line}");
                 if let Err(e) = self.store.update_action_status(
                     action_id,
                     ActionStatus::Sent,
@@ -15605,7 +15749,7 @@ impl ReplyApprover {
                     }
                 };
                 if !organizer_note.is_empty() {
-                    let noted = format!("{base_body}{organizer_note}\ncreated: {link}\nevent ID: {event_id}");
+                    let noted = format!("{base_body}{organizer_note}\ncreated: {link}\nevent ID: {event_id}{meet_line}");
                     let _ = self.store.update_action_status(action_id, ActionStatus::Sent, Some(&noted), None);
                 }
                 let _ = self
@@ -15620,6 +15764,7 @@ impl ReplyApprover {
                 ApprovalActionOutcome::CalendarCreated {
                     event_id,
                     html_link,
+                    join_url,
                     organizer_account: action.email.from.clone(),
                     already_existed: false,
                 }
@@ -16950,6 +17095,10 @@ async fn start_discord_broker(
             .and_then(|s| s.parse().ok())
             .unwrap_or(channel_id),
     );
+    let extra_query_channel_ids = parse_channel_id_list(
+        std::env::var("DISCORD_EXTRA_CHANNEL_IDS").ok().as_deref(),
+    )
+    .context("DISCORD_EXTRA_CHANNEL_IDS must be comma-separated numeric channel ids")?;
     let allowed_user_id: Option<u64> = std::env::var("DISCORD_ALLOWED_USER_ID")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -16972,6 +17121,7 @@ async fn start_discord_broker(
         bot_token: token,
         channel_id,
         query_channel_id,
+        extra_query_channel_ids,
         allowed_user_id,
         query_handler: query_handler.clone().map(|query| query as Arc<dyn QueryHandler>),
         action_handler: Some(handler),
@@ -17086,6 +17236,8 @@ fn build_channel(
         poll_interval: Duration::from_secs(interval_secs),
         wiki_root,
         wiki_schema_path,
+        // #2389 — off unless AUGMENTAGENT_GMAIL_COMPOSE_QUEUE says otherwise.
+        compose_queue: ComposeQueueConfig::from_env(),
         ..Default::default()
     };
     let channel = GmailChannel::new(Arc::clone(&store), gmail, reasoner, broker, config);
@@ -21470,6 +21622,33 @@ fn build_calendar_alert_sink(
     Some(Arc::new(notify::RoutedAlertSink::new(router)))
 }
 
+/// Comma/whitespace-separated Discord channel ids; empty or unset = none.
+fn parse_channel_id_list(raw: Option<&str>) -> Result<Vec<u64>> {
+    let mut ids = Vec::new();
+    for part in raw.unwrap_or("").split([',', ' ', '\n', '\t']).map(str::trim).filter(|p| !p.is_empty()) {
+        let id: u64 = part.parse().with_context(|| format!("not a channel id: {part:?}"))?;
+        anyhow::ensure!(id != 0, "channel id 0 is invalid");
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod channel_id_list_tests {
+    use super::parse_channel_id_list;
+
+    #[test]
+    fn parses_dedupes_and_rejects_garbage() {
+        assert!(parse_channel_id_list(None).unwrap().is_empty());
+        assert!(parse_channel_id_list(Some(" , ")).unwrap().is_empty());
+        assert_eq!(parse_channel_id_list(Some("11, 22 11,33")).unwrap(), vec![11, 22, 33]);
+        assert!(parse_channel_id_list(Some("11,abc")).is_err());
+        assert!(parse_channel_id_list(Some("0")).is_err());
+    }
+}
+
 /// #399 — read-only schedule lookup for query mode ("what's on my calendar
 /// this week?"). Unlike the ingest poll this applies NO engagement filter:
 /// solo events, focus blocks, and all-day entries all show. Output carries
@@ -21519,7 +21698,8 @@ async fn run_calendar_list_events(
 
     struct AccountEvents {
         email: String,
-        result: std::result::Result<Vec<(MeetingPayload, bool)>, String>,
+        // (payload, all_day, #2514 conference join URL)
+        result: std::result::Result<Vec<(MeetingPayload, bool, Option<String>)>, String>,
     }
 
     let mut per_account: Vec<AccountEvents> = Vec::new();
@@ -21529,7 +21709,7 @@ async fn run_calendar_list_events(
             .await
         {
             Ok(events) => {
-                let mut items: Vec<(MeetingPayload, bool)> = events
+                let mut items: Vec<(MeetingPayload, bool, Option<String>)> = events
                     .iter()
                     .filter(|ev| {
                         !ev.status
@@ -21548,10 +21728,10 @@ async fn run_calendar_list_events(
                             .as_ref()
                             .map(|s| s.date_time.is_none())
                             .unwrap_or(false);
-                        Some((p, all_day))
+                        Some((p, all_day, ev.join_url()))
                     })
                     .collect();
-                items.sort_by_key(|(p, _)| p.start);
+                items.sort_by_key(|(p, _, _)| p.start);
                 per_account.push(AccountEvents {
                     email: account.email.clone(),
                     result: Ok(items),
@@ -21608,7 +21788,7 @@ async fn run_calendar_list_events(
                 Ok(items) => serde_json::json!({
                     "email": a.email,
                     "error": serde_json::Value::Null,
-                    "events": items.iter().map(|(p, all_day)| serde_json::json!({
+                    "events": items.iter().map(|(p, all_day, conference_url)| serde_json::json!({
                         "event_id": p.event_id,
                         "summary": p.summary,
                         "start": p.start.to_rfc3339(),
@@ -21627,6 +21807,8 @@ async fn run_calendar_list_events(
                         // unanswered invite (`calendar rsvp` answers it).
                         "my_response": my_response(p),
                         "conference_kind": p.conference_kind,
+                        // #2514 — the join URL, so a follow-up can include it.
+                        "conference_url": conference_url,
                         "virtual_meeting": p.virtual_meeting,
                         "recurring_event_id": p.recurring_event_id,
                     })).collect::<Vec<_>>(),
@@ -21667,7 +21849,7 @@ async fn run_calendar_list_events(
                     items.len(),
                     if items.len() == 1 { "" } else { "s" }
                 );
-                for (p, all_day) in items {
+                for (p, all_day, conference_url) in items {
                     let local_start = p.start.with_timezone(&Local);
                     if *all_day {
                         println!(
@@ -21680,7 +21862,10 @@ async fn run_calendar_list_events(
                     let conf = p
                         .conference_kind
                         .as_deref()
-                        .map(|k| format!(" [{k}]"))
+                        .map(|k| match conference_url {
+                            Some(url) => format!(" [{k}: {url}]"),
+                            None => format!(" [{k}]"),
+                        })
                         .unwrap_or_default();
                     let reply = match my_response(p).as_deref() {
                         Some("needsAction") => " [invite: not answered]",

@@ -45,6 +45,8 @@ pub mod surface_commands;
 pub mod surface_health;
 // #1297 — per-conversation reply mode (text or spoken) behind `voice on|off`.
 pub mod surface_reply_modes;
+// Jarvis Dashboard chat threads, turns and messages (web-dashboard-v2 §5.1).
+pub mod web_chat;
 
 pub use imessage::{
     ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome, ImessageTargetKind,
@@ -65,9 +67,10 @@ pub use models::{
     TelegramBot, ToneExample, ToneProfile, TriageResult, UserLoop, WhatsappDevice,
 };
 pub use store::{
-    ActionCodeModeFields, ActionWithEmail, BodyCompaction, DiscordConversation, InterruptedDiscordTurn,
+    ActionCodeModeFields, ActionWithEmail, BodyCompaction, ComposeQueueRow, ComposeQueueStatus,
+    DiscordConversation, InterruptedDiscordTurn,
     JournalSyncCursor, LoopFinding, LoopOccurrence, LoopOptions, loop_delivery_footer,
-    NativeConversation, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
+    NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,
     StoreError, StoreResult, SurfaceTurnResolution, SurfaceTurnState, SurfaceTurnStatus,
     NUDGE_INTERVAL_MS,

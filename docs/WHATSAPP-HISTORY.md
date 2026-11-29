@@ -195,6 +195,17 @@ reply. Teammate coverage (#1700) applies to group cards: a rostered teammate
 answering the asker retires the card. Configure teammates by phone number; a
 teammate seen only as an unmapped `@lid` never matches.
 
+## Start a new message (#2829)
+
+`augmentagent whatsapp compose --to <me|person|number> --body "…" --post`
+raises a card for a message nobody sent you. `me` is your own number (the
+handle of the iMessage owner binding); a person resolves through the wiki's
+`whatsapp:` identities, then their `phone:` numbers. Groups and `@lid` chats
+are refused. Approve works exactly as above: the text plus a `wa.me` link to
+paste, confirmed by the archive. A `deny-outbound` chat is refused at compose
+and at Approve. Without `--post` it only previews. Jarvis can raise these
+cards from chat.
+
 ## Ask Jarvis about a conversation
 
 Ask for a topic or contact, for example “What did we decide about the cabin on

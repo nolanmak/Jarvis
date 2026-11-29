@@ -1,0 +1,259 @@
+// Jarvis Dashboard browser glue (spec D9, D12, §5.4). Everything else is
+// server-rendered HTML driven by htmx attributes. This file only handles
+// shortcuts, pane switching, turn_id minting, SSE filtering and reloads.
+(function () {
+  "use strict";
+  var body = document.body;
+  var phone = window.matchMedia("(max-width: 767px)");
+
+  // Swap error fragments too: they retarget themselves to the toast. A 401
+  // means the Access session expired; reloading goes through the login.
+  htmx.config.responseHandling = [
+    { code: "204", swap: false },
+    { code: "401", swap: false, error: true },
+    { code: "[23]..", swap: true },
+    { code: "[45]..", swap: true, error: true },
+  ];
+  body.addEventListener("htmx:responseError", function (e) {
+    if (e.detail.xhr && e.detail.xhr.status === 401) location.reload();
+  });
+
+  // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
+  function uuidv7() {
+    var b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    var ms = Date.now();
+    for (var i = 5; i >= 0; i--) { b[i] = ms % 256; ms = Math.floor(ms / 256); }
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    var h = Array.prototype.map.call(b, function (x) { return (x + 256).toString(16).slice(1); }).join("");
+    return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
+  }
+  window.jarvis = { uuidv7: uuidv7 };
+
+  // Keep the layout the height of the visual viewport, so the bottom of the
+  // app (composer, bottom bar) stays above the on-screen keyboard.
+  var vv = window.visualViewport;
+  function fit() {
+    var h = vv ? vv.height : window.innerHeight;
+    document.documentElement.style.setProperty("--app-h", h + "px");
+    // The on-screen keyboard is up: give its space to the log, not the bottom bar.
+    body.classList.toggle("kb-open", window.innerHeight - h > 120);
+    if (vv && vv.offsetTop) window.scrollTo(0, 0);
+  }
+  if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
+  fit();
+
+  // Panes (phones): one at a time; hidden panes are inert but stay mounted.
+  function showPane(name) {
+    body.dataset.pane = name;
+    document.querySelectorAll(".j-pane").forEach(function (p) {
+      p.inert = phone.matches && p.dataset.paneName !== name;
+    });
+    document.querySelectorAll("[data-pane-target]").forEach(function (b) {
+      if (b.dataset.paneTarget === name) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
+    });
+  }
+  phone.addEventListener("change", function () { showPane(body.dataset.pane); });
+  showPane(body.dataset.pane);
+
+  function railVisible() {
+    var rail = document.querySelector(".j-rail");
+    return rail && getComputedStyle(rail).display !== "none";
+  }
+  try { if (body.dataset.rail === "auto" && localStorage.getItem("jarvis.rail")) body.dataset.rail = localStorage.getItem("jarvis.rail"); } catch (e) {}
+
+  // Live updates: refetch the sidebar and the open thread on every SSE (re)open,
+  // the open thread on a matching `changed`, and reload after 3 errors in a row.
+  var sseErrors = 0;
+  function refresh(selector) {
+    document.querySelectorAll(selector).forEach(function (el) { htmx.trigger(el, "jarvis:refresh"); });
+  }
+  body.addEventListener("htmx:sseOpen", function () { sseErrors = 0; refresh("#threads, #log, #approvals"); });
+  body.addEventListener("htmx:sseError", function () { if (++sseErrors >= 3) location.reload(); });
+  body.addEventListener("sse:changed", function (e) {
+    var id = null;
+    try { id = JSON.parse(e.detail.data).thread_id; } catch (err) { return; }
+    if (id && id === body.dataset.thread) refresh("#log");
+  });
+
+  // Composer (D12): the turn_id survives retries of the same text. It is
+  // re-minted after a 2xx, after a 4xx other than 409 turn_conflict, and on edit.
+  var composer = document.getElementById("composer");
+  var input = composer && composer.querySelector("textarea");
+  var turnId = composer && composer.querySelector("[name=turn_id]");
+  var chat = document.querySelector(".j-chat-body");
+  function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + "px"; }
+  if (composer) {
+    turnId.value = uuidv7();
+    input.addEventListener("input", function () { turnId.value = uuidv7(); grow(); });
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); composer.requestSubmit(); }
+    });
+    composer.addEventListener("htmx:confirm", function (e) {
+      if (!input.value.trim() || input.readOnly) e.preventDefault();
+    });
+    // Read-only rather than disabled while sending, so the focus and the
+    // on-screen keyboard stay put.
+    composer.addEventListener("htmx:beforeRequest", function () { input.readOnly = true; });
+    // Tapping Send keeps focus (and the keyboard) on the textarea.
+    composer.querySelector(".j-send").addEventListener("mousedown", function (e) { e.preventDefault(); });
+    if (!phone.matches && !document.querySelector(".j-msg")) input.focus();
+  }
+  function scrollToEnd() { if (chat) chat.scrollTop = chat.scrollHeight; }
+  scrollToEnd();
+  var stick = true;
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (chat && e.detail.target.id === "log") stick = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
+  });
+  body.addEventListener("htmx:afterSettle", function (e) {
+    if (e.detail.target.id === "log" && stick) scrollToEnd();
+  });
+
+  body.addEventListener("htmx:afterRequest", function (e) {
+    var xhr = e.detail.xhr;
+    if (composer && e.detail.elt === composer) {
+      var code = xhr.getResponseHeader("X-Jarvis-Error");
+      input.readOnly = false;
+      if (e.detail.successful) {
+        input.value = "";
+        grow();
+        document.getElementById("composer-error").innerHTML = "";
+        stick = true;
+      }
+      if (e.detail.successful || (xhr.status >= 400 && xhr.status < 500 && code !== "turn_conflict")) turnId.value = uuidv7();
+    }
+    if (e.detail.elt.hasAttribute("data-reload") && e.detail.successful) location.reload();
+    // A created thread opens at its pushed URL.
+    if (e.detail.elt.id === "new-thread" && e.detail.successful && xhr.getResponseHeader("HX-Push-Url")) {
+      location.assign(xhr.getResponseHeader("HX-Push-Url"));
+    }
+    // A submitted dialog form (rename) closes its dialog on success.
+    var dialog = e.detail.elt.tagName === "FORM" && e.detail.elt.closest("dialog");
+    if (dialog && e.detail.successful) dialog.close();
+  });
+
+  // Approvals: the 20 s refetch waits while a card is being worked on, a failed
+  // resolve refetches the rail, and plain success outcomes fade after a while.
+  body.addEventListener("htmx:beforeRequest", function (e) {
+    var rail = e.detail.elt;
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+  });
+  body.addEventListener("htmx:afterRequest", function (e) {
+    if (!e.detail.successful && e.detail.elt.classList.contains("j-card")) refresh("#approvals");
+  });
+  body.addEventListener("htmx:oobAfterSwap", function () {
+    document.querySelectorAll(".j-outcome[data-autodismiss]").forEach(function (o) {
+      o.removeAttribute("data-autodismiss");
+      setTimeout(function () { o.remove(); }, 10000);
+    });
+  });
+
+  // Thread search filters the loaded list; reapplied after each refetch.
+  var search = document.getElementById("thread-search");
+  function filterThreads() {
+    var q = search.value.trim().toLowerCase();
+    var shown = 0;
+    document.querySelectorAll("#threads .j-group").forEach(function (g) {
+      var any = false;
+      g.querySelectorAll(".j-thread").forEach(function (a) {
+        var hit = !q || a.dataset.title.indexOf(q) >= 0;
+        a.hidden = !hit;
+        any = any || hit;
+      });
+      g.hidden = !any;
+      if (any) shown++;
+    });
+    var none = document.querySelector("#threads .j-no-match");
+    if (none) none.hidden = !q || shown > 0;
+  }
+  search.addEventListener("input", filterThreads);
+  body.addEventListener("htmx:afterSwap", function (e) {
+    if (e.detail.target.id === "threads" || document.getElementById("threads") === e.detail.elt) filterThreads();
+    if (e.detail.target.id === "j-toast") {
+      clearTimeout(filterThreads.toast);
+      filterThreads.toast = setTimeout(function () { e.detail.target.innerHTML = ""; }, 6000);
+    }
+  });
+
+  // Command palette.
+  var palette = document.getElementById("palette");
+  var paletteInput = palette.querySelector("input");
+  function openPalette() {
+    if (palette.open) return;
+    paletteInput.value = "";
+    palette.showModal();
+    paletteInput.focus();
+    htmx.trigger(paletteInput, "jarvis:open");
+  }
+  function options() { return Array.prototype.slice.call(palette.querySelectorAll("[role=option]")); }
+  function move(delta) {
+    var opts = options();
+    if (!opts.length) return;
+    var i = opts.findIndex(function (o) { return o.classList.contains("is-active"); });
+    opts.forEach(function (o) { o.classList.remove("is-active"); });
+    var next = opts[(i + delta + opts.length) % opts.length];
+    next.classList.add("is-active");
+    next.scrollIntoView({ block: "nearest" });
+  }
+  paletteInput.addEventListener("keydown", function (e) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); move(e.key === "ArrowDown" ? 1 : -1); }
+    if (e.key === "Enter") {
+      var active = palette.querySelector(".is-active");
+      if (active) { e.preventDefault(); active.click(); }
+    }
+  });
+  palette.addEventListener("click", function (e) { if (e.target === palette) palette.close(); });
+
+  function newThread() {
+    if (palette.open) palette.close();
+    document.getElementById("new-thread").click();
+  }
+
+  // Clicks on data-action buttons, pane tabs, and closing open menus.
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-action], [data-pane-target]");
+    document.querySelectorAll("details.j-menu[open]").forEach(function (d) {
+      if (!d.contains(e.target) || (el && d.contains(el))) d.open = false;
+    });
+    if (!el) return;
+    if (el.dataset.paneTarget) return showPane(el.dataset.paneTarget);
+    switch (el.dataset.action) {
+      case "palette": return openPalette();
+      case "new-thread": return newThread();
+      case "toggle-rail":
+        body.dataset.rail = railVisible() ? "closed" : "open";
+        try { localStorage.setItem("jarvis.rail", body.dataset.rail); } catch (err) {}
+        return;
+      case "rename": {
+        var d = document.getElementById("rename-dialog");
+        if (d) { d.showModal(); d.querySelector("input").select(); }
+        return;
+      }
+      case "close-dialog": return el.closest("dialog").close();
+      case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
+      case "dismiss": el.closest(".j-outcome").remove(); return;
+      case "expand": el.classList.add("is-open"); return;
+      case "revise": {
+        var panel = el.closest("form").querySelector(".j-revise");
+        panel.hidden = !panel.hidden;
+        if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "copy": {
+        var text = el.closest(".j-outcome").querySelector(".j-copy-text");
+        var done = function () { el.textContent = "Copied"; setTimeout(function () { el.textContent = "Copy text"; }, 2000); };
+        if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text.value).then(done);
+        else { text.select(); document.execCommand("copy"); done(); }
+        return;
+      }
+    }
+  });
+
+  document.addEventListener("keydown", function (e) {
+    var mod = e.metaKey || e.ctrlKey;
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
+    else if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "n") { e.preventDefault(); newThread(); }
+  });
+})();

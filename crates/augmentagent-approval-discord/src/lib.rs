@@ -38,6 +38,7 @@ mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;
+pub mod relay;
 mod status_bus;
 mod surface;
 mod presets;
@@ -131,6 +132,8 @@ pub enum ApprovalActionOutcome {
         organizer_account: String,
         event_id: String,
         html_link: Option<String>,
+        /// #2514 — the Meet join URL (`--meet true`), for follow-up messages.
+        join_url: Option<String>,
         /// A repeated Approve recovered the saved receipt; no new write/nudge.
         already_existed: bool,
     },
