@@ -23,10 +23,15 @@
 //!   person's explicit `imessage:` identities are the candidate
 //!   handles; the ones that have a 1:1 iMessage conversation in the bundle
 //!   are usable, and if several are, the owner is asked which.
-//! * The handle must have a 1:1 `iMessage` conversation in the bundle (SMS,
-//!   RCS and groups are refused with the same words `approve_imessage` uses),
-//!   and the conversation must be on `allow-outbound`. Nothing is stored
-//!   until every check passes.
+//! * `--to "#<group title>"` or `--chat-guid <guid>` → an exported iMessage
+//!   group (#2321): exactly one match by title (case-insensitive) or GUID, or
+//!   nothing. The card's To lists the members; Approve queues a `chat_guid`
+//!   send, as a group reply card does (#1738).
+//! * The handle must have an exported `iMessage` conversation (SMS and RCS
+//!   are refused with the same words `approve_imessage` uses; a handle never
+//!   texted from this Apple ID gets "text them once from the Mac", #2320), and
+//!   the conversation must be on `allow-outbound`, keyed on the chat
+//!   identifier for groups too. Nothing is stored until every check passes.
 
 use std::path::{Path, PathBuf};
 
@@ -42,9 +47,14 @@ pub(crate) const COMPOSE_MESSAGE_PREFIX: &str = "imessage-compose:";
 #[derive(clap::Args, Debug, Clone)]
 pub(crate) struct ComposeArgs {
     /// Who to text: a person from the wiki (full or first name, or page slug),
-    /// a phone number, or an Apple-ID email.
+    /// a phone number, an Apple-ID email, or `#<group title>` for an exported
+    /// iMessage group chat (#2321).
+    #[arg(long, required_unless_present = "chat_guid", conflicts_with = "chat_guid")]
+    pub to: Option<String>,
+    /// An exported iMessage group by its chat GUID, when two groups share a
+    /// title (the ambiguity answer lists each GUID).
     #[arg(long)]
-    pub to: String,
+    pub chat_guid: Option<String>,
     /// The text to send. Use `--body-file -` to read it from stdin instead.
     #[arg(long)]
     pub body: Option<String>,
@@ -69,8 +79,23 @@ pub(crate) struct ComposeArgs {
     pub json: bool,
 }
 
+impl ComposeArgs {
+    /// The recipient query `compose` resolves: `--to` verbatim, or
+    /// `chat-guid:<guid>` for `--chat-guid`.
+    pub(crate) fn query(&self) -> String {
+        match (&self.to, &self.chat_guid) {
+            (_, Some(guid)) => format!("{CHAT_GUID_PREFIX}{}", guid.trim()),
+            (Some(to), None) => to.clone(),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// Query prefix that selects a group by exported chat GUID.
+const CHAT_GUID_PREFIX: &str = "chat-guid:";
+
 /// Who a composed text goes to, once resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Recipient {
     /// The handle Messages addresses: E.164 phone or Apple-ID email, as the
     /// bundle spells it.
@@ -78,14 +103,119 @@ pub(crate) struct Recipient {
     /// The person's page title, when they came from the wiki.
     pub name: Option<String>,
     pub slug: Option<String>,
+    /// An exported group chat (#2321): `handle` is its chat identifier,
+    /// `name` its title and `participants` its members' display names.
+    pub group: bool,
+    pub participants: Vec<String>,
 }
 
 impl Recipient {
     pub(crate) fn label(&self) -> String {
+        if self.group {
+            let title = self.name.clone().unwrap_or_else(|| self.handle.clone());
+            return if self.participants.is_empty() {
+                title
+            } else {
+                format!("{title} ({})", self.participants.join(", "))
+            };
+        }
         match &self.name {
             Some(n) => format!("{n} <{}>", self.handle),
             None => self.handle.clone(),
         }
+    }
+}
+
+/// How a group compose names its chat.
+enum GroupQuery<'a> {
+    Title(&'a str),
+    Guid(&'a str),
+}
+
+fn group_query(q: &str) -> Option<GroupQuery<'_>> {
+    if let Some(guid) = q.strip_prefix(CHAT_GUID_PREFIX) {
+        return Some(GroupQuery::Guid(guid.trim()));
+    }
+    q.strip_prefix('#').map(|t| GroupQuery::Title(t.trim()))
+}
+
+/// A member's display name: the wiki person owning the handle, the export's
+/// name for it, else the handle itself.
+fn member_name(wiki: Option<&Path>, snap: Option<&people::PeopleSnapshot>, conv: &Conversation, handle: &str) -> String {
+    if let (Some(wiki), Some(snap)) = (wiki, snap) {
+        if let Some(slug) = snap.handles.get(&handles::canonical(handle)) {
+            return display_name(wiki, slug);
+        }
+    }
+    conv.participant_names
+        .get(handle)
+        .filter(|n| !n.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| handle.to_string())
+}
+
+/// Resolve an exported group by title (case-insensitive) or chat GUID. Exactly
+/// one match or nothing; the service and GUID checks are `resolve_target`'s,
+/// run by `compose` so the refusal words match Approve's.
+fn resolve_group(
+    wiki_root: Option<&Path>,
+    conversations: &[Conversation],
+    query: &str,
+    selector: GroupQuery<'_>,
+) -> Resolution {
+    let matches: Vec<&Conversation> = match &selector {
+        GroupQuery::Title(title) => {
+            if title.is_empty() {
+                return unknown(query, "no group title given after `#`");
+            }
+            conversations
+                .iter()
+                .filter(|c| c.is_group() && c.title.trim().eq_ignore_ascii_case(title))
+                .collect()
+        }
+        GroupQuery::Guid(guid) => conversations
+            .iter()
+            .filter(|c| c.is_group() && c.chat_guid.as_deref().map(str::trim) == Some(*guid))
+            .collect(),
+    };
+    match matches.as_slice() {
+        [] => unknown(
+            query,
+            match selector {
+                GroupQuery::Title(t) => format!("no exported iMessage group titled “{t}”"),
+                GroupQuery::Guid(g) => format!("no exported iMessage group with chat GUID `{g}`"),
+            },
+        ),
+        [conv] => {
+            let snap = wiki_root.and_then(|w| people::snapshot(w).ok());
+            Resolution::One(Recipient {
+                handle: conv.identifier.clone(),
+                name: Some(conv.title.trim().to_string()).filter(|t| !t.is_empty()),
+                slug: None,
+                group: true,
+                participants: conv
+                    .participants
+                    .iter()
+                    .map(|h| member_name(wiki_root, snap.as_ref(), conv, h))
+                    .collect(),
+            })
+        }
+        many => Resolution::Ambiguous {
+            query: query.to_string(),
+            candidates: many
+                .iter()
+                .map(|c| match c.chat_guid.as_deref().filter(|g| !g.trim().is_empty()) {
+                    Some(guid) => format!(
+                        "{} ({} members, {}): use `--chat-guid {guid}`",
+                        c.title, c.participants.len(), c.service
+                    ),
+                    None => format!(
+                        "{} ({} members, {}): no exported chat GUID, cannot be addressed",
+                        c.title, c.participants.len(), c.service
+                    ),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -145,7 +275,7 @@ fn one_to_one<'a>(conversations: &'a [Conversation], handle: &str) -> Option<&'a
 }
 
 /// The first `# Title` of a person page, else the slug.
-fn display_name(wiki_root: &Path, slug: &str) -> String {
+pub(crate) fn display_name(wiki_root: &Path, slug: &str) -> String {
     std::fs::read_to_string(wiki_root.join("people").join(format!("{slug}.md")))
         .ok()
         .and_then(|raw| {
@@ -168,13 +298,16 @@ pub(crate) fn resolve_recipient(
     if q.is_empty() {
         return unknown(q, "no recipient given");
     }
+    if let Some(selector) = group_query(q) {
+        return resolve_group(wiki_root, conversations, q, selector);
+    }
     if conversations
         .iter()
         .any(|c| c.identifier == q && c.is_group())
     {
         return unknown(
             q,
-            "group compose is not supported; choose an existing 1:1 iMessage conversation",
+            "that is a group chat; address it with `--to \"#<group title>\"` or `--chat-guid <guid>`",
         );
     }
     if let Some(handle) = direct_handle(q) {
@@ -191,7 +324,7 @@ pub(crate) fn resolve_recipient(
                 Some((Some(display_name(wiki, &slug)), Some(slug)))
             })
             .unwrap_or((None, None));
-        return Resolution::One(Recipient { handle, name, slug });
+        return Resolution::One(Recipient { handle, name, slug, ..Default::default() });
     }
     let Some(wiki) = wiki_root else {
         return unknown(
@@ -283,7 +416,7 @@ pub(crate) fn resolve_recipient(
                     q,
                     format!(
                         "no iMessage conversation with {name} yet ({}); text them once from \
-                         the Mac, or pass the handle directly",
+                         the Mac, then re-run",
                         all.join(", ")
                     ),
                 ),
@@ -291,6 +424,7 @@ pub(crate) fn resolve_recipient(
                     handle: usable.into_iter().next().unwrap_or_default(),
                     name: Some(name),
                     slug: Some(slug),
+                    ..Default::default()
                 }),
                 _ => Resolution::Ambiguous {
                     query: q.to_string(),
@@ -416,11 +550,22 @@ pub(crate) fn compose(
     // sent (SMS, RCS, a group, a handle not in the bundle) is refused now.
     let target = match resolve_target(&thread_id, &conversations) {
         Ok(t) => t,
+        // #2320 — a handle never texted from this Apple ID has no exported
+        // conversation; Messages could create one but might fall back to SMS.
+        Err(augmentagent_channel_imessage::TargetError::UnknownConversation) if !recipient.group => {
+            return refuse(format!(
+                "no iMessage conversation with {} yet; text them once from the Mac, then re-run",
+                recipient.handle
+            ))
+        }
         Err(e) => return refuse(format!("cannot send: {e}")),
     };
-    if target.kind != augmentagent_store::ImessageTargetKind::Handle {
+    // A group is only ever reached through its title or GUID, never by a
+    // 1:1-looking handle that turns out to be a group.
+    let is_group_target = target.kind == augmentagent_store::ImessageTargetKind::ChatGuid;
+    if is_group_target != recipient.group {
         return refuse(
-            "group compose is not supported; choose an existing 1:1 iMessage conversation".into(),
+            "that is a group chat; address it with `--to \"#<group title>\"` or `--chat-guid <guid>`".into(),
         );
     }
     match store.is_imessage_outbound_allowed(&target.conversation) {
@@ -443,7 +588,11 @@ pub(crate) fn compose(
         message_id: message_id.clone(),
         thread_id: Some(thread_id.clone()),
         from: label.clone(),
-        to: recipient.handle.clone(),
+        to: if recipient.group {
+            recipient.participants.join(", ")
+        } else {
+            recipient.handle.clone()
+        },
         cc: String::new(),
         attachments: Vec::new(),
         subject: body
@@ -489,7 +638,7 @@ pub(crate) async fn run(
     let config = ComposeConfig::from_env(wiki_root);
     let dry_run = args.dry_run || !args.post;
     let send_at_ms = parse_send_at(args.send_at.as_deref(), args.post)?;
-    match compose(store, &config, &args.to, &body, dry_run) {
+    match compose(store, &config, &args.query(), &body, dry_run) {
         ComposeOutcome::Preview { recipient, target } => {
             if args.json {
                 println!(
@@ -651,7 +800,7 @@ fn pending_compose_card(
     ))
 }
 
-async fn post_card_now(store: &Store, action_id: &str) -> anyhow::Result<()> {
+pub(crate) async fn post_card_now(store: &Store, action_id: &str) -> anyhow::Result<()> {
     use anyhow::Context as _;
     let token = std::env::var("DISCORD_BOT_TOKEN")
         .ok()
@@ -720,6 +869,7 @@ mod tests {
     const PHONE2: &str = "+15555550101"; // pii-ok synthetic
     const SMS_PHONE: &str = "+15555550111"; // pii-ok synthetic
     const MAIL: &str = "jane@icloud.example.com";
+    const GROUP_MEMBER: &str = "+15555550133"; // pii-ok synthetic
 
     struct Fixture {
         store: Arc<Store>,
@@ -754,6 +904,21 @@ mod tests {
             "chat901": {"identifier": "chat901", "dir": "d", "title": "Trip",
                         "participants": [PHONE, SMS_PHONE], "service": "iMessage",
                         "chat_guid": "any;+;chat901"},
+            "chat777": {"identifier": "chat777", "dir": "g1", "title": "Trip planning",
+                        "participants": [PHONE, PHONE2, GROUP_MEMBER], "service": "iMessage",
+                        "participant_names": {GROUP_MEMBER: "Ana"},
+                        "chat_guid": "any;+;chat777"},
+            "chat778": {"identifier": "chat778", "dir": "g2", "title": "Book club",
+                        "participants": [PHONE, PHONE2], "service": "iMessage",
+                        "chat_guid": "any;+;chat778"},
+            "chat779": {"identifier": "chat779", "dir": "g3", "title": "Book club",
+                        "participants": [PHONE, GROUP_MEMBER], "service": "iMessage",
+                        "chat_guid": "any;+;chat779"},
+            "chat780": {"identifier": "chat780", "dir": "g4", "title": "No guid group",
+                        "participants": [PHONE, PHONE2], "service": "iMessage"},
+            "chat781": {"identifier": "chat781", "dir": "g5", "title": "Soccer SMS",
+                        "participants": [PHONE, SMS_PHONE], "service": "SMS",
+                        "chat_guid": "SMS;+;chat781"},
         });
         std::fs::write(
             bundle.join("conversations/index.json"),
@@ -924,9 +1089,11 @@ mod tests {
             r.contains("no iMessage conversation with Pat New yet"),
             "{r}"
         );
-        // Handle not in the bundle.
+        assert!(r.contains("text them once from the Mac") && r.contains("re-run"), "{r}");
+        // Handle not in the bundle (#2320): Mac-first guidance.
         let r = reason(compose(&f.store, &f.config, "+15555550177", "hi", false));
-        assert!(r.contains("not found in the iMessage bundle"), "{r}");
+        assert!(r.contains("no iMessage conversation with +15555550177 yet"), "{r}");
+        assert!(r.contains("text them once from the Mac") && r.contains("re-run"), "{r}");
         // SMS conversation.
         f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
         let r = reason(compose(&f.store, &f.config, "Sam Lee", "hi", false));
@@ -1090,6 +1257,102 @@ mod tests {
         let r = reason(compose(&f.store, &f.config, PHONE, "hi", false));
         assert!(r.contains("group"), "{r}");
         assert_eq!(pending_count(&f.store), 0);
+    }
+
+    // #2321 — owner-initiated compose into an exported iMessage group.
+
+    #[tokio::test]
+    async fn a_group_by_title_cards_its_members_and_approve_queues_its_chat_guid() {
+        let f = fixture();
+        f.store.allow_imessage_outbound("chat777").unwrap();
+        let out = compose(&f.store, &f.config, "#Trip planning", "running 10 min late", false);
+        let ComposeOutcome::Card { action_id, email, recipient, .. } = out else {
+            panic!("expected Card, got {out:?}");
+        };
+        assert!(recipient.group);
+        assert_eq!(recipient.handle, "chat777");
+        assert_eq!(email.thread_id.as_deref(), Some("imessage:chat777"));
+        // Names from the wiki, then the export, then the bare handle.
+        assert_eq!(email.to, format!("Jane Doe, {PHONE2}, Ana"));
+        assert_eq!(email.from, format!("Trip planning (Jane Doe, {PHONE2}, Ana)"));
+        let mut approver = crate::test_support::approver_with_store(Arc::clone(&f.store));
+        approver.imessage = crate::imessage_send::ImessageSendConfig {
+            bundle_dir: f.config.bundle_dir.clone(),
+            send_enabled: true,
+        };
+        let out = approver.run_approve(&action_id).await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        let rows = f.store.list_imessage_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, "any;+;chat777");
+        assert_eq!(rows[0].target_kind, ImessageTargetKind::ChatGuid);
+        assert_eq!(rows[0].body, "running 10 min late");
+    }
+
+    #[test]
+    fn a_group_by_chat_guid_resolves_and_titles_match_case_insensitively() {
+        let f = fixture();
+        f.store.allow_imessage_outbound("chat777").unwrap();
+        for q in ["chat-guid:any;+;chat777", "#trip PLANNING", "# Trip planning "] {
+            let out = compose(&f.store, &f.config, q, "hi", true);
+            let ComposeOutcome::Preview { recipient, target } = out else {
+                panic!("{q}: expected Preview, got {out:?}");
+            };
+            assert_eq!(recipient.handle, "chat777", "{q}");
+            assert_eq!(target.kind, ImessageTargetKind::ChatGuid, "{q}");
+            assert_eq!(target.target, "any;+;chat777", "{q}");
+        }
+        assert_eq!(pending_count(&f.store), 0);
+    }
+
+    #[test]
+    fn group_refusals_store_nothing() {
+        let f = fixture();
+        for id in ["chat778", "chat779", "chat780", "chat781"] {
+            f.store.allow_imessage_outbound(id).unwrap();
+        }
+        // Two groups share the title: ask, never pick; the answer names GUIDs.
+        let out = compose(&f.store, &f.config, "#Book club", "hi", false);
+        let ComposeOutcome::Ambiguous { candidates, .. } = out else {
+            panic!("expected Ambiguous, got {out:?}");
+        };
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert!(candidates.iter().all(|c| c.contains("--chat-guid")), "{candidates:?}");
+        // No exported GUID: the existing GroupUnsupported words.
+        let r = reason(compose(&f.store, &f.config, "#No guid group", "hi", false));
+        assert!(r.contains("group chat has no exported chat guid"), "{r}");
+        // SMS group: only iMessage can be sent.
+        let r = reason(compose(&f.store, &f.config, "#Soccer SMS", "hi", false));
+        assert!(r.contains("SMS conversations are not supported"), "{r}");
+        // Unknown title and GUID.
+        let r = reason(compose(&f.store, &f.config, "#Nope", "hi", false));
+        assert!(r.contains("no exported iMessage group titled"), "{r}");
+        let r = reason(compose(&f.store, &f.config, "chat-guid:any;+;nope", "hi", false));
+        assert!(r.contains("no exported iMessage group with chat GUID"), "{r}");
+        // Not on the outbound allowlist: keyed on the chat identifier.
+        let r = reason(compose(&f.store, &f.config, "#Trip planning", "hi", false));
+        assert!(r.contains("allow-outbound chat777"), "{r}");
+        // A raw group identifier still points at the group syntax.
+        let r = reason(compose(&f.store, &f.config, "chat777", "hi", false));
+        assert!(r.contains("#<group title>"), "{r}");
+        assert_eq!(pending_count(&f.store), 0);
+        assert_eq!(f.store.list_imessage_outbox(10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn chat_guid_flag_selects_a_group_and_conflicts_with_to() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ComposeArgs,
+        }
+        let ok = Cli::try_parse_from(["x", "--chat-guid", "any;+;chat777", "--body", "hi"]).unwrap();
+        assert_eq!(ok.args.query(), "chat-guid:any;+;chat777");
+        let to = Cli::try_parse_from(["x", "--to", "#Trip planning", "--body", "hi"]).unwrap();
+        assert_eq!(to.args.query(), "#Trip planning");
+        assert!(Cli::try_parse_from(["x", "--to", "Jane", "--chat-guid", "g", "--body", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["x", "--body", "hi"]).is_err(), "one recipient is required");
     }
 
     struct ReviseFixture;

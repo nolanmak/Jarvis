@@ -12,6 +12,8 @@ mod family_wait_settlement;
 mod family_wait_settlement_tests;
 #[path = "self_improve_family_budget_hold.rs"]
 mod family_budget_hold;
+#[path = "self_improve_push_confirm.rs"]
+mod push_confirm;
 #[cfg(test)]
 #[path = "self_improve_family_budget_hold_tests.rs"]
 mod family_budget_hold_tests;
@@ -92,7 +94,7 @@ fn classify_issue_history_error(error:anyhow::Error)->anyhow::Error {
 pub(super) struct FreshIssueControls {store:Option<WorkflowStore>,state:PathBuf}
 impl FreshIssueControls {
     pub(super) fn open()->Result<Self> {Self::open_at(&path())}
-    fn open_at(state:&Path)->Result<Self> {
+    pub(super) fn open_at(state:&Path)->Result<Self> {
         WorkflowStore::open_read_only(state).and_then(|store| {
             if let Some(store)=store.as_ref() {
                 // Empty is not a canonical workflow. Reuse the real reader
@@ -135,8 +137,24 @@ impl FreshIssueControls {
             let Some(context)=store.recovery_context(&id,&snapshot.checkpoint.binding)? else {return Ok(())};
             anyhow::ensure!(context.workflow==id && context.repository.eq_ignore_ascii_case(repository)
                 && context.binding==snapshot.checkpoint.binding,"selection checkout context differs");
-            checkout_identity::check_recorded(&self.state,&id,&context.worktree,repository,&snapshot.branch)
+            let Err(error)=checkout_identity::check_recorded(&self.state,&id,&context.worktree,repository,&snapshot.branch) else {return Ok(())};
+            // #2349/#2612 — scope-stage or planned-unbuilt work whose recorded
+            // checkout path is gone is selectable; productive preparation
+            // re-establishes continuity.
+            if checkout_continuity::selectable(store,&self.state,&id,repository,&error) {
+                info!(issue,reason=%error,"checkout continuity lost on work with nothing to preserve; select to re-establish from current main");
+                return Ok(());
+            }
+            Err(error)
         })().map_err(classify_issue_history_error)
+    }
+    /// #851/#2432 — the daily ledger holds a fresh start only. An issue whose
+    /// workflow is already in flight resumes; an unreadable history keeps the
+    /// ledger's hold, since the spend guard is the safe side.
+    pub(super) fn daily_ledger_holds(&self,ledger:&AttemptLedger,today:u64,repository:&str,issue:u64,retry_due:bool)->bool {
+        ledger.attempted_today(today,issue) && !retry_due
+            && !self.selection_snapshot(repository,issue).ok().flatten()
+                .is_some_and(|snapshot|durable::resumes_existing_work(&snapshot))
     }
     pub(super) fn terminal(&self,repository:&str,issue:u64)->Result<bool> {
         Ok(self.selection_snapshot(repository,issue)?.is_some_and(|snapshot|
@@ -154,6 +172,7 @@ impl FreshIssueControls {
             let Some(store)=self.store.as_ref() else{return Ok(None)};
             let id=durable::workflow_id(repository,issue.number)?;
             let Some(snapshot)=store.snapshot(&id)? else{return Ok(None)};
+            if store.scope_policy_pending(&id)? || store.acceptance_escalation_pending(&id)? {return Ok(None);}
             if snapshot.pr.is_some() || !durable::awaits_initial_input(&snapshot.checkpoint) {return Ok(None);}
             let context=store.recovery_context(&id,&snapshot.checkpoint.binding)?
                 .context("held issue execution context unavailable")?;
@@ -252,6 +271,8 @@ pub(super) struct WorkflowGuard {
     audit: Arc<augmentagent_channel_core::AuditLogger>,
     acceptance_authority:Arc<Mutex<AcceptanceAuthority>>,
     acceptance_source:Option<crate::autoship_contract::AcceptanceSource>,
+    /// #2471: set only while an admitted own-PR witness regeneration runs.
+    witness_regeneration:Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -315,6 +336,9 @@ enum AcceptanceAuthority {
     Unbound,
     RecoveryOnly,
     Qualified {prepared:acceptance::PreparedAcceptance,control:PathBuf},
+    /// #2464: scope proof gate off. A recorded plan, criteria and allowed
+    /// paths admit the builder; proof comes from the build itself.
+    Plan,
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -362,10 +386,20 @@ impl CapacityAccounting {
             Ok(_)=>return outcome,
             Err(error)=>error,
         };
-        let Some(deferred) = error.downcast_ref::<CiInfrastructureDeferred>() else { return outcome; };
+        let Some(deferred) = error.downcast_ref::<CiInfrastructureDeferred>() else {
+            let checkpoint=self.store.lock().map_err(|_|anyhow::anyhow!("retry accounting store poisoned"))?
+                .snapshot(&self.workflow)?.context("retry workflow missing")?.checkpoint;
+            if durable::retry_recovery::class(&checkpoint).is_some() {
+                return self.retry_report(format!("Autoship deferred {} turn; preserved work will retry automatically",checkpoint.next.reason));
+            }
+            return outcome;
+        };
         anyhow::ensure!(deferred.workflow == self.workflow, "CI deferral belongs to another workflow");
         let checkpoint = self.store.lock().map_err(|_|anyhow::anyhow!("retry accounting store poisoned"))?
             .snapshot(&self.workflow)?.context("retry workflow missing")?.checkpoint;
+        if checkpoint.next.reason=="retry_cycle_exhausted" {
+            return self.retry_report("Autoship retry cycle exhausted; preserved request scheduled for automatic rescoping".into());
+        }
         anyhow::ensure!(checkpoint.next.reason == "verification_infrastructure_retry"
             && checkpoint.next.action == "retry_verification"
             && checkpoint.next.eligible_at_ms == deferred.eligible_at_ms,
@@ -395,7 +429,7 @@ impl CapacityAccounting {
                 else if source_waiting {format!("Autoship waiting for original verification evidence; candidate and prior charges preserved ({paid} model admissions this run)")}
                 else {format!("Autoship awaiting declared run capacity; candidate and evidence preserved ({paid} model admissions this run)")},
             billed: paid > 0,
-            held: source_waiting || paid == 0,
+            held: true,
             resumed: self.resumed,
         }))
     }
@@ -499,7 +533,13 @@ fn reconcile_runtime_retirements_in(store:&mut WorkflowStore,now:i64)->Result<us
     for (workflow,generation,audit_path) in rows {
         let owner=augmentagent_channel_core::native_vm::RuntimeOwner{workflow_id:workflow.clone(),lease_generation:generation};
         match augmentagent_channel_core::native_vm::retire_owned_runtimes(Path::new(&audit_path),&owner) {
-            Ok(_)=>{store.complete_native_retirement(&workflow,generation,&audit_path,now)?; completed+=1;}
+            Ok(outcome) if outcome.verified()=>{store.complete_native_retirement(&workflow,generation,&audit_path,now)?; completed+=1;}
+            // Unproved closure keeps the durable intent pending; the exact
+            // blocker and its authenticated recovery route are recorded.
+            Ok(outcome)=>if let Some(blocker)=outcome.blocker() {
+                warn!(workflow=%workflow,generation,pruned=outcome.pruned,session=%blocker.session,blocker=%blocker.blocker,
+                    recovery=%blocker.recovery,"native runtime retirement retained without proven producer closure");
+            },
             Err(error)=>warn!("native runtime retirement retained for retry: {error:#}"),
         }
     }
@@ -560,6 +600,9 @@ fn structured_review_base(raw: &str, expected_head: &str) -> Option<String> {
 pub(super) struct SweepGuard {
     inner: Option<WorkflowGuard>,
     reviewed_base: Option<String>,
+    /// #2458: after a carried main update, the head the protected acceptance
+    /// receipt binds (the reviewed origin), not the merge commit.
+    acceptance_head: Option<String>,
     source: crate::autoship_contract::AcceptanceSource,
     branch: String,
     worktree_lock: Mutex<Option<RunLock>>,
@@ -678,9 +721,33 @@ impl SweepGuard {
         else {
             return Ok(None);
         };
+        // #2592: everything between the claim and the guard that owns it must
+        // hand the lease back on failure. An early `?` leaked a 10-minute sweep
+        // lease that answered "workflow busy" and starved the worker.
+        match Self::authorize_claim(&mut store, &lease, existing.as_ref(), &id, repository, pr, head, recorded, &binding, now) {
+            Ok(Some(reviewed_base)) => Self::finish_acquire(path, store, lease, existing.is_some(), reviewed_base,
+                repository, issue, pr, branch, head, binding, id, now),
+            Ok(None) => { store.release(&lease, now)?; Ok(None) }
+            Err(error) => { let _ = store.release(&lease, now); Err(error) }
+        }
+    }
+
+    /// The approval checks a claimed sweep lease must pass. `Ok(None)` declines
+    /// the workflow; `Ok(Some(base))` carries the reviewed integration base.
+    #[allow(clippy::too_many_arguments)]
+    fn authorize_claim(
+        store: &mut WorkflowStore, lease: &Lease, existing: Option<&crate::autoship_workflow::Snapshot>, id: &str,
+        repository: &str, pr: u64, head: &str, recorded: &str, binding: &Binding, now: i64,
+    ) -> Result<Option<Option<String>>> {
+        // #2592: a sweep-invalidated approval queued one reverification for the
+        // worker. Re-claiming it every tick only re-invalidated it and kept the
+        // worker from running that verification; the worker's result decides.
+        if existing.is_some_and(|s| s.checkpoint.next.action == "reverify_candidate") {
+            return Ok(None);
+        }
         // Bind merge metadata to the protected review that granted authority,
         // not a different cached OpenedPr supplied by a reconciliation caller.
-        let reviews=store.current_review_history(&id)?;
+        let reviews=store.current_review_history(id)?;
         let structured = reviews.iter().find_map(|review| {
             structured_review_base(&review.evidence, head).map(|base| (review.approved, base))
         });
@@ -689,21 +756,39 @@ impl SweepGuard {
         } else {
             structured_review_base(recorded, head)
         };
+        let nightly = crate::autoship_review::ReviewMode::nightly();
         let authorized = if existing.is_some() {
+            // #2574: nightly keeps head custody and drops the review verdict.
             binding.head == head
-                && reviews.first().is_some_and(|review| review.approved)
-                && structured.as_ref().is_none_or(|(approved, _)| *approved)
+                && (nightly || (reviews.first().is_some_and(|review| review.approved)
+                && structured.as_ref().is_none_or(|(approved, _)| *approved)))
+        } else if nightly {
+            serde_json::from_str::<serde_json::Value>(recorded).ok()
+                .is_some_and(|record| record["head"].as_str() == Some(head))
         } else {
             true
         };
         if !authorized {
-            store.release(&lease, now)?;
             return Ok(None);
         }
-        store.attach_pr_in_repo(&lease, repository, pr, now)?;
+        store.attach_pr_in_repo(lease, repository, pr, now)?;
+        // #2592: a carried update already recorded this binding's deferral;
+        // re-recording it with other evidence is an immutable-review conflict.
+        let deferred = reviews.iter().any(|review| review.approved
+            && review.reviewer == crate::autoship_review::NIGHTLY_DEFERRED);
+        if existing.is_some() && nightly && !deferred && !reviews.first().is_some_and(|review| review.approved) {
+            // #2574: durable record that this head merges on green with its
+            // review deferred to the nightly pass.
+            store.record_review(lease, &Review {
+                reviewer: crate::autoship_review::NIGHTLY_DEFERRED.into(),
+                binding: binding.clone(),
+                approved: true,
+                evidence: serde_json::to_string(&super::deferred_verdict())?,
+            }, now)?;
+        }
         if existing.is_none() {
             store.record_review(
-                &lease,
+                lease,
                 &Review {
                     reviewer: "legacy-recorded-approval".into(),
                     binding: binding.clone(),
@@ -713,7 +798,18 @@ impl SweepGuard {
                 now,
             )?;
         }
-        let audit = workflow_audit(path, &id, None)?;
+        Ok(Some(reviewed_base))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_acquire(
+        path: &Path, mut store: WorkflowStore, lease: Lease, existing: bool, reviewed_base: Option<String>,
+        repository: &str, issue: Option<u64>, pr: u64, branch: &str, head: &str, binding: Binding, id: String, now: i64,
+    ) -> Result<Option<Self>> {
+        let audit = match workflow_audit(path, &id, None) {
+            Ok(audit) => audit,
+            Err(error) => { let _ = store.release(&lease, now); return Err(error); }
+        };
         let inner = WorkflowGuard {
             state: path.into(), checkout_identity: Arc::new(Mutex::new(None)),
             audit,
@@ -733,38 +829,68 @@ impl SweepGuard {
             family_budget_wait: Arc::new(AtomicBool::new(false)),
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:source_from_workflow(&id),
+            witness_regeneration:Arc::new(AtomicBool::new(false)),
             family_wait_released: Arc::new(AtomicBool::new(false)),
             released: false,
         };
-        inner.install_model_accounting()?;
-        inner.audit_event("sweep_claimed", serde_json::json!({}))?;
-        inner.spawn_renewal();
-        Ok(Some(Self {
+        // From here the guard owns the lease: dropping it on an error releases.
+        let mut guard = Self {
             inner: Some(inner),
             reviewed_base,
+            acceptance_head: None,
             source: issue
                 .map(crate::autoship_contract::AcceptanceSource::Issue)
                 .unwrap_or(crate::autoship_contract::AcceptanceSource::PullRequest(pr)),
             branch: branch.into(),
             worktree_lock: Mutex::new(None),
-        }))
+        };
+        let inner = guard.inner.as_ref().context("released sweep lease")?;
+        // A head produced by a carried main update was reviewed at its origin.
+        let carried = if existing {
+            inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?.main_update(inner.id())?
+                .filter(|update| update.updated_head.as_deref() == Some(head))
+        } else { None };
+        inner.install_model_accounting()?;
+        inner.audit_event("sweep_claimed", serde_json::json!({}))?;
+        inner.spawn_renewal();
+        if let Some(update) = carried {
+            guard.reviewed_base = Some(update.main);
+            guard.acceptance_head = Some(update.origin_head);
+        }
+        Ok(Some(guard))
     }
 
     pub(super) async fn validate_remote(&self, repo: &Path, pr: u64, expected: &str) -> Result<()> {
+        self.validate_remote_at(repo, pr, expected, true).await.map(|_| ())
+    }
+
+    /// #2458: every check `validate_remote` makes except that main is
+    /// unchanged since review: the PR is BEHIND and main is about to be
+    /// merged in. Returns the current main.
+    pub(super) async fn validate_for_main_update(&self, repo: &Path, pr: u64, expected: &str) -> Result<String> {
+        self.validate_remote_at(repo, pr, expected, false).await
+    }
+
+    async fn validate_remote_at(&self, repo: &Path, pr: u64, expected: &str, reviewed_main: bool) -> Result<String> {
         let inner = self.inner.as_ref().context("released sweep lease")?;
         inner.validate_before_side_effect()?;
         anyhow::ensure!(
             inner.binding.head == expected,
             "sweep approval binding changed"
         );
+        let main = remote_main_head(repo, &inner.repository).await?;
+        // #2574: with no pre-merge review there is no reviewed base; green
+        // checks on this exact head plus branch protection gate staleness.
+        if !crate::autoship_review::ReviewMode::nightly() {
         let reviewed_base = self
             .reviewed_base
             .as_deref()
             .context("recorded approval lacks a structured integration base; refresh review")?;
         anyhow::ensure!(
-            remote_main_head(repo, &inner.repository).await? == reviewed_base,
+            !reviewed_main || main == reviewed_base,
             "main changed since review; integrate and verify the candidate again"
         );
+        }
         let (ok, head, _) = run(
             &gh_bin(),
             &[
@@ -783,19 +909,7 @@ impl SweepGuard {
             ok && head.trim() == expected,
             "remote PR head changed since review"
         );
-        {
-            let mut held = self
-                .worktree_lock
-                .lock()
-                .map_err(|_| anyhow::anyhow!("sweep worktree lock poisoned"))?;
-            if held.is_none() {
-                let path = run_lock_path().with_file_name(format!("self-improve-pr-{pr}.lock"));
-                *held = Some(
-                    RunLock::try_acquire(&path)?
-                        .context("PR checkout is currently being prepared by another worker")?,
-                );
-            }
-        }
+        self.hold_worktree_lock(pr)?;
         let worktree = prepare_resume_worktree_at_head(repo, pr, &self.branch,Some(&expected)).await?;
         let identity=checkout_identity::Identity::observe(&inner.state,repo,&worktree,inner.id(),&inner.repository,&self.branch).await?;
         identity.enroll(&mut *inner.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?,&inner.lease,&inner.binding,millis())?;
@@ -816,7 +930,11 @@ impl SweepGuard {
                 })
                 .last()
         };
+        // #2464: a plan-bound candidate has no executable receipt; hosted CI
+        // and the recorded independent approval are its merge evidence.
+        let plan_bound = crate::autoship_workflow::scope_proof_gate::plan_contract(&inner.binding.contract);
         let checked = async {
+            if plan_bound { return Ok(()); }
             let reference = reference.context("protected acceptance checkpoint missing")?;
             acceptance::assert_sweep_receipt(
                 &worktree,
@@ -824,7 +942,7 @@ impl SweepGuard {
                     .workflow_acceptance,
                 self.source,
                 &reference,
-                expected,
+                self.acceptance_head.as_deref().unwrap_or(expected),
             )
             .await
         }
@@ -853,7 +971,69 @@ impl SweepGuard {
             return Err(error).context("sweep approval invalidated; verification repair queued");
         }
         // Network and artifact reads can span lease expiry; fence immediately before mutation.
-        inner.validate_before_side_effect()
+        inner.validate_before_side_effect()?;
+        Ok(main)
+    }
+
+    /// Exclusive use of the PR's resume checkout for the rest of this lease.
+    fn hold_worktree_lock(&self, pr: u64) -> Result<()> {
+        let mut held = self
+            .worktree_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("sweep worktree lock poisoned"))?;
+        if held.is_none() {
+            let path = run_lock_path().with_file_name(format!("self-improve-pr-{pr}.lock"));
+            *held = Some(
+                RunLock::try_acquire(&path)?
+                    .context("PR checkout is currently being prepared by another worker")?,
+            );
+        }
+        Ok(())
+    }
+
+    /// #2458: durably record the main GitHub is about to merge into the
+    /// approved head, before asking it to.
+    pub(super) fn request_main_update(&self, main: &str) -> Result<()> {
+        let inner = self.inner.as_ref().context("released sweep lease")?;
+        inner.validate_before_side_effect()?;
+        let base = self.reviewed_base.as_deref()
+            .or_else(|| crate::autoship_review::ReviewMode::nightly().then_some(main))
+            .context("recorded approval lacks a structured integration base")?;
+        inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .record_main_update_request(&inner.lease, &inner.binding, main, base, millis())?;
+        inner.audit_event("main_update_requested", serde_json::json!({"main":main,"reviewed_base":base}))
+    }
+
+    /// #2458: GitHub merged main into the approved head. Verify the new PR
+    /// head is exactly that clean merge, move the resume checkout onto it and
+    /// carry the approval. Afterwards this lease validates and merges `updated`.
+    pub(super) async fn carry_main_update(&mut self, repo: &Path, updated: &str) -> Result<()> {
+        let inner = self.inner.as_mut().context("released sweep lease")?;
+        inner.validate_before_side_effect()?;
+        let update = inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?.main_update(inner.id())?
+            .filter(|update| update.updated_head.is_none() && update.reviewed_head == inner.binding.head)
+            .context("no pending main update for the approved head")?;
+        let (ok, _, _) = workspace::preparation_git(repo, &["fetch", "--no-write-fetch-head", "origin", &self.branch,
+            "+refs/heads/main:refs/remotes/origin/main"]).await?;
+        anyhow::ensure!(ok, "cannot fetch the updated PR head");
+        let fetched = git_evidence(repo, &["rev-parse", "--verify", &format!("origin/{}^{{commit}}", self.branch)]).await?;
+        anyhow::ensure!(fetched.eq_ignore_ascii_case(updated), "PR head moved past the main update");
+        super::finalize::verify_main_merge(repo, &update.reviewed_head, updated, &update.main).await?;
+        let pr = inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .snapshot(inner.id())?.context("sweep workflow missing")?.pr.context("main update needs its PR")?;
+        // #2592: the carry may reset the checkout, so no worker may be using it.
+        self.hold_worktree_lock(pr)?;
+        advance_resume_checkout(repo, pr, &update.reviewed_head, updated).await?;
+        let inner = self.inner.as_mut().context("released sweep lease")?;
+        inner.validate_before_side_effect()?;
+        let carried = inner.store.lock().map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .carry_main_update(&inner.lease, &inner.binding, updated, &update.main, millis())?;
+        inner.audit_event("main_update_carried", serde_json::json!({"reviewed_head":update.reviewed_head,
+            "updated_head":updated,"main":update.main}))?;
+        inner.binding = carried;
+        self.reviewed_base = Some(update.main);
+        self.acceptance_head = Some(update.origin_head);
+        Ok(())
     }
 
     pub(super) fn validate_note_dispatch(&self)->Result<()> {
@@ -990,6 +1170,8 @@ impl WorkflowGuard {
         Self::acquire_mode_at(state,start,now,AcquireMode::Productive).await
     }
     async fn acquire_mode_at(state:&Path,start:Start<'_>,now:i64,mode:AcquireMode)->Result<Option<Self>> {
+        // #2354: never claim the next workflow with a deploy pending.
+        crate::autoship_worker::safe_point().await;
         anyhow::ensure!(
             !start.repository.trim().is_empty(),
             "canonical repository required"
@@ -1019,9 +1201,15 @@ impl WorkflowGuard {
         anyhow::ensure!(!existing.as_ref().is_some_and(|snapshot|snapshot.checkpoint.next.reason=="original_semantic_witness_recovered")
             || semantic.is_some() || retained.is_some(),"semantic recovery source reference is missing");
         let context=if let Some(snapshot)=&existing {
+            // #2279 — a verified candidate whose push failed before dispatch
+            // keeps its scoped contract; the raw request must not rebind it
+            // to `inputs_changed` and send finished work back to scope.
             let relevant=snapshot.checkpoint.stage==Stage::Scope || snapshot.checkpoint.next.reason=="original_native_custody_recovered"
+                || (snapshot.checkpoint.stage==Stage::Publish && snapshot.checkpoint.next.reason=="publishing_revision"
+                    && snapshot.checkpoint.next.action=="push")
                 || snapshot.checkpoint.next.reason=="original_verifier_measurement_recovered"
-                || snapshot.checkpoint.next.reason=="original_semantic_witness_recovered" || semantic.is_some();
+                || snapshot.checkpoint.next.reason=="original_semantic_witness_recovered" || semantic.is_some()
+                || store.acceptance_escalation_pending(&id)?;
             if relevant || store.retryable_bound_push(&id)? {store.recovery_context(&id,&snapshot.checkpoint.binding)?}else{None}
         }else{None};
         let initial_wait=existing.as_ref().is_some_and(|snapshot|durable::awaits_initial_input(&snapshot.checkpoint));
@@ -1058,6 +1246,10 @@ impl WorkflowGuard {
         let snapshot = store
             .snapshot(&id)?
             .context("registered workflow missing")?;
+        // Only productive acquisition may migrate old scope holds. Owner
+        // turns intentionally run native work under a paused owner grant;
+        // reconciliation must preserve its original evidence and authority.
+        if mode==AcquireMode::Productive {store.reconsider_scope_policy(&lease,now)?;}
         // A new commit/contract invalidates approvals, not workflow ownership.
         // Preserve historical evidence in append-only events, not as current
         // receipts that a new build could accidentally reuse.
@@ -1116,6 +1308,7 @@ impl WorkflowGuard {
             released: false,
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::RecoveryOnly)),
             acceptance_source:source_from_workflow(&id),
+            witness_regeneration:Arc::new(AtomicBool::new(false)),
         };
         if let Some(context)=guard.execution_context(&guard.binding)? {
             let result=guard.store.lock().map_err(|_|anyhow::anyhow!("workflow context lock poisoned"))?
@@ -1239,6 +1432,15 @@ impl WorkflowGuard {
             let mut store = store.lock().map_err(|_| anyhow::anyhow!("workflow accounting lock poisoned"))?;
             let current=store.snapshot(&lease.workflow)?.context("workflow missing")?;
             anyhow::ensure!(!matches!(current.checkpoint.stage,Stage::Merged|Stage::Retired),"terminal workflow cannot admit another model call");
+            // #2467: a run admitted before the global budget or this issue's
+            // spend cap ran out stops at its next model call. It parks on the
+            // ordinary capacity retry; the claim gate keeps it there until the
+            // budget reopens, and the give-up sweep closes a capped issue.
+            if let Some(refusal)=store.paid_admission_refusal(&lease.workflow,millis())? {
+                capacity_flag.store(true,Ordering::SeqCst);
+                store.defer_run_capacity_observation(&lease,None,None,millis())?;
+                anyhow::bail!("resource_capacity: {refusal}; await_capacity checkpoint retained");
+            }
             let custody=store.baseline_native_custody(&lease,&current.checkpoint.binding,millis())?;
             acceptance::require_retained_native_custody(&worktree,&custody)?;
             if !augmentagent_channel_core::native_session::is_fresh_review() {
@@ -1254,6 +1456,8 @@ impl WorkflowGuard {
                     AcceptanceAuthority::RecoveryOnly=>anyhow::bail!("baseline_witness_unqualified: recovery metadata cannot authorize a builder"),
                     AcceptanceAuthority::Unbound if state.checkpoint.binding.contract.starts_with("registered:") || matches!(state.checkpoint.stage,Stage::Build|Stage::Verify|Stage::Review)=>anyhow::bail!("baseline_witness_unqualified: builder admission requires protected original-production qualification"),
                     AcceptanceAuthority::Unbound=>{},
+                    AcceptanceAuthority::Plan=>anyhow::ensure!(crate::autoship_workflow::scope_proof_gate::plan_contract(&state.checkpoint.binding.contract)
+                        || !matches!(state.checkpoint.stage,Stage::Build|Stage::Verify|Stage::Review),"plan admission belongs to another contract"),
                 }
             }
             let receipt = format!("model-call:{}", uuid::Uuid::new_v4());
@@ -1314,6 +1518,7 @@ impl WorkflowGuard {
         let guard = Self { state:state.clone(),checkout_identity:Arc::new(Mutex::new(None)),audit,store:Arc::new(Mutex::new(store)),lease,repository:id.clone(),worktree:PathBuf::new(),contract:"observation-v1".into(),environment:"diagnostic".into(),source_request:None,binding,
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:None,
+            witness_regeneration:Arc::new(AtomicBool::new(false)),
             heartbeat:tokio_util::sync::CancellationToken::new(),lease_failure:Arc::new(Mutex::new(None)),started:std::time::Instant::now(),accounted_ms:Arc::new(AtomicU64::new(0)),capacity_exhausted:Arc::new(AtomicBool::new(false)),family_budget_wait:Arc::new(AtomicBool::new(false)),family_wait_released:Arc::new(AtomicBool::new(false)),released:false };
         guard.install_model_accounting()?;
         guard.audit_event("observation_claimed",serde_json::json!({"key":key}))?;
@@ -1445,6 +1650,26 @@ impl WorkflowGuard {
     pub(super) fn id(&self) -> &str {
         &self.lease.workflow
     }
+    /// The durable checkpoint as it stands, before this run moves it.
+    pub(super) fn current_checkpoint(&self) -> Result<Checkpoint> {
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .snapshot(self.id())?
+            .context("workflow missing")?
+            .checkpoint)
+    }
+    /// #2430: the PR branch this workflow publishes to.
+    pub(super) fn branch(&self) -> Result<String> {
+        Ok(self
+            .store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workflow lock poisoned"))?
+            .snapshot(self.id())?
+            .context("workflow missing")?
+            .branch)
+    }
     /// #1714: when the durable outbox routes this workflow, legacy
     /// `notify_review` must stay silent so the owner is not told twice.
     pub(super) fn legacy_notice_suppressed(&self) -> bool {
@@ -1487,6 +1712,32 @@ impl WorkflowGuard {
 
     /// This metadata is needed by independent repair of an invalid legacy
     /// verifier. It deliberately grants no builder/verification/merge proof.
+    /// #2464: bind the scoped plan instead of a qualified executable
+    /// contract. Registers the plan's write admission (replacing an older
+    /// contract's, so a stuck branch keeps its commits) and admits builders
+    /// under a `plan:<sha256>` contract. Only valid with the gate off.
+    pub(super) fn bind_plan(&mut self,plan:&super::plan_proof::Plan)->Result<()> {
+        use crate::autoship_workflow::scope_proof_gate;
+        anyhow::ensure!(!scope_proof_gate::enabled(),"plan binding requires {}=off",scope_proof_gate::ENV);
+        self.healthy_lease()?;
+        let contract=plan.contract()?;
+        let allowed=plan.write_admission(&self.worktree)?;
+        use augmentagent_channel_core::autoship_write_scope as write_scope;
+        match write_scope::registered_contract(&self.worktree)? {
+            None=>write_scope::register(&self.worktree,&contract,allowed,Vec::new())?,
+            Some(previous)=>write_scope::replace_registered(&self.worktree,&previous,&contract,allowed,Vec::new())?,
+        }
+        self.contract=contract;
+        *self.acceptance_authority.lock().map_err(|_|anyhow::anyhow!("baseline qualification lock poisoned"))?=AcceptanceAuthority::Plan;
+        self.audit_event("scope_plan_bound",serde_json::json!({"contract":self.contract,"criteria":plan.criteria.len(),
+            "declared_paths":plan.declared_paths,"switch":scope_proof_gate::ENV}))
+    }
+
+    /// Whether this workflow builds from a plan (#2464), not a registered contract.
+    pub(super) fn plan_mode(&self)->bool {
+        self.acceptance_authority.lock().is_ok_and(|authority|matches!(*authority,AcceptanceAuthority::Plan))
+    }
+
     pub(super) fn bind_acceptance_for_recovery(&mut self,prepared:&acceptance::PreparedAcceptance)->Result<()> {
         self.bind_acceptance_identity(prepared)?;
         *self.acceptance_authority.lock().map_err(|_|anyhow::anyhow!("baseline qualification lock poisoned"))?=AcceptanceAuthority::RecoveryOnly;
@@ -1757,6 +2008,24 @@ impl WorkflowGuard {
             .require_independent_native_session(provider,session)
     }
 
+    /// #2451: decide whether this binding may be reviewed again; consumes an
+    /// attempt only when admitted. Refusals are audited with their route.
+    pub(super) fn admit_review_binding(&self, key: &str, per_attempt_bound: u64, has_findings: bool,
+        repair_round_left: bool) -> Result<crate::autoship_workflow::review_binding_cap::Route> {
+        self.validate_before_side_effect()?;
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .admit_review_binding(&self.lease,key,per_attempt_bound,has_findings,repair_round_left,millis())
+    }
+    pub(super) fn charge_review_binding_calls(&self, key: &str, calls: u64) -> Result<()> {
+        self.validate_before_side_effect()?;
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .charge_review_binding_calls(&self.lease,key,calls,millis())
+    }
+    /// Durable model admissions charged to this workflow so far.
+    pub(super) fn model_calls(&self) -> Result<u64> {
+        Ok(self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .snapshot(self.id())?.context("workflow missing")?.model_calls)
+    }
     pub(super) fn review_fragment(&self, key: &str) -> Result<Option<String>> {
         self.validate_before_side_effect()?;
         self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
@@ -1773,9 +2042,12 @@ impl WorkflowGuard {
     /// and independent approval have both been published under this binding.
     pub(super) async fn published_pr_ready(&mut self, pr: u64, review: &IndependentReview) -> Result<bool> {
         anyhow::ensure!(review.approved(), "PR milestone requires independent approval");
+        // #2574: a deferred (nightly) verdict carries no structured passes.
+        if !review.is_deferred() {
         let structured=review.structured.as_ref().context("PR milestone requires structured review evidence")?;
         anyhow::ensure!(structured.binding.head==self.binding.head && structured.binding.contract_hash==self.binding.contract,
             "PR milestone review differs from current candidate or contract");
+        }
         let verdict=review.recorded_verdict().context("PR milestone review evidence missing")?;
         let encoded=serde_json::to_string(&verdict)?;
         self.record_review(&format!("pr-ready-{}",uuid::Uuid::new_v4()),true,&encoded)?;
@@ -1817,6 +2089,26 @@ impl WorkflowGuard {
         )
     }
 
+    /// #2467: why the acceptance ladder must stop rather than run another
+    /// cycle: observable children were already published once, or the issue
+    /// used its tries.
+    pub(super) fn ladder_stop(&self)->Result<Option<&'static str>> {
+        use durable::attempt_cap;
+        let store=self.store.lock().map_err(|_|anyhow::anyhow!("workflow store lock poisoned"))?;
+        if store.observable_decomposition_spent(self.id())? {return Ok(Some(attempt_cap::DECOMPOSITION_SPENT_REASON));}
+        let usage=store.attempt_usage(self.id())?;
+        Ok((usage.tries()>=attempt_cap::max_tries()).then_some(attempt_cap::ATTEMPTS_REASON))
+    }
+    /// `Some(at)` while this issue's rolling daily retry model budget is spent.
+    pub(super) fn daily_budget_reopens_at(&self)->Result<Option<i64>> {
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow store lock poisoned"))?
+            .daily_budget_reopens_at(self.id(),millis(),durable::retry_policy::daily_model_calls())
+    }
+    pub(super) async fn begin_acceptance_escalation(&mut self)->Result<Option<durable::acceptance_escalation::Material>> {
+        self.validate_before_side_effect()?;self.audit_health().await?;
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow store lock poisoned"))?
+            .begin_acceptance_escalation(&self.lease,&self.binding,millis())
+    }
     pub(super) async fn hold_initial_acceptance(&mut self,reason:&str,action:&str)->Result<()> {
         self.hold_initial_acceptance_custody(reason,action,false).await
     }
@@ -2023,6 +2315,19 @@ impl WorkflowGuard {
             .epoch_attempts(&self.lease,purpose,epoch,millis())
     }
 
+    /// #2471: admit one bounded regeneration of the acceptance witness for
+    /// the own open PR head this workflow published. Refused for issue-only
+    /// work, an unpublished head, or past the per-head bound.
+    pub(super) fn begin_witness_regeneration(&self)->Result<bool> {
+        self.check_resource_policy()?;
+        let admitted=self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .admit_own_pr_witness_regeneration(&self.lease,&self.repository,&self.binding.head,millis())?;
+        if admitted {self.witness_regeneration.store(true,Ordering::SeqCst);}
+        Ok(admitted)
+    }
+    pub(super) fn end_witness_regeneration(&self) {self.witness_regeneration.store(false,Ordering::SeqCst);}
+    pub(super) fn regenerating_witness(&self)->bool {self.witness_regeneration.load(Ordering::SeqCst)}
+
     pub(super) fn admit_epoch_attempt(
         &self,
         purpose: &str,
@@ -2036,6 +2341,14 @@ impl WorkflowGuard {
             .admit_epoch_attempt(&self.lease, purpose, epoch, limit, millis())
     }
 
+    /// #2510: return an attempt an infrastructure refusal never used. No
+    /// health check: a capacity refusal has already marked this guard, and
+    /// handing back a charge grants nothing. The lease is still fenced.
+    pub(super) fn release_epoch_attempt(&self,purpose:&str,epoch:&str)->Result<bool> {
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .release_epoch_attempt(&self.lease,purpose,epoch,millis())
+    }
+
     pub(super) fn scope_stage_response(&self,key:&str)->Result<Option<String>> {
         self.validate_before_side_effect()?;self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?.scope_stage_response(&self.lease,&self.binding,key,millis())
     }
@@ -2046,6 +2359,10 @@ impl WorkflowGuard {
     pub(super) fn scope_stage_response_keys(&self,after:&str)->Result<Vec<String>> {
         self.validate_before_side_effect()?;self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
             .scope_stage_response_keys(&self.lease,&self.binding,after,millis())
+    }
+    /// #2373: audited, once per key. True when this call recorded it.
+    pub(super) fn record_reviewer_fallback(&self,key:&str,payload:&serde_json::Value)->Result<bool> {
+        self.validate_before_side_effect()?;self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?.record_reviewer_fallback(&self.lease,&self.binding,key,payload,millis())
     }
     pub(super) fn record_scope_stage_response(&self,key:&str,response:&str)->Result<()> {
         self.validate_before_side_effect()?;self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?.record_scope_stage_response(&self.lease,&self.binding,key,response,millis())
@@ -2229,6 +2546,16 @@ impl WorkflowGuard {
         Ok(eligible)
     }
 
+    /// #2458: checks still running on the bound head wait a short poll.
+    pub(super) async fn defer_hosted_ci_pending(&mut self)->Result<i64> {
+        self.validate_before_side_effect()?;
+        self.audit_health().await?;
+        let eligible=self.store.lock().map_err(|_|anyhow::anyhow!("workflow retry store poisoned"))?
+            .defer_hosted_ci_pending(&self.lease,&self.binding,millis())?;
+        self.audit_event("hosted_ci_pending_wait",serde_json::json!({"eligible_at_ms":eligible}))?;
+        Ok(eligible)
+    }
+
     pub(super) async fn defer_verification_infrastructure(&mut self,error:&anyhow::Error)->Result<Option<i64>> {
         let message=format!("{error:#}");
         let Some(code)=infra_failure_reason(&message) else {return Ok(None);};
@@ -2241,6 +2568,39 @@ impl WorkflowGuard {
             "failure_code":code,"dependency_sha256":dependency,"eligible_at_ms":eligible,
             "failure_sha256":format!("{:x}",Sha256::digest(message.as_bytes()))}))?;
         Ok(Some(eligible))
+    }
+
+    /// #2315: a hosted CI code failure takes a repair round now or waits on
+    /// the #2301 backoff ladder, on the main-reconciliation cue. Never the
+    /// infrastructure retry, never terminal.
+    pub(super) async fn code_repair_round(&mut self,reason:&str,immediate:bool)
+        ->Result<crate::autoship_workflow::ci_code_repair::Ladder> {
+        self.validate_before_side_effect()?;
+        self.audit_health().await?;
+        let ladder=self.store.lock().map_err(|_|anyhow::anyhow!("workflow code repair store poisoned"))?
+            .code_repair_round(&self.lease,&self.binding,reason,immediate,millis())?;
+        self.audit_event("hosted_ci_code_failure",match ladder {
+            crate::autoship_workflow::ci_code_repair::Ladder::Repair(round)=>serde_json::json!({
+                "reason":reason,"round":round,"action":"merge_main_rebuild_and_repair"}),
+            crate::autoship_workflow::ci_code_repair::Ladder::Wait(eligible)=>serde_json::json!({
+                "reason":reason,"action":"reconcile_main","eligible_at_ms":eligible}),
+        })?;
+        Ok(ladder)
+    }
+
+    /// #2536: a parked fresh candidate leaves `'stages` before Stage 4's
+    /// commit and checkpoint, so the last checkpoint still binds the build
+    /// base. Publication commits that tree; bind the exact committed head
+    /// (recomputed from the worktree, like every checkpoint) before the
+    /// publication intent is retained. A head that is not the worktree's
+    /// HEAD still fails the publication guard.
+    pub(super) async fn checkpoint_publication_candidate(&mut self,head:&str)->Result<()> {
+        if self.binding.head==head {return Ok(());}
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow store lock poisoned"))?
+            .require_owner_dispatch(self.id())?;
+        let evidence=self.store.lock().map_err(|_|anyhow::anyhow!("workflow store lock poisoned"))?
+            .snapshot(&self.lease.workflow)?.context("workflow missing")?.checkpoint.evidence;
+        self.checkpoint(Stage::Publish,"publishing_revision","push",millis(),&evidence).await
     }
 
     /// Transition stage while retaining the receipt set that reviewers saw.
@@ -2266,7 +2626,14 @@ impl WorkflowGuard {
             .checkpoint
             .evidence;
         self.checkpoint(stage, reason, action, eligible_at_ms, &evidence)
-            .await
+            .await?;
+        // #2354: the checkpoint is durable and the next step is not yet
+        // claimed, so a pending deploy may restart the worker here. Waiting
+        // and terminal stages end their tick normally instead.
+        if !matches!(stage,Stage::Merged|Stage::Retired|Stage::Held|Stage::AwaitChecks) {
+            crate::autoship_worker::safe_point().await;
+        }
+        Ok(())
     }
 
     /// Publish detached resumed work with a remote-head precondition. A lost
@@ -2274,6 +2641,13 @@ impl WorkflowGuard {
     /// is needed; ancestry and the lease both protect intervening remote edits.
     /// The actual fresh publication entry, separately callable by its
     /// disposable-remote regression without invoking a model.
+    /// #2491: this workflow checkpointed a push of its exact current binding
+    /// and has not published that head yet.
+    pub(super) fn unpushed_publish_checkpoint(&self)->Result<bool> {
+        self.store.lock().map_err(|_|anyhow::anyhow!("workflow lock poisoned"))?
+            .unpushed_publish_checkpoint(self.id(),&self.binding)
+    }
+
     pub(super) async fn push_fresh(&mut self,repo:&Path,branch:&str,automatic:bool)->Result<String> {
         self.push_checked(branch,Some((repo,automatic))).await
     }
@@ -2330,10 +2704,10 @@ impl WorkflowGuard {
         let expected=format!("--force-with-lease={target}:{remote}");
         let refspec=format!("{}:{target}",operation.binding.head);
         let (pushed,_,_)=run("git",&["-c",hook.config(),"push",&expected,"origin",&refspec],&self.worktree).await?;
-        let observed=destination.head(&self.worktree,&self.repository,&target).await?;
-        anyhow::ensure!(observed.as_deref()==Some(operation.binding.head.as_str()),
-            "push outcome not verified; preserved pending intent (command success: {pushed})");
-        let head=observed.context("Push observation unavailable")?;
+        // #2547: the ref API can lag a landed push; re-read before failing.
+        let (worktree,repository,target,destination)=(&self.worktree,&self.repository,&target,&destination);
+        let head=push_confirm::confirm_pushed_head(&operation.binding.head,pushed,push_confirm::PUSH_OBSERVATION_DELAY,
+            move||destination.head(worktree,repository,target)).await?;
         self.observe_remote(&operation,&format!("git-head:{head}"),None)?;
         Ok(head)
     }
@@ -2379,7 +2753,8 @@ impl WorkflowGuard {
         let checkpoint = self.store.lock().map_err(|_|anyhow::anyhow!("workflow retry store poisoned"))?
             .snapshot(self.id())?.context("retry workflow missing")?.checkpoint;
         anyhow::ensure!(matches!((checkpoint.next.reason.as_str(),checkpoint.next.action.as_str()),
-            ("verification_infrastructure_retry","retry_verification") | ("review_main_changed","reconcile_main")),
+            ("verification_infrastructure_retry","retry_verification") | ("review_main_changed","reconcile_main")
+            | (durable::HOSTED_CI_PENDING_REASON,"retry_verification")),
             "no durable CI deferral to release");
         self.release_after_teardown()
     }
@@ -2412,8 +2787,8 @@ impl Drop for WorkflowGuard {
     fn drop(&mut self) {
         self.heartbeat.cancel();
         if !self.released && !self.family_wait_released.load(Ordering::SeqCst) {
-            // Best-effort final usage accounting, never release/cleanup here:
-            // dropping an async task is not proof its descendants are gone.
+            // Best-effort final usage and retry scheduling, never release or
+            // cleanup: dropping a task is not descendant teardown evidence.
             if let Ok(mut store) = self.store.lock() {
                 if let Err(error) = charge_elapsed(
                     &mut store,
@@ -2423,6 +2798,9 @@ impl Drop for WorkflowGuard {
                     millis(),
                 ) {
                     warn!(workflow=%self.lease.workflow,"autoship interrupted usage accounting failed: {error}");
+                }
+                if let Err(error)=store.record_retry_completion(&self.lease,millis()) {
+                    warn!(workflow=%self.lease.workflow,"autoship retry schedule retained without new authority: {error}");
                 }
             }
         }
@@ -2499,6 +2877,10 @@ pub(super) async fn git_binding(
             .strip_prefix("registered:")
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_owned)
+            // #2464: a plan contract stays recognizable in the binding.
+            .or_else(|| contract.strip_prefix(crate::autoship_workflow::scope_proof_gate::PLAN_CONTRACT_PREFIX)
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|_| contract.to_owned()))
             .unwrap_or_else(|| format!("{:x}", Sha256::digest(contract.as_bytes()))),
         evidence_hash: format!("{:x}", Sha256::digest(evidence)),
     })
@@ -2506,6 +2888,8 @@ pub(super) async fn git_binding(
 
 /// Canonical trusted repository identity shared by both execution lanes.
 pub(super) async fn canonical_repository(repo_root: &Path) -> Result<String> {
+    // #2444: the repository identity cannot change while the process runs.
+    let name = gh_budget::repository_name(repo_root, || async {
     let (ok, out, _) = run(
         &gh_bin(),
         &[
@@ -2527,7 +2911,12 @@ pub(super) async fn canonical_repository(repo_root: &Path) -> Result<String> {
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))),
         "canonical GitHub repository identity unavailable"
     );
-    repository_identity::Policy::from_env()?.canonical(name)
+    Ok(name.to_owned())
+    }).await?;
+    let canonical = repository_identity::Policy::from_env()?.canonical(&name)?;
+    // #2929: requests address the name GitHub reported; state keeps `canonical`.
+    gh_budget::note_api_repository(&canonical, &name);
+    Ok(canonical)
 }
 
 async fn untracked_evidence(worktree: &Path) -> Result<Vec<(String, String)>> {
@@ -2606,6 +2995,59 @@ pub(super) async fn resume_worktree_path(repo_root:&Path,pr:u64)->Result<PathBuf
     Ok(path)
 }
 
+/// #2458: a resume checkout left on the approved head follows GitHub's merge
+/// of main, so later validation and any resumed work see the PR head. Only a
+/// clean checkout at exactly `from` moves, and only forward to `to`.
+async fn advance_resume_checkout(repo_root: &Path, pr: u64, from: &str, to: &str) -> Result<()> {
+    let path = resume_worktree_path(repo_root, pr).await?;
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    recovery::existing_checkout(repo_root, &path).await?;
+    let head = git_evidence(&path, &["rev-parse", "HEAD"]).await?;
+    if head.eq_ignore_ascii_case(to) {
+        return Ok(());
+    }
+    anyhow::ensure!(head.eq_ignore_ascii_case(from), "resume checkout holds another candidate");
+    let (ok, status, _) = run("git", &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], &path).await?;
+    anyhow::ensure!(ok, "cannot read resume checkout status");
+    if !status.trim().is_empty() {
+        // #2592: uncommitted edits on the approved head are an interrupted
+        // turn's leftovers: never reviewed, never published, and not part of
+        // what the approval covers. Refusing kept the carry failing every
+        // sweep forever. Keep them under a durable ref, never publish them,
+        // and follow the update from the approved head.
+        let preserved = preserve_uncommitted(&path, pr, from).await?;
+        warn!(pr, preserved = %preserved, "resume checkout had uncommitted edits outside the approved head; preserved and following the main update");
+    }
+    let (ok, _, error) = run("git", &["merge", "--ff-only", "-q", to], &path).await?;
+    anyhow::ensure!(ok, "resume checkout cannot follow the main update: {}", error.trim());
+    Ok(())
+}
+
+/// #2592: snapshot every uncommitted change (tracked and untracked, never
+/// ignored build output) into a commit on top of `head`, keep it under
+/// `refs/autoship/preserved/pr-N/uncommitted/<sha>`, then reset the checkout
+/// to `head`. Nothing is pushed; the edits stay recoverable.
+async fn preserve_uncommitted(path: &Path, pr: u64, head: &str) -> Result<String> {
+    let (ok, _, error) = run("git", &["add", "-A"], path).await?;
+    anyhow::ensure!(ok, "cannot stage resume checkout edits for preservation: {}", error.trim());
+    let tree = git_evidence(path, &["write-tree"]).await?;
+    let (ok, commit, error) = run("git", &["-c", "user.name=autoship", "-c", "user.email=autoship@localhost",
+        "-c", "commit.gpgsign=false", "commit-tree", &tree, "-p", head,
+        "-m", "autoship: uncommitted resume checkout edits preserved before a main update"], path).await?;
+    anyhow::ensure!(ok, "cannot preserve resume checkout edits: {}", error.trim());
+    let commit = commit.trim().to_string();
+    let preserved = format!("refs/autoship/preserved/pr-{pr}/uncommitted/{commit}");
+    let (saved, _, error) = run("git", &["update-ref", &preserved, &commit], path).await?;
+    anyhow::ensure!(saved, "cannot keep preserved resume checkout edits: {}", error.trim());
+    let (reset, _, error) = run("git", &["reset", "--hard", "-q", head], path).await?;
+    anyhow::ensure!(reset, "cannot reset resume checkout after preservation (edits kept at {preserved}): {}", error.trim());
+    let (ok, status, _) = run("git", &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], path).await?;
+    anyhow::ensure!(ok && status.trim().is_empty(), "resume checkout still dirty after preservation (edits kept at {preserved})");
+    Ok(preserved)
+}
+
 pub(super) async fn prepare_resume_worktree_at_head(
     repo_root:&Path, pr:u64, branch:&str, expected_head:Option<&str>,
 )->Result<PathBuf> {
@@ -2664,12 +3106,42 @@ async fn prepare_resume_candidate_at(
     };
     let Some(mismatch) = error.downcast_ref::<RetainedHeadMismatch>() else { return Err(error); };
     let Some(store) = WorkflowStore::open_read_only(state)? else { return Err(error); };
-    let Some(recorded) = store.retained_candidate_head(repository, pr, branch,
-        &mismatch.published, &mismatch.actual, millis())? else { return Err(error); };
-    let (descendant, _, _) = run("git", &["merge-base", "--is-ancestor", &mismatch.published, &recorded], &mismatch.path).await?;
-    anyhow::ensure!(descendant && git_evidence(&mismatch.path, &["rev-parse", "HEAD"]).await? == recorded,
-        "retained candidate does not extend its recorded publication; candidate preserved");
-    Ok(mismatch.path.clone())
+    let now = millis();
+    if let Some(recorded) = store.retained_candidate_head(repository, pr, branch,
+        &mismatch.published, &mismatch.actual, now)? {
+        // Exact-head binding: only the recorded candidate, and only when it
+        // extends the publication this workflow itself confirmed.
+        let (descendant, _, _) = run("git", &["merge-base", "--is-ancestor", &mismatch.published, &recorded], &mismatch.path).await?;
+        if descendant && git_evidence(&mismatch.path, &["rev-parse", "HEAD"]).await? == recorded {
+            return Ok(mismatch.path.clone());
+        }
+    }
+    // #2279 — an unrecorded or non-descendant candidate is never published.
+    // Retrying the same refusal every tick held the PR forever; once the
+    // workflow is idle and due, set the candidate aside under a durable ref
+    // and resume from the authorized PR head, which re-verifies on main.
+    if !store.retained_candidate_due(repository, pr, branch, now)? { return Err(error); }
+    drop(store);
+    rebuild_from_published(mismatch, pr).await
+}
+
+async fn rebuild_from_published(mismatch: &RetainedHeadMismatch, pr: u64) -> Result<PathBuf> {
+    let path = &mismatch.path;
+    let (clean, status, _) = run("git", &["status", "--porcelain", "--untracked-files=no"], path).await?;
+    anyhow::ensure!(clean && status.trim().is_empty(),
+        "retained candidate has uncommitted edits; candidate preserved");
+    anyhow::ensure!(git_evidence(path, &["rev-parse", "HEAD"]).await?.eq_ignore_ascii_case(&mismatch.actual),
+        "retained candidate changed during rebuild; candidate preserved");
+    let preserved = format!("refs/autoship/preserved/pr-{pr}/{}", mismatch.actual);
+    let (saved, _, _) = run("git", &["update-ref", &preserved, &mismatch.actual], path).await?;
+    anyhow::ensure!(saved, "cannot preserve retained candidate; candidate preserved");
+    let (switched, _, error) = run("git", &["checkout", "--quiet", "--detach", &mismatch.published], path).await?;
+    anyhow::ensure!(switched, "cannot resume from authorized PR head: {error}; candidate preserved at {preserved}");
+    anyhow::ensure!(git_evidence(path, &["rev-parse", "HEAD"]).await?.eq_ignore_ascii_case(&mismatch.published),
+        "rebuild did not reach the authorized PR head; candidate preserved at {preserved}");
+    warn!(pr, preserved = %preserved, published = %mismatch.published,
+        "retained candidate is not a recorded descendant of its publication; set aside and resuming from the authorized PR head");
+    Ok(path.clone())
 }
 
 #[derive(Debug)]
@@ -2690,6 +3162,80 @@ async fn git_evidence(worktree: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_repo()->tempfile::TempDir {
+        let tmp=std::fs::canonicalize("/tmp").unwrap();
+        let root=tempfile::tempdir_in(&tmp).unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/phone.rs"),"pub fn format(n:&str)->String {n.into()}\n").unwrap();
+        for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","main"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
+            let out=std::process::Command::new("/usr/bin/git").args(args).current_dir(root.path()).env_clear().env("PATH","/usr/bin:/bin").output().unwrap();assert!(out.status.success());
+        }
+        root
+    }
+
+    /// #2464 AC: a feature issue (nothing to observe on main) reaches a
+    /// build attempt from one scope response. The old gate refuses the same
+    /// builder until an original-production witness qualifies.
+    #[tokio::test]
+    async fn a_feature_issue_with_no_defect_on_main_reaches_a_build_attempt_in_one_scope_call() {
+        let repo=plan_repo();let state=tempfile::tempdir().unwrap();let state=state.path().join("workflow.db");
+        let start=||Start {repo_root:repo.path(),worktree:repo.path(),repository:"owner/repo",source_issue:Some(2464),pr:None,branch:"fixture",
+            contract:"Add E.164 phone formatting",environment:"frontend environment"};
+        // Gate on: the scoped request cannot admit a builder at Build.
+        crate::autoship_workflow::scope_proof_gate::set_gate_for_test(Some(true));
+        let mut old=WorkflowGuard::acquire_fixture(&state,start()).await.unwrap().unwrap();
+        old.transition(Stage::Build,"criteria_registered","build",0).await.unwrap();
+        let refused=old.audit_logger().model_call_admitted("codex").unwrap_err();
+        assert!(format!("{refused:#}").contains("baseline_witness_unqualified"),"{refused:#}");
+        let scope=ScopeOutcome {fixable:true,complexity:Complexity::Simple,est_diff_lines:Some(30),guarded_paths:false,
+            body:"ALLOWED-PATHS: src/phone.rs\nFormat numbers as E.164.".into(),criteria:vec!["Numbers render as E.164".into()],relevance:Relevance::Current};
+        let plan=super::super::plan_proof::Plan::from_scope("Add E.164 phone formatting",Some(&scope),&scope.criteria);
+        assert!(old.bind_plan(&plan).is_err(),"the plan path must not run with the gate on");
+        old.finish().unwrap();
+        // Gate off (default): bind the one scope response's plan and build.
+        crate::autoship_workflow::scope_proof_gate::set_gate_for_test(Some(false));
+        let mut guard=WorkflowGuard::acquire_fixture(&state,start()).await.unwrap().unwrap();
+        guard.transition(Stage::Scope,"trusted_request_acquired","scope_request",0).await.unwrap();
+        guard.bind_plan(&plan).unwrap();
+        guard.transition(Stage::Build,"plan_registered","build",0).await.unwrap();
+        assert!(guard.plan_mode());
+        assert!(crate::autoship_workflow::scope_proof_gate::plan_contract(&guard.binding().contract),"{}",guard.binding().contract);
+        guard.audit_logger().model_call_admitted("codex").expect("the builder is admitted from the plan");
+        let snapshot=WorkflowStore::open(&state).unwrap().snapshot(guard.id()).unwrap().unwrap();
+        assert_eq!(snapshot.checkpoint.stage,Stage::Build);
+        assert_eq!(snapshot.checkpoint.next.reason,"plan_registered");
+        assert_eq!(snapshot.model_calls,1,"one admitted builder call; no witness, amendment or ladder call");
+        guard.finish().unwrap();
+        crate::autoship_workflow::scope_proof_gate::set_gate_for_test(None);
+    }
+
+    #[test]
+    fn daily_ledger_holds_fresh_starts_but_not_in_flight_issues() {
+        let data=tempfile::tempdir().unwrap();let path=data.path().join("workflow.db");
+        {
+            let mut store=WorkflowStore::open(&path).unwrap();
+            // #7: #2360's shape on 2026-11-21. #8: a scope-stage start with no PR.
+            for (issue,stage,pr) in [(7,Stage::Verify,Some(2372)),(8,Stage::Scope,None)] {
+                let id=durable::workflow_id("owner/repo",issue).unwrap();
+                let binding=Binding {head:"h".into(),contract:"c".into(),evidence_hash:"e".into()};
+                store.register(&id,"fixture",binding.clone(),0).unwrap();
+                let lease=store.claim(&id,"fixture",0,1).unwrap().unwrap();
+                if let Some(pr)=pr {store.attach_pr_in_repo(&lease,"owner/repo",pr,0).unwrap();}
+                store.checkpoint(&lease,&durable::Checkpoint {stage,binding,evidence:vec![],
+                    next:durable::NextAction {reason:"integration_checks_required".into(),action:"verify_integrated_head".into(),eligible_at_ms:0}},0).unwrap();
+                store.release(&lease,0).unwrap();
+            }
+        }
+        let controls=FreshIssueControls::open_at(&path).unwrap();
+        let ledger=AttemptLedger {day:100,issues:vec![7,8,9]};
+        assert!(!controls.daily_ledger_holds(&ledger,100,"owner/repo",7,false),"in-flight verify sat behind the ledger");
+        assert!(controls.daily_ledger_holds(&ledger,100,"owner/repo",8,false),"a second fresh start the same day is still capped");
+        assert!(controls.daily_ledger_holds(&ledger,100,"owner/repo",9,false),"no workflow is a fresh start");
+        assert!(!controls.daily_ledger_holds(&ledger,100,"owner/repo",9,true),"a due retry keeps its existing exemption");
+        assert!(!controls.daily_ledger_holds(&ledger,100,"owner/repo",10,false),"unlisted issues are untouched");
+        assert!(!controls.daily_ledger_holds(&ledger,101,"owner/repo",8,false),"the ledger resets each UTC day");
+    }
 
     #[test]
     fn source_failure_diagnostics_survive_owned_binding_rotation_and_deduplicate_each_binding() {
@@ -2923,16 +3469,85 @@ mod tests {
             "a changed remote resolution must not use retained-candidate recovery");
         assert!(run("git", &["checkout", "--orphan", "unrelated-fixture"], &candidate).await.unwrap().0);
         assert!(run("git", &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "unrelated root"], &candidate).await.unwrap().0);
-        assert!(prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await.is_err(),
+        let unrelated_head = git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap();
+        // #2279: an unrecorded local head never inherits the old recovery
+        // authority. An idle, due workflow sets it aside under a durable ref
+        // and resumes from the authorized PR head instead of holding forever.
+        let rebuilt = prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await
+            .expect("an unrecorded head must rebuild from the authorized PR head, not hold");
+        assert_eq!(rebuilt, candidate);
+        assert_eq!(git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap(), published,
             "an unrecorded local head cannot inherit the old recovery authority");
+        assert_eq!(git_evidence(dir.path(), &["rev-parse", &format!("refs/autoship/preserved/pr-42/{unrelated_head}")]).await.unwrap(),
+            unrelated_head, "the set-aside candidate must be preserved as evidence");
+        assert_eq!(store.snapshot(&lease.workflow).unwrap().unwrap(), before, "rebuild preparation must not rewrite workflow state");
+        assert_eq!(git_evidence(dir.path(), &["ls-remote", "origin", "refs/heads/fixture"]).await.unwrap(),
+            format!("{published}\trefs/heads/fixture"), "rebuild must not publish the set-aside candidate");
+        assert!(run("git", &["checkout", "--quiet", "--detach", &unrelated_head], &candidate).await.unwrap().0);
         let mut unrelated = retained;
-        unrelated.head = git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap();
-        let next_lease = store.claim(&lease.workflow, "fixture-authority", 40, 60_000).unwrap().unwrap();
+        unrelated.head = unrelated_head.clone();
+        let next_lease = store.claim(&lease.workflow, "fixture-authority", millis(), 600_000).unwrap().unwrap();
         checkpoint.binding = unrelated;
         store.checkpoint(&next_lease, &checkpoint, 41).unwrap();
+        // While another worker holds the lease the candidate stays in place.
+        let leased = prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await;
+        assert!(leased.is_err(), "a leased workflow's candidate must be preserved, not rebuilt");
+        assert_eq!(git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap(), unrelated_head);
         store.release(&next_lease, 42).unwrap();
-        assert!(prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await.is_err(),
+        let rebuilt = prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await
+            .expect("a recorded non-descendant rebuilds from the authorized PR head");
+        assert_eq!(rebuilt, candidate);
+        assert_eq!(git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap(), published,
             "matching protected metadata cannot replace publication ancestry");
+        assert_eq!(git_evidence(dir.path(), &["ls-remote", "origin", "refs/heads/fixture"]).await.unwrap(),
+            format!("{published}\trefs/heads/fixture"));
+    }
+
+    /// #2279 — built and verified, then the push failed before any dispatch:
+    /// the workflow sits at `publish / publishing_revision / push`. Resuming
+    /// it must keep the recorded candidate (a verified descendant of the
+    /// workflow's own confirmed publication) instead of refusing every tick.
+    #[tokio::test]
+    async fn push_failed_publish_candidate_resumes_as_recorded_descendant() {
+        let dir = repo();
+        let state = control_dir();
+        let database = state.path().join("workflow.db");
+        let remote = state.path().join("remote.git");
+        assert!(run("git", &["init", "--bare", "-q", remote.to_str().unwrap()], dir.path()).await.unwrap().0);
+        assert!(run("git", &["remote", "add", "origin", remote.to_str().unwrap()], dir.path()).await.unwrap().0);
+        assert!(run("git", &["push", "origin", "HEAD:fixture"], dir.path()).await.unwrap().0);
+        let published = git_evidence(dir.path(), &["rev-parse", "HEAD"]).await.unwrap();
+        let candidate = prepare_resume_worktree_at_head(dir.path(), 42, "fixture", Some(&published)).await.unwrap();
+        let original = git_binding(&candidate, "C1", "rust-a", &[]).await.unwrap();
+        let mut store = WorkflowStore::open(&database).unwrap();
+        store.register("owner/repo/pr/42", "fixture", original.clone(), 10).unwrap();
+        let lease = store.claim("owner/repo/pr/42", "original-worker", 20, 60_000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 42, 21).unwrap();
+        let pushed = store.begin_operation(&lease, OperationKind::Push, &original, 22).unwrap();
+        store.complete_operation(&lease, &pushed.id, &format!("git-head:{published}"), 23).unwrap();
+        std::fs::write(candidate.join("code.txt"), "verified revision\n").unwrap();
+        assert!(run("git", &["add", "code.txt"], &candidate).await.unwrap().0);
+        assert!(run("git", &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "verified revision"], &candidate).await.unwrap().0);
+        let verified = git_binding(&candidate, "C1", "rust-a", &[]).await.unwrap();
+        let mut checkpoint = store.snapshot(&lease.workflow).unwrap().unwrap().checkpoint;
+        checkpoint.binding = verified.clone();
+        checkpoint.stage = Stage::Publish;
+        checkpoint.next = NextAction { reason: "publishing_revision".into(), action: "push".into(), eligible_at_ms: 30 };
+        store.checkpoint(&lease, &checkpoint, 24).unwrap();
+        store.release(&lease, 25).unwrap();
+        let before = store.snapshot(&lease.workflow).unwrap().unwrap();
+        let resumed = prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await
+            .expect("a verified push-failed candidate must resume for publication");
+        assert_eq!(resumed, candidate);
+        assert_eq!(git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap(), verified.head);
+        assert_eq!(store.snapshot(&lease.workflow).unwrap().unwrap(), before);
+        // An unconfirmed Push intent still fences resume (outcome unknown).
+        let fenced = store.claim(&lease.workflow, "fence", 40, 60_000).unwrap().unwrap();
+        store.begin_operation(&fenced, OperationKind::Push, &verified, 41).unwrap();
+        store.release(&fenced, 42).unwrap();
+        assert!(prepare_resume_candidate_at(&database, dir.path(), "owner/repo", 42, "fixture", Some(&published)).await.is_err(),
+            "an unknown Push outcome must not be resumed or rebuilt");
+        assert_eq!(git_evidence(&candidate, &["rev-parse", "HEAD"]).await.unwrap(), verified.head);
     }
 
     #[tokio::test]
@@ -3161,6 +3776,45 @@ mod tests {
             logger.model_call_admitted("claude").is_err(),
             "released workflow cannot admit unaccounted spend"
         );
+    }
+
+    /// #2354: a productive stage transition is a restart-safe point. With a
+    /// deploy pending, the checkpoint is durably written first and only then
+    /// does the tick park, before the next step starts. Waiting and terminal
+    /// transitions finish their tick normally.
+    #[tokio::test]
+    async fn a_productive_transition_parks_for_a_deploy_after_its_checkpoint() {
+        let dir = repo();
+        // A canonical (non-symlinked) private directory, so the fixture also
+        // runs where /tmp is a symlink.
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("workflow.db");
+        let binary = state.path().join("worker");
+        std::fs::write(&binary, "same executable").unwrap();
+        let stamp = state.path().join("built-commit");
+        std::fs::write(&stamp, "aaaa\n").unwrap();
+        let points = crate::autoship_worker::SafePoints::new(
+            Arc::new(crate::autoship_worker::UpgradeWatch::at(&binary).with_deployment_stamp(&stamp)),
+            tokio_util::sync::CancellationToken::new());
+        let start = || Start {
+            repo_root: dir.path(), worktree: dir.path(), repository: "owner/repo",
+            source_issue: Some(7), pr: None, branch: "fix/seven", contract: "C1", environment: "rust-a",
+        };
+        let mut guard = WorkflowGuard::acquire_at(&path, start(), millis()).await.unwrap().unwrap();
+        let id = guard.id().to_owned();
+        points.scope(guard.transition(Stage::Build, "scoped", "build", 0)).await
+            .expect("no deploy pending: the transition completes");
+        std::fs::write(&stamp, "bbbb\n").unwrap();
+        points.scope(guard.transition(Stage::Held, "provider_capacity", "retry", 0)).await
+            .expect("a waiting transition ends its tick normally");
+        let parked = tokio::time::timeout(std::time::Duration::from_secs(2),
+            points.scope(guard.transition(Stage::Review, "candidate_verified", "review", 0))).await;
+        assert!(parked.is_err(), "a productive transition with a deploy pending must park the tick");
+        tokio::time::timeout(std::time::Duration::from_secs(1), points.parked()).await
+            .expect("the worker is told the tick parked");
+        let store = WorkflowStore::open(&path).unwrap();
+        assert_eq!(store.snapshot(&id).unwrap().unwrap().checkpoint.stage, Stage::Review,
+            "the checkpoint is durable before the tick parks");
     }
 
     #[tokio::test]
@@ -3554,6 +4208,177 @@ mod tests {
         )
         .unwrap()
         .is_none());
+    }
+
+    /// #2588 (PR #2564, 2026-11-27T02:36Z): no worker held the lease and the
+    /// stage allowed the claim, but the workflow is bound to the pre-update
+    /// head while the PR head is GitHub's merge of main into it. Authorizing
+    /// that merge commit was refused every sweep; the pending update's
+    /// reviewed head is what the sweep must authorize. A live worker lease
+    /// still refuses the sweep.
+    #[tokio::test]
+    async fn nightly_sweep_takes_the_lease_for_a_pending_main_update_behind_a_stale_record() {
+        let _mode = crate::autoship_review::ReviewModeGuard::set(crate::autoship_review::ReviewMode::Nightly);
+        let state = control_dir();
+        let path = std::fs::canonicalize(state.path()).unwrap().join("workflow.db");
+        let (reviewed, main, updated, stale) = ("829e4a8d744737d6d049e2d7f8dadd4270380a46",
+            "41f746de345fb573d806298b015c1b8bfece3767", "c27ac721fdaf563772ae13622874d28a10957647",
+            "6710cc51057951f54dbb7647e46ca3843dd841c4");
+        let id = "owner/repo#1788";
+        let branch = "agent-fix/issue-1788";
+        let bound = Binding { head: reviewed.into(), contract: "plan:contract".into(), evidence_hash: "evidence".into() };
+        let mut store = WorkflowStore::open(&path).unwrap();
+        store.register(id, branch, bound.clone(), 1).unwrap();
+        let lease = store.claim(id, "worker", 2, 1_000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 2564, 3).unwrap();
+        store.record_review(&lease, &Review { reviewer: crate::autoship_review::NIGHTLY_DEFERRED.into(),
+            binding: bound.clone(), approved: true, evidence: "{}".into() }, 4).unwrap();
+        let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+        cp.stage = Stage::Held;
+        cp.next = NextAction { reason: "resume_deferred".into(), action: "resume_preserved_work".into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 5).unwrap();
+        store.release(&lease, 6).unwrap();
+        let sweep = store.claim_reconciliation(id, "sweep:1", 10, 60_000).unwrap().unwrap();
+        store.record_main_update_request(&sweep, &bound, main, main, 11).unwrap();
+        store.release(&sweep, 12).unwrap();
+        drop(store);
+        let record = serde_json::json!({"pr": 2564, "head": stale, "verdict": null}).to_string();
+        let now = millis();
+
+        assert!(SweepGuard::acquire_at(&path, "owner/repo", 1788, 2564, branch, updated, &record, now)
+            .unwrap().is_none(), "the merge commit is not the bound head (the 02:36Z refusal)");
+        let carry = super::super::finalize::pending_for_binding(&path, "owner/repo", 2564, branch, updated)
+            .expect("the workflow's own pending update");
+        assert_eq!(carry.reviewed_head, reviewed);
+
+        // A worker actually holding the workflow still wins.
+        let mut store = WorkflowStore::open(&path).unwrap();
+        let worker = store.claim(id, "worker", now, LEASE_MS).unwrap().unwrap();
+        assert!(SweepGuard::acquire_at(&path, "owner/repo", 1788, 2564, branch, &carry.reviewed_head, &record, now + 1)
+            .unwrap().is_none(), "never act under a live worker lease");
+        store.release(&worker, now + 2).unwrap();
+
+        let sweep = SweepGuard::acquire_at(&path, "owner/repo", 1788, 2564, branch, &carry.reviewed_head, &record, now + 3)
+            .unwrap().expect("the sweep takes the lease to carry and update");
+        assert_eq!(sweep.inner.as_ref().unwrap().binding.head, reviewed);
+    }
+
+    /// #2592 fixture: a nightly workflow bound to `head` whose last recorded
+    /// review is the sweep's own invalidation, after a carried deferral.
+    fn invalidated_nightly_workflow(path: &Path, head: &str, deferral_approved: bool, next: &str) -> Binding {
+        let id = "owner/repo#2426";
+        let bound = Binding { head: head.into(), contract: "d39d024a".into(), evidence_hash: "7e15ae2a".into() };
+        let mut store = WorkflowStore::open(path).unwrap();
+        store.register(id, "agent-fix/issue-2426", bound.clone(), 1).unwrap();
+        let lease = store.claim(id, "worker", 2, 1_000).unwrap().unwrap();
+        store.attach_pr_in_repo(&lease, "owner/repo", 2571, 3).unwrap();
+        // The carry's deferral, with the carried base as its evidence.
+        store.record_review(&lease, &Review { reviewer: crate::autoship_review::NIGHTLY_DEFERRED.into(), binding: bound.clone(),
+            approved: deferral_approved, evidence: r#"{"binding":{"base":"41f746de"}}"#.into() }, 4).unwrap();
+        store.record_review(&lease, &Review { reviewer: "sweep-invalidation-1".into(), binding: bound.clone(),
+            approved: false, evidence: r#"{"reason":"protected acceptance checkpoint missing"}"#.into() }, 5).unwrap();
+        let mut cp = store.snapshot(id).unwrap().unwrap().checkpoint;
+        cp.stage = if next == "reverify_candidate" { Stage::Verify } else { Stage::Held };
+        cp.next = NextAction { reason: "protected_acceptance_stale".into(), action: next.into(), eligible_at_ms: 0 };
+        store.checkpoint(&lease, &cp, 6).unwrap();
+        store.release(&lease, 7).unwrap();
+        bound
+    }
+
+    /// #2592 (#2571 at 02:57Z): once the sweep invalidated the approval and
+    /// queued a reverification, every later tick re-claimed the workflow and
+    /// kept the worker off it. The queued reverification belongs to the worker.
+    #[tokio::test]
+    async fn sweep_leaves_a_reverify_queued_workflow_to_the_worker() {
+        let _mode = crate::autoship_review::ReviewModeGuard::set(crate::autoship_review::ReviewMode::Nightly);
+        let state = control_dir();
+        let path = std::fs::canonicalize(state.path()).unwrap().join("workflow.db");
+        let head = "0acd109ac1c2a433ef6e780dc77878a417c326aa";
+        invalidated_nightly_workflow(&path, head, true, "reverify_candidate");
+        let record = serde_json::json!({"pr": 2571, "head": head, "verdict": null}).to_string();
+        let now = millis();
+        assert!(SweepGuard::acquire_at(&path, "owner/repo", 2426, 2571, "agent-fix/issue-2426", head, &record, now)
+            .unwrap().is_none(), "the sweep must not re-claim a reverification it queued");
+        let mut store = WorkflowStore::open(&path).unwrap();
+        assert!(store.claim("owner/repo#2426", "worker", now + 1, LEASE_MS).unwrap().is_some(),
+            "no sweep lease may remain on the workflow");
+        assert_eq!(store.snapshot("owner/repo#2426").unwrap().unwrap().checkpoint.next.action, "reverify_candidate");
+    }
+
+    /// #2592 (#2571 at 02:57Z–03:52Z): a carried update had already recorded
+    /// this binding's nightly deferral, so re-recording it with other evidence
+    /// was an immutable-review conflict on every tick.
+    #[tokio::test]
+    async fn nightly_sweep_does_not_rerecord_a_carried_deferral() {
+        let _mode = crate::autoship_review::ReviewModeGuard::set(crate::autoship_review::ReviewMode::Nightly);
+        let state = control_dir();
+        let path = std::fs::canonicalize(state.path()).unwrap().join("workflow.db");
+        let head = "0acd109ac1c2a433ef6e780dc77878a417c326aa";
+        invalidated_nightly_workflow(&path, head, true, "resume_preserved_work");
+        let record = serde_json::json!({"pr": 2571, "head": head, "verdict": null}).to_string();
+        let sweep = SweepGuard::acquire_at(&path, "owner/repo", 2426, 2571, "agent-fix/issue-2426", head, &record, millis())
+            .expect("an existing deferral is not a conflict").expect("the sweep takes the idle workflow");
+        assert_eq!(sweep.inner.as_ref().unwrap().binding.head, head);
+    }
+
+    /// #2592: an error after the claim returned through `?` and leaked the
+    /// sweep's 10-minute lease ("workflow busy" on the next ticks).
+    #[tokio::test]
+    async fn failed_sweep_acquire_releases_its_claim() {
+        let _mode = crate::autoship_review::ReviewModeGuard::set(crate::autoship_review::ReviewMode::Nightly);
+        let state = control_dir();
+        let path = std::fs::canonicalize(state.path()).unwrap().join("workflow.db");
+        let head = "0acd109ac1c2a433ef6e780dc77878a417c326aa";
+        // An unapproved deferral row for the binding forces the conflict.
+        invalidated_nightly_workflow(&path, head, false, "resume_preserved_work");
+        let record = serde_json::json!({"pr": 2571, "head": head, "verdict": null}).to_string();
+        let now = millis();
+        let error = SweepGuard::acquire_at(&path, "owner/repo", 2426, 2571, "agent-fix/issue-2426", head, &record, now)
+            .err().expect("the conflicting deferral still refuses");
+        assert!(format!("{error:#}").contains("immutable review conflict"), "{error:#}");
+        let mut store = WorkflowStore::open(&path).unwrap();
+        assert!(store.claim("owner/repo#2426", "worker", now + 1, LEASE_MS).unwrap().is_some(),
+            "a failed acquire must hand the lease back");
+    }
+
+    /// #2592 (#2567): the resume checkout sat on the approved head with an
+    /// interrupted turn's uncommitted edits, so carrying the main update
+    /// refused every sweep. The edits are preserved under a durable ref, never
+    /// published, and the checkout follows the update.
+    #[tokio::test]
+    async fn main_update_carry_preserves_uncommitted_resume_edits_and_advances() {
+        let dir = repo();
+        let state = control_dir();
+        let remote = state.path().join("remote.git");
+        assert!(run("git", &["init", "--bare", "-q", remote.to_str().unwrap()], dir.path()).await.unwrap().0);
+        assert!(run("git", &["remote", "add", "origin", remote.to_str().unwrap()], dir.path()).await.unwrap().0);
+        assert!(run("git", &["push", "-q", "origin", "HEAD:fixture"], dir.path()).await.unwrap().0);
+        let reviewed = git_evidence(dir.path(), &["rev-parse", "HEAD"]).await.unwrap();
+        let checkout = prepare_resume_worktree_at_head(dir.path(), 2567, "fixture", Some(&reviewed)).await.unwrap();
+        // GitHub's merge of main into the approved head.
+        assert!(run("git", &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "merge main"], dir.path()).await.unwrap().0);
+        let updated = git_evidence(dir.path(), &["rev-parse", "HEAD"]).await.unwrap();
+        std::fs::write(checkout.join("code.txt"), "interrupted repair\n").unwrap();
+        std::fs::write(checkout.join("new.rs"), "fn new() {}\n").unwrap();
+
+        advance_resume_checkout(dir.path(), 2567, &reviewed, &updated).await
+            .expect("leftover edits must not block the carry");
+        assert_eq!(git_evidence(&checkout, &["rev-parse", "HEAD"]).await.unwrap(), updated);
+        assert!(git_evidence(&checkout, &["status", "--porcelain", "--untracked-files=all"]).await.unwrap().is_empty());
+        let refs = git_evidence(dir.path(), &["for-each-ref", "--format=%(refname)", "refs/autoship/preserved/pr-2567/uncommitted/"]).await.unwrap();
+        assert_eq!(refs.lines().count(), 1, "exactly one preserved snapshot: {refs}");
+        assert_eq!(git_evidence(dir.path(), &["rev-parse", &format!("{refs}^")]).await.unwrap(), reviewed);
+        assert_eq!(git_evidence(dir.path(), &["show", &format!("{refs}:code.txt")]).await.unwrap(), "interrupted repair");
+        assert_eq!(git_evidence(dir.path(), &["show", &format!("{refs}:new.rs")]).await.unwrap(), "fn new() {}");
+        assert_eq!(git_evidence(dir.path(), &["ls-remote", "origin", "refs/heads/fixture"]).await.unwrap(),
+            format!("{reviewed}\trefs/heads/fixture"), "preserved edits are never published");
+
+        // A checkout on some other head is still refused, untouched.
+        assert!(run("git", &["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "local"], &checkout).await.unwrap().0);
+        let error = advance_resume_checkout(dir.path(), 2567, &reviewed, &"e".repeat(40)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("another candidate"), "{error:#}");
     }
 
     #[tokio::test]
@@ -3959,6 +4784,33 @@ mod tests {
         audit.protected_health().unwrap();
     }
 
+    /// #2408 production shape (#2329 at 11:54:52Z): "alignment reviewer
+    /// unavailable: origin: candidate is not a descendant of trusted adopted
+    /// head" was deferred as acceptance infrastructure and retried forever.
+    /// It is provenance: reroute to the PR lane, never an infrastructure wait.
+    #[tokio::test]
+    async fn provenance_divergence_reroutes_instead_of_infrastructure_retry() {
+        let directory=repo();let state=control_dir();let path=state.path().join("workflow.db");
+        let mut guard=WorkflowGuard::acquire_at(&path,Start {
+            repo_root:directory.path(),worktree:directory.path(),repository:"owner/repo",
+            source_issue:Some(2329),pr:Some(2378),branch:"fixture",contract:"C1",environment:"rust-a"
+        },millis()).await.unwrap().unwrap();
+        guard.checkpoint(Stage::Verify,"verification_started","run_verifier",0,&["receipt".into()]).await.unwrap();
+        let error=anyhow::Error::new(adoption::CandidateProvenanceDiverged {
+            adopted_head:"1801".repeat(10),candidate_head:"1027".repeat(10)})
+            .context("alignment reviewer unavailable: origin")
+            .context("acceptance infrastructure unavailable");
+        let outcome=CiGateResult(Err(error)).for_workflow(&mut guard).await;
+        let error=match outcome { Err(error)=>error, Ok(other)=>panic!("provenance became a gate result: {other:?}") };
+        assert!(error.downcast_ref::<CiInfrastructureDeferred>().is_none(), "provenance misfiled as infrastructure: {error:#}");
+        let store=WorkflowStore::open(&path).unwrap();
+        let cp=store.snapshot(guard.id()).unwrap().unwrap().checkpoint;
+        assert_eq!((cp.stage,cp.next.reason.as_str(),cp.next.action.as_str()),
+            (Stage::Reconcile,"candidate_provenance_diverged","resume_preserved_pr"));
+        assert!(!store.events(guard.id()).unwrap().iter().any(|(_,kind,_,_)|kind=="verification_infrastructure_retry"));
+        assert_eq!(durable::retry_recovery::class(&cp),Some("provenance"),"a bounded automatic retry class, not a park");
+    }
+
     #[tokio::test]
     async fn ci_gate_reports_meaningful_success_only_after_a_passing_result() {
         for disposition in ["passed","hosted-pending","source-failed","infrastructure-failed"] {
@@ -4183,13 +5035,17 @@ mod tests {
             write(&session.join("lock"),b"");
         }
         write(&known.join("complete.json"),br#"{"version":1,"generation":"generation-a"}"#);
+        write(&known.join("producer-completion.json"),br#"{"version":1,"audit_path":"/original/audit","owner":{"workflow_id":"original","lease_generation":1},"writer_fence":1}"#);
+        write(&known.join("settled-result.json"),br#"{"version":1,"owner":{"workflow_id":"original","lease_generation":1},"durable":true}"#);
         let unknown_owned=std::fs::read(unknown.join("owned.json")).unwrap();
         let aliases=provider.join("aliases");std::fs::create_dir(&aliases).unwrap();
         write(&aliases.join("completed-fixture"),br#""session-completed""#);
         write(&aliases.join("interrupted-fixture"),br#""session-interrupted""#);
         let policy=root.path().join("policy.json");
-        write(&policy,&serde_json::to_vec(&serde_json::json!({"version":1,"runtime_config":"/declared/runtime","guest_runtime":"/declared/guest","state_root":state,"memory_mb":512,"max_state_bytes":2147483648u64,"max_sessions":3,"providers":{}})).unwrap());
+        write(&policy,&serde_json::to_vec(&serde_json::json!({"version":1,"runtime_config":"/declared/runtime","guest_runtime":"/declared/guest","state_root":state,"memory_mb":512,"max_state_bytes":1073741824u64,"max_sessions":3,"providers":{}})).unwrap());
         std::env::set_var("AUGMENTAGENT_NATIVE_VM_POLICY",&policy);
+        // The interrupted scope-retired runtime is unresumable history and holds
+        // no reservation (#2506); only the completed one fills this 1 GiB budget.
         let full=augmentagent_channel_core::native_vm::state_capacity::inspect();
         assert!(full.available_fingerprint().is_none());assert!(known.exists(),"read-only inspection deleted runtime state");
         let fingerprint=serde_json::to_value(full).unwrap()["capacity_fingerprint"].as_str().unwrap().to_owned();
@@ -4212,7 +5068,10 @@ mod tests {
         assert!(!known.exists());assert!(!aliases.join("completed-fixture").exists());
         assert!(unknown.exists());assert!(aliases.join("interrupted-fixture").exists());
         assert_eq!(std::fs::read(unknown.join("owned.json")).unwrap(),unknown_owned);
-        assert!(!unknown.join("retired-owner.json").exists());
+        assert!(unknown.join("retired.json").exists(),"protected retirement evidence was removed");
+        for backfilled in ["retired-owner.json","producer-completion.json","settled-result.json"] {
+            assert!(!unknown.join(backfilled).exists(),"{backfilled} was backfilled onto an unproved runtime");
+        }
         let after=store.snapshot(id).unwrap().unwrap();
         assert_eq!(after.checkpoint.next.eligible_at_ms,33);assert_eq!(after.progress_at_ms,before.progress_at_ms);
         assert_eq!(after.checkpoint.binding,before.checkpoint.binding);assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
@@ -4412,7 +5271,7 @@ mod initial_acceptance_hold_tests {
         }
         let id=guard.id().to_owned();guard.finish().unwrap();
         let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();
-        let before=store.snapshot(&id).unwrap().unwrap();let events=store.events(&id).unwrap();drop(store);
+        let before=store.snapshot(&id).unwrap().unwrap();drop(store);
         std::fs::write(upstream.join("unrelated.md"),"manual intake routing changed elsewhere\n").unwrap();
         git(&upstream,&["add","unrelated.md"]).await;
         git(&upstream,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","unrelated main advance"]).await;
@@ -4430,13 +5289,18 @@ mod initial_acceptance_hold_tests {
             assert_eq!(after.attempts,before.attempts+1);assert_eq!(after.model_calls,3);assert_eq!(after.tokens,before.tokens);
             resumed.finish().unwrap();return;
         }
-        assert!(next.is_none(),"upstream-only environment change revived the exhausted original verifier");
+        // A planning lease may now escalate to children. The original verifier
+        // remains exhausted: its binding, evidence and charges are unchanged.
+        let mut resumed=next.expect("exhausted verifier could not escalate planning");
+        let original=resumed.begin_acceptance_escalation().await.unwrap().unwrap();
+        assert_eq!(original.original,before.checkpoint);
         let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();let after=store.snapshot(&id).unwrap().unwrap();
-        assert_eq!(after.checkpoint,before.checkpoint);assert_eq!(after.attempts,before.attempts);
-        assert_eq!(after.model_calls,3);assert_eq!(after.tokens,before.tokens);assert_eq!(store.events(&id).unwrap(),events);
+        assert_eq!(after.checkpoint.binding,before.checkpoint.binding);assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
+        assert_eq!(after.attempts,before.attempts+1);assert_eq!(after.model_calls,3);assert_eq!(after.tokens,before.tokens);
+        drop(store);resumed.finish().unwrap();
     }
     #[tokio::test]
-    async fn unchanged_initial_acceptance_wait_does_not_claim_again_after_restart_or_day_change() {
+    async fn unchanged_initial_acceptance_waits_preserve_admission_and_accounting_after_restart() {
         for (reason,action) in [
             ("acceptance_verifier_amendment_declined","await_acceptance_input_change"),
             ("acceptance_verifier_repair_exhausted","await_acceptance_input_change"),
@@ -4451,18 +5315,36 @@ mod initial_acceptance_hold_tests {
                     let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
                     assert!(output.status.success());
                 }
-                let path=control.path().join("workflow.db");
+                // SQLite NOFOLLOW rejects macOS /tmp symlinks; exercise the same
+                // admission/accounting assertions on both platforms.
+                let path=control.path().canonicalize().unwrap().join("workflow.db");
                 let start=||Start {repo_root:repo.path(),worktree:repo.path(),repository:"owner/repo",
                     source_issue:issue,pr,branch:"fixture",contract:"unchanged owner criteria",environment:"fixture"};
                 let now=millis();
                 let mut guard=WorkflowGuard::acquire_at(&path,start(),now).await.unwrap().unwrap();
+                guard.store.lock().unwrap().charge(&guard.lease,"original-verifier-work",
+                    crate::autoship_workflow::ResourceCharge {model_calls:3,tokens:111,wall_ms:700},now).unwrap();
                 guard.hold_initial_acceptance(reason,action).await.unwrap();
                 let id=guard.id().to_owned();guard.finish().unwrap();
                 let before=WorkflowStore::open_read_only(&path).unwrap().unwrap();
                 let original=before.snapshot(&id).unwrap().unwrap();
                 let events=before.events(&id).unwrap();drop(before);
+                let mut planning_claims = 0;
                 for offset in [1000,86_400_000,2*86_400_000] {
                     let next=WorkflowGuard::acquire_at(&path,start(),now+offset).await.unwrap();
+                    // #2370: a declined amendment enters the same ladder.
+                    if matches!(reason,"acceptance_verifier_repair_exhausted"|"acceptance_verifier_amendment_declined") && pr.is_none() {
+                        let planning=next.expect("unpublished exhausted hold did not admit planning");
+                        // A lease is an attempt even when no model work is done.
+                        // Recovery must retain all paid work and the exhausted
+                        // verifier checkpoint across every restart/day change.
+                        planning_claims += 1;
+                        let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();let after=store.snapshot(&id).unwrap().unwrap();
+                        assert_eq!(after.attempts,original.attempts+planning_claims);
+                        assert_eq!(after.checkpoint,original.checkpoint);assert_eq!(after.model_calls,original.model_calls);assert_eq!(after.tokens,original.tokens);
+                        assert!(after.wall_ms>=original.wall_ms,"elapsed work accounting was reset");
+                        drop(store);planning.finish().unwrap();continue;
+                    }
                     assert!(next.is_none(),"unchanged acceptance-input wait was reclaimed: issue={issue:?}, pr={pr:?}");
                     let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();
                     let after=store.snapshot(&id).unwrap().unwrap();
@@ -4484,7 +5366,7 @@ mod initial_acceptance_hold_tests {
                 let mut changed=WorkflowGuard::acquire_at(&path,revised,now+3*86_400_000+2).await.unwrap().unwrap();
                 let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();
                 let after=store.snapshot(&id).unwrap().unwrap();
-                assert_eq!(after.attempts,original.attempts+1);
+                assert_eq!(after.attempts,original.attempts+planning_claims+1);
                 assert_eq!(after.checkpoint.stage,Stage::Reconcile);
                 assert_eq!(after.checkpoint.next.reason,"inputs_changed");
                 assert_ne!(after.checkpoint.binding.contract,original.checkpoint.binding.contract);
@@ -4538,3 +5420,7 @@ mod initial_acceptance_hold_tests {
 #[cfg(test)]
 #[path = "self_improve_hold_outcome_tests.rs"]
 mod hold_outcome_tests;
+
+#[cfg(test)]
+#[path="self_improve_retry_drop_tests.rs"]
+mod retry_drop_tests;

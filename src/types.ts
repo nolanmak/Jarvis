@@ -18,7 +18,9 @@ export type ActionStatus =
   | "error"
   | "timed_out"
   | "skipped"
-  | "flagged";
+  | "flagged"
+  // #500 — armed for a future send (`actions.scheduledAtMs`), Rust-owned.
+  | "scheduled";
 
 export interface ActionRecord {
   id: string;
@@ -27,6 +29,10 @@ export interface ActionRecord {
   fromEmail: string;
   /// #36: Operator-editable "To:" override. NULL → fall back to fromEmail on send.
   recipientEmail?: string | null;
+  // #473 envelope, added by the daemon's store; present on composed drafts.
+  toEmails?: string | null;
+  ccEmails?: string | null;
+  bccEmails?: string | null;
   subject: string;
   originalBody?: string;
   draftBody?: string;
@@ -37,6 +43,15 @@ export interface ActionRecord {
   /// Populated via LEFT JOIN on emails.messageId. Absent for orphan actions (should be rare).
   platform?: string;
   kind?: string;
+  /// #500/#502 — Rust-owned (absent before the daemon migrates). On a
+  /// `scheduled` row: when it sends. On a `pending` row: a proposed send
+  /// time, so Approve arms a schedule instead of sending.
+  scheduledAtMs?: number | null;
+}
+
+/// #2816 — an armed scheduled send and the epoch-ms it fires at.
+export interface ScheduledActionRecord extends ActionRecord {
+  scheduledAtMs: number;
 }
 
 // #36: parse the bare email address out of a From header like

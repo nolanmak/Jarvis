@@ -479,12 +479,14 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
     match std::fs::read_to_string(source) {
         Ok(raw) => {
             use sha2::{Digest, Sha256};
-            if offset > 0 && offset >= raw.chars().count() {
+            let visible = raw.as_str();
+            let len = visible.chars().count();
+            if offset > 0 && offset >= len {
                 return json!({"error":"Read offset beyond source length"});
             }
-            let text: String = raw.chars().skip(offset).take(PAGE_CHARS).collect();
+            let text: String = visible.chars().skip(offset).take(PAGE_CHARS).collect();
             let next = offset.saturating_add(text.chars().count());
-            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<raw.chars().count()).then_some(next)})
+            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<len).then_some(next)})
         }
         Err(_) => json!({"error":"Wiki source unreadable"}),
     }
