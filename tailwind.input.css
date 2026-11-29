@@ -211,6 +211,34 @@
   .j-chip:hover { background: rgb(var(--j-elev)); }
   .j-chip:active { transform: scale(.96); }
 
+  /* Browser replay of a turn (#2845) */
+  .j-replay-slot { min-height: 1px; margin: -8px 0 0 38px; display: flex; flex-direction: column; gap: 6px; }
+  .j-replay-slot:empty { margin-top: -14px; }
+  .j-replay { border: 1px solid rgb(var(--j-line)); border-radius: 12px; background: rgb(var(--j-panel)); min-width: 0; }
+  .j-replay-summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; cursor: pointer; font-size: 13px; }
+  .j-replay-title { font-weight: 600; }
+  .j-replay-meta { color: rgb(var(--j-muted)); font-variant-numeric: tabular-nums; }
+  .j-replay-note { font-size: 13px; color: rgb(var(--j-muted)); padding: 0 12px; }
+  .j-replay-slot > .j-replay-note { padding: 0; }
+  .j-replay[open] > .j-replay-note { margin-bottom: 8px; }
+  .j-replay-strip { display: flex; gap: 6px; overflow-x: auto; padding: 4px 12px 10px; }
+  .j-replay-thumb { flex: none; width: 96px; height: 60px; border-radius: 6px; overflow: hidden; border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-elev)); }
+  .j-replay-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
+  .j-replay-player { padding: 0 12px 10px; min-width: 0; }
+  .j-replay-player:empty { display: none; }
+  .j-replay-steps { max-height: 320px; overflow-y: auto; padding: 0 6px 8px; border-top: 1px solid rgb(var(--j-line)); }
+  .j-replay-step { display: grid; grid-template-columns: 28px 1fr auto; column-gap: 8px; align-items: baseline; width: 100%; min-height: 36px;
+    padding: 6px; border-radius: 8px; text-align: left; font-size: 13px; }
+  .j-replay-step:hover { background: rgb(var(--j-elev)); }
+  .j-replay-seq { color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; text-align: right; }
+  .j-replay-what { min-width: 0; overflow-wrap: anywhere; }
+  .j-replay-tool { font-weight: 550; }
+  .j-replay-where, .j-replay-detail { color: rgb(var(--j-muted)); }
+  .j-replay-outcome { font-size: 12px; font-weight: 600; color: rgb(var(--j-muted)); }
+  .j-replay-ok { color: rgb(var(--j-ok)); }
+  .j-replay-error, .j-replay-denied { color: rgb(var(--j-danger)); }
+  .j-replay-time { grid-column: 2 / 4; font-size: 11px; color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; }
+
   /* Markdown answers: everything wraps or scrolls inside its own box. */
   .j-prose { overflow-wrap: anywhere; line-height: 1.6; }
   .j-prose > * + * { margin-top: .7em; }

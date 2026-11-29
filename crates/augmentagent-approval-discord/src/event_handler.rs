@@ -873,6 +873,12 @@ impl EventHandler for Handler {
 
         info!(%channel_id, %msg_id, "discord query received");
         tokio::spawn(async move {
+            // #2914 — this turn's `aa-img-<msg_id>-*` files (images and their
+            // `.name` sidecars) go when the turn ends, however it ends.
+            let image_cleanup = crate::owner_images::TurnImageCleanup::new(
+                crate::owner_images::IMAGE_TMP_DIR,
+                msg_id.get(),
+            );
             // Fetch recent messages in this channel/DM so follow-up questions
             // see the prior exchange. Bounded by age + char cap inside the fn.
             // #2219 — everything this turn does runs under the yolo flag when
@@ -908,7 +914,15 @@ impl EventHandler for Handler {
             let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
             downloaded_txts.extend(extracted_docs.text.iter().cloned());
 
-            let mut current = build_prompt(&user_text, &downloaded_imgs, &downloaded_txts);
+            // #2914 — the owner's own images are archived to S3 (a silent
+            // no-op without a bucket); yolo and relayed turns have none here.
+            let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
+                let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
+                crate::owner_images::archive_turn_images(&downloaded_imgs, msg_id.get(), today).await
+            } else {
+                Vec::new()
+            };
+            let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
             }
@@ -969,10 +983,8 @@ impl EventHandler for Handler {
 
             // Best-effort cleanup. Tempfiles aren't load-bearing for the reply
             // we're about to post, so we tolerate failures.
-            for path in downloaded_imgs
-                .iter()
-                .chain(downloaded_txts.iter().map(|f| &f.path))
-            {
+            drop(image_cleanup);
+            for path in downloaded_txts.iter().map(|f| &f.path) {
                 if let Err(e) = tokio::fs::remove_file(path).await {
                     warn!("failed to remove tempfile {}: {e}", path.display());
                 }
@@ -3178,6 +3190,16 @@ fn build_prompt(
     inbound::build_prompt(user_text, images, text_files)
 }
 
+/// #2914 — [`build_prompt`] plus an `ARCHIVED: s3://…` line after each archived image.
+fn build_owner_prompt(
+    user_text: &str,
+    images: &[PathBuf],
+    text_files: &[DownloadedTextFile],
+    archived: &[(PathBuf, String)],
+) -> String {
+    crate::owner_images::annotate_archived(&build_prompt(user_text, images, text_files), archived)
+}
+
 /// Layer a pre-formatted `<conversation_history>` block in front of the
 /// current-turn prompt. If `history` is empty, falls through to the bare
 /// `build_prompt` so first-turn messages match prior behavior exactly.
@@ -4633,6 +4655,29 @@ mod tests {
         assert!(prompt.starts_with("what's in this?"));
         assert!(prompt.contains("/tmp/aa-img-7-0.png"));
         assert!(prompt.contains("/tmp/aa-img-7-1.jpg"));
+    }
+
+    /// #2914 — each archived image's `IMAGE:` line is followed by its `ARCHIVED:` line;
+    /// an image whose upload failed (absent from the results) gets none.
+    #[test]
+    fn owner_prompt_puts_archived_line_right_after_each_archived_image() {
+        let images = vec![
+            PathBuf::from("/tmp/aa-img-42-0.jpg"),
+            PathBuf::from("/tmp/aa-img-42-1.png"),
+            PathBuf::from("/tmp/aa-img-42-2.jpg"),
+        ];
+        let archived = vec![
+            (images[0].clone(), "s3://owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg".to_string()),
+            (images[2].clone(), "s3://owner-bucket/owner-uploads/discord/2026-11-29/42-2.jpg".to_string()),
+        ];
+        let prompt = build_owner_prompt("keep these", &images, &[], &archived);
+        let lines: Vec<&str> = prompt.lines().collect();
+        let after = |image: &str| lines[lines.iter().position(|l| *l == format!("IMAGE: {image}")).unwrap() + 1];
+        assert_eq!(after("/tmp/aa-img-42-0.jpg"), "ARCHIVED: s3://owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg");
+        assert_eq!(after("/tmp/aa-img-42-1.png"), "IMAGE: /tmp/aa-img-42-2.jpg");
+        assert_eq!(after("/tmp/aa-img-42-2.jpg"), "ARCHIVED: s3://owner-bucket/owner-uploads/discord/2026-11-29/42-2.jpg");
+        assert_eq!(prompt.matches("ARCHIVED:").count(), 2);
+        assert_eq!(build_owner_prompt("keep these", &images, &[], &[]), build_prompt("keep these", &images, &[]));
     }
 
     #[test]
