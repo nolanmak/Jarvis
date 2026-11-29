@@ -528,6 +528,14 @@ impl FallbackReasoner {
         providers
     }
 
+    /// #2812 — whether `kind` could serve an owner turn right now: in the
+    /// chain, admitted for full agentic work and not latched.
+    pub fn provider_ready(&self, kind: ProviderKind) -> bool {
+        self.lane_provider_availability(crate::providers::CapabilityClass::FullAgentic)
+            .iter()
+            .any(|(provider, until)| *provider == kind && until.is_none())
+    }
+
     pub fn provider_names(&self) -> Vec<&'static str> {
         self.entries.iter().map(|e| e.kind.name()).collect()
     }
