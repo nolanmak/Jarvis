@@ -34,7 +34,7 @@ pub mod phone;
 pub mod autoship;
 pub mod nonce;
 pub mod phone_delivery;
-mod process_loops;
+pub mod process_loops;
 // #994 — register (casing) audit for outbound drafts. Public: the delivery
 // layer checks receipts here and `gmail compose` gates its body on them.
 pub mod register;

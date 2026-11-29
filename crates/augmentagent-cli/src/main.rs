@@ -52,6 +52,8 @@ mod surface_conformance_tests;
 #[cfg(test)]
 mod web_turn_runner_tests;
 #[cfg(test)]
+mod web_command_tests;
+#[cfg(test)]
 mod web_surface_action_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
