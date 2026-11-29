@@ -25,12 +25,13 @@ regex = "1"
 # IAM SigV4 signing for AppSync + KMS envelope keys. The ShadowNote
 # integration deliberately uses IAM (never Cognito user auth) so the daemon
 # needs no interactive sign-in and no refresh-token renewal — see the
-# integration epic. Default features keep the SDK on rustls.
+# integration epic. TLS comes from the SDK's default-https-client (rustls
+# 0.23); the legacy `rustls` feature (hyper 0.14 / rustls 0.21) stays off.
 http = "1"
-aws-config = "1"
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-credential-types = "1"
 aws-sigv4 = "1"
-aws-sdk-kms = "1"
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 # CryptoJS/OpenSSL-EVP compatible entry-content crypto (pure Rust, no
 # openssl linkage): Salted__ header, MD5 EVP_BytesToKey, AES-256-CBC.
