@@ -1210,3 +1210,159 @@ async fn proxy_tags_every_request_of_the_turn_with_the_run_id() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------
+// #2845: the turn's session ends however the child stops, so TabAgent closes
+// and uploads the turn's recording.
+// ---------------------------------------------------------------------------
+
+const RUN: &str = "web:0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+async fn rest_mock() -> MockServer {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"ok": true, "result": {"text": "hello"}})),
+        )
+        .mount(&mock)
+        .await;
+    mock
+}
+
+/// (path, x-tabagent-session, x-tabagent-run) of every request so far.
+async fn rest_calls(mock: &MockServer) -> Vec<(String, Option<String>, Option<String>)> {
+    mock.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let h = |name: &str| r.headers.get(name).map(|v| v.to_str().unwrap().to_string());
+            (r.url.path().to_string(), h("x-tabagent-session"), h("x-tabagent-run"))
+        })
+        .collect()
+}
+
+async fn wait_for_calls(mock: &MockServer, n: usize) -> Vec<(String, Option<String>, Option<String>)> {
+    for _ in 0..1000 {
+        let calls = rest_calls(mock).await;
+        if calls.len() >= n {
+            return calls;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    rest_calls(mock).await
+}
+
+fn ended_after_a_call(session: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    vec![
+        ("/v1/page.text".into(), Some(session.into()), Some(RUN.into())),
+        ("/v1/session/end".into(), Some(session.into()), Some(RUN.into())),
+    ]
+}
+
+#[tokio::test]
+async fn serve_loop_ends_the_session_when_stopped_or_when_input_ends() {
+    let line = format!("{}\n", call(1, "page_text", json!({})));
+
+    // Stopped (a termination signal) while stdin is still open.
+    let mock = rest_mock().await;
+    let server = server_for(&mock.uri(), TOOLS).with_run(Some(RUN.into()));
+    let (mut tx, rx) = tokio::io::duplex(4096);
+    tokio::io::AsyncWriteExt::write_all(&mut tx, line.as_bytes()).await.unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let serving = serve_io(&server, tokio::io::BufReader::new(rx), tokio::io::sink(), async {
+        let _ = stop_rx.await;
+    });
+    let stopper = async {
+        wait_for_calls(&mock, 1).await;
+        stop_tx.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(serving, stopper);
+    result.unwrap();
+    drop(tx);
+    assert_eq!(rest_calls(&mock).await, ended_after_a_call(SESSION));
+
+    // Input ends: the same.
+    let mock = rest_mock().await;
+    let server = server_for(&mock.uri(), TOOLS).with_run(Some(RUN.into()));
+    serve_io(&server, line.as_bytes(), tokio::io::sink(), std::future::pending())
+        .await
+        .unwrap();
+    assert_eq!(rest_calls(&mock).await, ended_after_a_call(SESSION));
+
+    // No tool call: nothing to end.
+    let mock = rest_mock().await;
+    let server = server_for(&mock.uri(), TOOLS);
+    let list = format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    serve_io(&server, list.as_bytes(), tokio::io::sink(), std::future::pending())
+        .await
+        .unwrap();
+    assert!(rest_calls(&mock).await.is_empty());
+}
+
+/// Child half of the SIGTERM test: a real `serve()` on this process's stdin.
+#[tokio::test]
+async fn sigterm_child_serves_stdin() {
+    let Ok(session) = std::env::var("TABAGENT_SIGTERM_CHILD") else {
+        return;
+    };
+    serve(&session, &TOOLS.join(",")).await.unwrap();
+}
+
+/// The owning CLI terminates the child at the end of the turn without
+/// closing stdin. The child still ends the session on SIGTERM.
+#[tokio::test]
+async fn a_terminated_child_still_ends_the_session() {
+    use std::io::Write;
+    let mock = rest_mock().await;
+    let (_dir, file) = private_file("fixture-scoped-value");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tabagent_tool::tests::sigterm_child_serves_stdin", "--nocapture"])
+        .env("TABAGENT_SIGTERM_CHILD", SESSION)
+        .env(URL_ENV, mock.uri())
+        .env(TOKEN_FILE_ENV, &file)
+        .env(RUN_ENV, RUN)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", call(1, "page_text", json!({}))).unwrap();
+    stdin.flush().unwrap();
+    assert_eq!(wait_for_calls(&mock, 1).await.len(), 1, "the tool call arrived");
+    // SAFETY: plain kill(2) on our own child's pid.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) }, 0);
+    let calls = wait_for_calls(&mock, 2).await;
+    let status = child.wait().unwrap();
+    drop(stdin);
+    assert_eq!(calls, ended_after_a_call(SESSION));
+    assert!(status.success(), "{status:?}");
+}
+
+#[tokio::test]
+async fn the_daemon_ends_a_finished_turns_session() {
+    let mock = rest_mock().await;
+    let (_dir, file) = private_file("fixture-scoped-value");
+    let turn = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let web = crate::web_turn_runner::web_audit_ctx("thread-1", turn);
+    end_turn_session_with(&web, &env_with(&file, Some(&mock.uri()))).await;
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(
+        rest_calls(&mock).await,
+        vec![(
+            "/v1/session/end".to_string(),
+            Some(format!("web:thread-1:{turn}")),
+            Some(RUN.to_string())
+        )]
+    );
+    assert_eq!(
+        requests[0].headers.get("authorization").unwrap().to_str().unwrap(),
+        "Bearer fixture-scoped-value"
+    );
+    // Not configured (no token file) or a remote URL: nothing is sent.
+    let missing = file.with_file_name("absent.token");
+    end_turn_session_with(&web, &env_with(&missing, Some(&mock.uri()))).await;
+    end_turn_session_with(&web, &env_with(&file, Some("https://tabagent.example.ts.net"))).await;
+    assert_eq!(rest_calls(&mock).await.len(), 1);
+}

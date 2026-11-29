@@ -65,6 +65,13 @@ pub fn web_thread_scope() -> Option<String> {
     WEB_THREAD.try_with(|thread| format!("web:{thread}")).ok()
 }
 
+/// End the turn's TabAgent session once the turn is over, so its browser
+/// recording closes and uploads even when the tabagent-tool child was killed
+/// before it could end the session itself (#2845).
+async fn end_browser_session(thread_id: &str, turn_id: &str) {
+    crate::tabagent_tool::end_turn_session(&web_audit_ctx(thread_id, turn_id)).await;
+}
+
 pub struct WebTurnRunner {
     store: Arc<Store>,
     handler: Arc<dyn QueryHandler>,
@@ -173,10 +180,12 @@ impl WebTurnRunner {
                 tracing::warn!(turn_id, code = code.as_str(), error = %format!("{error:#}"),
                     "web turn failed");
                 let text: String = format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect();
-                return self.end(turn_id, WebTurnEnd::Failed(code, &text));
+                self.end(turn_id, WebTurnEnd::Failed(code, &text));
+                return end_browser_session(thread_id, turn_id).await;
             }
         };
         self.end(turn_id, end);
+        end_browser_session(thread_id, turn_id).await;
     }
 
     fn end(&self, turn_id: &str, end: WebTurnEnd<'_>) {
