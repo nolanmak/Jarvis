@@ -369,18 +369,26 @@ Approve queues the text through the same outbox and Mac sender.
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "running ten minutes late" --post
 augmentagent imessage compose --to +15555550100 --body-file - --post < message.txt
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "hi"            # preview only
+augmentagent imessage compose --to "#Trip planning" --body "running late" --post                     # a group chat
+augmentagent imessage compose --chat-guid "any;+;chat123456789" --body "running late" --post          # same, by GUID
 ```
 
 `--to` takes a person from the wiki (full or first name, or page slug, matched
 against the explicit `imessage:` identities on `people/*.md`), an E.164
-phone number, or an Apple-ID email. Resolution fails closed, and every refusal
-names what to do:
+phone number, an Apple-ID email, or `#<group title>` for an existing iMessage
+group chat (`--chat-guid <guid>` picks one of several groups sharing a title).
+The group card lists its members; Approve sends to the group's exported chat
+GUID, the same way a group reply does. Resolution fails closed, and every
+refusal names what to do:
 
 - a name matching several people lists them and stores nothing;
 - a person with no explicit iMessage identity in the wiki is refused;
 - the handle must already have a 1:1 `iMessage` conversation in the bundle
-  (SMS, RCS and group chats are refused; a person you have never texted from
-  the Mac is refused until you have);
+  (SMS and RCS are refused; a person you have never texted from the Mac is
+  refused with "text them once from the Mac, then re-run");
+- a group must match exactly one exported iMessage group with a chat GUID
+  (two groups with the same title are listed with their GUIDs; a group with no
+  exported GUID, or an SMS/RCS group, is refused);
 - the conversation must be on `allow-outbound`, and
   `AUGMENTAGENT_IMESSAGE_SEND_ENABLED=1` must be set.
 
