@@ -200,6 +200,20 @@
     if (dialog && e.detail.successful) dialog.close();
   });
 
+  // The header (refreshed out of band after an auto-title or rename) carries
+  // the current title; the tab title and the rename box follow it.
+  function syncTitle() {
+    var header = document.getElementById("thread-header");
+    var title = header && header.dataset.title;
+    if (!title) return;
+    document.title = title + " \u00b7 Jarvis";
+    var dialog = document.getElementById("rename-dialog");
+    var input = document.getElementById("rename-title");
+    if (input && !(dialog && dialog.open)) input.value = title;
+  }
+  body.addEventListener("htmx:afterSwap", syncTitle);
+  body.addEventListener("htmx:oobAfterSwap", syncTitle);
+
   // Approvals: the 20 s refetch waits while a card is being worked on, a failed
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {

@@ -196,6 +196,18 @@ test("submit, cancel and reset call the daemon and return the log", async (t) =>
   assert.equal(requests[2].op, "thread.reset_session");
 });
 
+// #2860: the rename box and the tab title stayed stale after an auto-title or
+// rename. The out-of-band header carries the current title for web.js.
+test("out-of-band headers carry the current title for the rename box and tab", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t-empty/log");
+  assert.match(html, /<header id="thread-header" class="j-head" data-title="Fresh thread" hx-swap-oob="true">/);
+  const page = await call("GET", "/?thread=t-empty");
+  assert.match(page.html, /<header id="thread-header" class="j-head" data-title="Fresh thread">/);
+  const none = await call("GET", "/");
+  assert.match(none.html, /<header id="thread-header" class="j-head">/);
+});
+
 test("composer errors render inline with the code for the turn_id retention rule", async (t) => {
   await fakeDaemon(t, () => ({ ok: false, code: "thread_busy", error: "busy" }));
   const call = await startApp(t);
@@ -216,7 +228,7 @@ test("composer errors render inline with the code for the turn_id retention rule
 test("a log refresh also refreshes the thread header out of band", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/web/threads/t-empty/log");
-  assert.match(html, /<header id="thread-header" class="j-head" hx-swap-oob="true">/);
+  assert.match(html, /<header id="thread-header" class="j-head"[^>]* hx-swap-oob="true">/);
   assert.match(html, /<h1 id="thread-title">[^<]+<\/h1>/);
 });
 
