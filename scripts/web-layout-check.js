@@ -262,6 +262,35 @@ async function main() {
         }
       }
     }
+    // Drawer interactions at 1024 px: the header toggle opens it, Esc and the backdrop close it.
+    await browser.goto("about:blank");
+    streams.forEach((res) => res.destroy());
+    await browser.page("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+    await browser.page("Emulation.setDeviceMetricsOverride", { width: 1024, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
+    await browser.goto(`${base}/__layout?w=1024&src=${encodeURIComponent("/?thread=t1")}`);
+    const steps = await browser.evaluate(`new Promise((resolve) => { const t = setInterval(() => {
+      if (document.getElementById("result").textContent === "pending") return;
+      clearInterval(t);
+      const w = document.getElementById("f").contentWindow, d = w.document;
+      const open = () => w.getComputedStyle(d.querySelector(".j-rail")).display !== "none";
+      const toggle = d.querySelector("#thread-header .j-rail-toggle");
+      const out = [];
+      toggle.click();
+      out.push(["toggle opens", open() && toggle.getAttribute("aria-expanded") === "true"]);
+      out.push(["focus moves into the drawer", d.activeElement === d.querySelector(".j-rail .j-rail-toggle")]);
+      d.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      out.push(["Esc closes", !open() && toggle.getAttribute("aria-expanded") === "false"]);
+      out.push(["focus returns to the toggle", d.activeElement === toggle]);
+      toggle.click();
+      d.querySelector(".j-rail-backdrop").click();
+      out.push(["backdrop closes", !open()]);
+      out.push(["closing at drawer widths is not saved", w.localStorage.getItem("jarvis.rail") === null]);
+      resolve(out);
+    }, 50); })`);
+    for (const [name, pass] of steps) {
+      console.log(`${pass ? "ok  " : "FAIL"} 1024px drawer: ${name}`);
+      failed += pass ? 0 : 1;
+    }
   } finally {
     await browser.close();
     server.close();
