@@ -6,6 +6,8 @@
 // narrower than ~500 px, so a wider window hosts the iframe), and asserts:
 //   - no horizontal overflow: scrollWidth <= innerWidth at every width;
 //   - the chat column is at least 480 px wide from 768 px up;
+//   - the composer is not covered: elementFromPoint at the textbox centre
+//     returns the textbox (except when the drawer was deliberately opened);
 //   - between 768 and 1199 px the approvals rail is an overlay drawer: closed
 //     on load (even if it was left open at a desktop width), and when opened
 //     it covers the chat behind a backdrop instead of squeezing it.
@@ -113,6 +115,9 @@ function harness(width, src) {
       innerWidth: w.innerWidth,
       scrollWidth: Math.max(d.documentElement.scrollWidth, d.body.scrollWidth),
       main: box(".j-main"), sidebar: box(".j-sidebar"), rail: box(".j-rail"), backdrop: box(".j-rail-backdrop"),
+      composerHit: (() => { const ta = d.querySelector("#composer textarea"); if (!ta) return "missing";
+        const r = ta.getBoundingClientRect(), hit = d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return hit === ta ? "textarea" : hit ? (hit.closest(".j-card") ? "j-card" : hit.className || hit.tagName) : "none"; })(),
       toggleBadge: (d.querySelector("#thread-header .j-rail-toggle .j-badge") || {}).textContent || "",
     });
   }
@@ -127,6 +132,10 @@ function check(width, state, m) {
     if (m.sidebar && m.main && m.sidebar.right > m.main.left + 0.5) fails.push("sidebar overlaps the chat column");
     if (m.toggleBadge.trim() !== "2") fails.push(`toggle badge shows "${m.toggleBadge}", want "2"`);
   }
+  // The composer must be clickable unless the drawer (or the phone approvals
+  // pane) was deliberately opened over it.
+  const covered = state === "open" && width < 1200;
+  if (!covered && m.composerHit !== "textarea") fails.push(`composer is covered: elementFromPoint at the textbox hits ${m.composerHit}`);
   if (width >= 768 && width < 1200) {
     if (state !== "open" && m.rail.visible) fails.push(`rail drawer is open on load (${state})`);
     if (state === "open") {
@@ -253,7 +262,7 @@ async function main() {
         const m = JSON.parse(raw);
         const fails = check(width, state, m);
         const chat = m.main ? Math.round(m.main.width) : 0;
-        console.log(`${fails.length ? "FAIL" : "ok  "} ${String(width).padStart(4)}px ${state.padEnd(7)} chat=${chat}px scroll=${m.scrollWidth}/${m.innerWidth} rail=${m.rail.visible ? m.rail.position : "hidden"}${fails.length ? " — " + fails.join("; ") : ""}`);
+        console.log(`${fails.length ? "FAIL" : "ok  "} ${String(width).padStart(4)}px ${state.padEnd(7)} chat=${chat}px scroll=${m.scrollWidth}/${m.innerWidth} rail=${m.rail.visible ? m.rail.position : "hidden"} composer=${m.composerHit}${fails.length ? " — " + fails.join("; ") : ""}`);
         failed += fails.length ? 1 : 0;
         if (shotsDir && SHOT_WIDTHS.has(width)) {
           fs.mkdirSync(shotsDir, { recursive: true });
@@ -284,6 +293,8 @@ async function main() {
       toggle.click();
       d.querySelector(".j-rail-backdrop").click();
       out.push(["backdrop closes", !open()]);
+      const ta = d.querySelector("#composer textarea"), r = ta.getBoundingClientRect();
+      out.push(["composer is clickable after closing", d.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === ta]);
       out.push(["closing at drawer widths is not saved", w.localStorage.getItem("jarvis.rail") === null]);
       resolve(out);
     }, 50); })`);
