@@ -1158,7 +1158,7 @@
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
       "role": "excluded",
-      "sha256": "350b8a4deee9e416c7e655a047f5996a7674a4ec7d244c19d200d7947e32fde0"
+      "sha256": "6f132fe92161b7624a309605f08735be21800d09b407f19560269b8547a0c324"
     },
     ".github/workflows/bridge-suites.yml": {
       "defaults": {},
