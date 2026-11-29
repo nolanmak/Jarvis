@@ -97,7 +97,7 @@ mod delivery_tests;
 #[path = "web_loops.rs"]
 mod web;
 pub use web::{
-    handle_web_text, parse_one_shot_reminder, parse_web_loop_ref, resolve_web_reminder,
+    handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref, resolve_web_reminder,
     web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
 };
 #[cfg(test)]

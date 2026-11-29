@@ -418,3 +418,64 @@ mod tests {
         assert_eq!(code(call(&surface, late).await), "thread_archived");
     }
 }
+
+#[cfg(test)]
+mod loop_resolve_tests {
+    use super::*;
+    use crate::surface_conformance_tests::{isolated, querier};
+    use crate::web_surface_transport::respond;
+    use augmentagent_approval_discord::{web_loop_ref, LoopPoster, WebAwareLoopPoster};
+    use augmentagent_channel_core::providers::ProviderKind;
+    use augmentagent_channel_core::surface_conformance::RecordingNativeProvider;
+
+    async fn call(surface: &WebSurface, request: Value) -> Value {
+        respond(request.to_string().as_bytes(), surface).await
+    }
+
+    /// #2817 — a web reminder's Acknowledge / Dismiss buttons.
+    #[tokio::test]
+    async fn loop_resolve_acks_and_dismisses_web_reminders_once() {
+        let Some(root) = isolated(
+            "web_surface::loop_resolve_tests::loop_resolve_acks_and_dismisses_web_reminders_once",
+            "WEB_SURFACE_LOOP_ROOT",
+        ) else {
+            return;
+        };
+        let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+        let handler = querier(&root, &provider);
+        let store = handler.conversation_store.clone().unwrap();
+        let runner = WebTurnRunner::new(Arc::clone(&store), Arc::new(handler), root.display().to_string());
+        let surface = WebSurface::new(Arc::clone(&store), runner, None);
+        let thread = store.web_create_thread(None).unwrap().id;
+        let channel_ref = web_loop_ref(&thread);
+        let loop_id = store
+            .create_user_loop_with_model("owner", "web", &channel_ref, 3600, "meds", None, None, None, None, true)
+            .unwrap();
+        store.open_nag_cycle(&loop_id, 1_000).unwrap();
+        let poster = WebAwareLoopPoster::new(Arc::clone(&store), None);
+        poster.post_reminder(&channel_ref, "take meds", &loop_id, 1_000).await.unwrap();
+        let turn_id: String = store
+            .with_conn(|c| c.query_row("SELECT turn_id FROM web_loop_controls", [], |r| r.get(0)))
+            .unwrap();
+
+        let acked = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":turn_id,"verb":"ack"})).await;
+        assert_eq!(acked, json!({"ok":true,"turn_id":turn_id,"outcome":"acknowledged"}));
+        let again = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":turn_id,"verb":"dismiss"})).await;
+        assert_eq!(again["outcome"], "already_handled");
+        assert!(store.list_user_loops("owner").unwrap()[0].nag_cycle_ms.is_none());
+
+        store.open_nag_cycle(&loop_id, 2_000).unwrap();
+        poster.post_reminder(&channel_ref, "take meds", &loop_id, 2_000).await.unwrap();
+        let second: String = store
+            .with_conn(|c| c.query_row("SELECT turn_id FROM web_loop_controls WHERE cycle_ms = 2000", [], |r| r.get(0)))
+            .unwrap();
+        let dismissed = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":second,"verb":"dismiss"})).await;
+        assert_eq!(dismissed["outcome"], "dismissed");
+
+        let code = |v: Value| v["code"].as_str().unwrap().to_string();
+        let bad = json!({"v":1,"op":"loop.resolve","turn_id":second,"verb":"approve"});
+        assert_eq!(code(call(&surface, bad).await), "bad_request");
+        let missing = json!({"v":1,"op":"loop.resolve","turn_id":"nope","verb":"ack"});
+        assert_eq!(code(call(&surface, missing).await), "turn_not_found");
+    }
+}

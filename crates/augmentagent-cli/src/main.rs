@@ -30,6 +30,7 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_loop_commands;
 mod web_surface;
 mod web_surface_transport;
 mod web_turn_runner;

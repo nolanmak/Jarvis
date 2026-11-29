@@ -78,6 +78,12 @@ fn is_reminder(text: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+/// True when [`handle_web_text`] answers `text` (it is a loop command or a
+/// "remind me …" request), so callers can skip work for plain chat.
+pub fn is_web_loop_text(text: &str) -> bool {
+    match_loop_prefix(text).is_some() || is_reminder(text)
+}
+
 /// Answer `text` typed in web thread `thread_id` when it is a loop command
 /// (`loop …`, `loop list`, `loop stop <id>`) or a "remind me …" request;
 /// `None` sends it to the model. `owner` owns the loops it creates.
