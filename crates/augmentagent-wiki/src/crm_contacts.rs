@@ -26,17 +26,8 @@ use chrono::NaiveDate;
 use serde::Serialize;
 use serde_yaml_ng::Value as Yaml;
 
-/// The fixed tag vocabulary (epic D3).
-pub const TAG_VOCABULARY: [&str; 8] = [
-    "friend",
-    "coworker",
-    "community-builder",
-    "investor",
-    "entrepreneur",
-    "industry",
-    "ship-lead",
-    "romantic",
-];
+/// The fixed tag vocabulary (epic D3). One list, owned by [`crate::tags`].
+pub const TAG_VOCABULARY: [&str; crate::tags::VOCABULARY.len()] = crate::tags::VOCABULARY;
 /// The owner-only tag.
 pub const ROMANTIC: &str = "romantic";
 /// Strength (0-100) at or above which a contact counts as strong.
@@ -83,7 +74,12 @@ impl fmt::Display for CrmError {
             Self::UnknownTag(t) => write!(
                 f,
                 "unknown tag `{t}`; allowed: {}",
-                TAG_VOCABULARY[..7].join(", ")
+                TAG_VOCABULARY
+                    .iter()
+                    .filter(|t| **t != ROMANTIC)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::RomanticOwnerOnly => f.write_str("that tag is owner-only and not available here"),
             Self::EmptyNote => f.write_str("note text is empty"),

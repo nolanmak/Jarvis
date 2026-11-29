@@ -479,6 +479,24 @@ mod tests {
     }
 
     #[test]
+    fn tag_accepts_family_and_tech_friend() {
+        let d = wiki();
+        let r = run_crm(
+            d.path(),
+            &CrmSub::Tag {
+                name: "jordan-fixture".into(),
+                tags: split_tags("friend, tech-friend family"),
+            },
+            Audience::Shared,
+            today(),
+        );
+        assert_eq!(
+            r,
+            "Tagged **Jordan Fixture**: friend, tech-friend, family"
+        );
+    }
+
+    #[test]
     fn split_tags_accepts_commas_and_spaces() {
         assert_eq!(
             split_tags("friend, investor  ship-lead"),

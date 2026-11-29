@@ -14,6 +14,8 @@
 
 export const TAG_VOCABULARY = [
   "friend",
+  "family",
+  "tech-friend",
   "coworker",
   "community-builder",
   "investor",

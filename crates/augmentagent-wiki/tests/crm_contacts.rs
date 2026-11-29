@@ -279,6 +279,49 @@ fn set_tags_user_rejects_unknown_and_shared_romantic() {
 }
 
 #[test]
+fn family_and_tech_friend_are_settable_and_searchable() {
+    // A person can be both `friend` and `tech-friend`.
+    let next = set_tags_user(
+        CASEY,
+        &["friend".into(), "tech-friend".into(), "family".into()],
+        Audience::Shared,
+    )
+    .unwrap();
+    assert!(
+        next.contains("tags_user: [friend, tech-friend, family]\n"),
+        "{next}"
+    );
+
+    let d = wiki();
+    std::fs::write(people(&d).join("casey-placeholder.md"), &next).unwrap();
+    let all = load_contacts(&people(&d));
+    for tag in ["family", "tech-friend"] {
+        let q = SearchQuery {
+            tags: vec![tag.into()],
+            ..Default::default()
+        };
+        let hits: Vec<_> = search(&all, &q, Audience::Shared)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.slug.clone())
+            .collect();
+        assert_eq!(hits, vec!["casey-placeholder"], "{tag}");
+    }
+}
+
+#[test]
+fn unknown_tag_error_lists_new_tags_but_not_romantic() {
+    let msg = CrmError::UnknownTag("cousin".into()).to_string();
+    assert!(msg.contains("family") && msg.contains("tech-friend"), "{msg}");
+    assert!(msg.contains("ship-lead"), "{msg}");
+    assert!(!msg.contains("romantic"), "{msg}");
+    assert_eq!(
+        crm_contacts::TAG_VOCABULARY,
+        augmentagent_wiki::tags::VOCABULARY
+    );
+}
+
+#[test]
 fn shared_tag_edit_preserves_hidden_romantic() {
     // A shared surface cannot see romantic, so it must not silently drop it.
     let next = set_tags_user(ALEX, &["coworker".into()], Audience::Shared).unwrap();

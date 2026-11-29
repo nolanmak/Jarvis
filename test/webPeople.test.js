@@ -258,6 +258,29 @@ test("kanban groups by effective tag (a person in each of their tags) and ship-l
   assert.deepEqual(stages.map((c) => [c.key, c.people.map((p) => p.slug)]), [["contacted", ["a"]], ["unstaged", ["b"]]]);
 });
 
+test("family and tech-friend are known tags: kept, filterable, kanban columns, stats rows; a person can be friend and tech-friend", () => {
+  assert.deepEqual(logic.TAG_VOCABULARY.slice(0, 3), ["friend", "family", "tech-friend"]);
+  assert.deepEqual(person({ tags: ["friend", "tech-friend", "cousin"] }).tags, ["friend", "tech-friend"]);
+  assert.deepEqual(person({ tags_user: ["family", "stepdad"] }).tags, ["family"]);
+  const ps = [
+    logic.toPerson("a", { tags: ["friend", "tech-friend"] }, "", NOW),
+    logic.toPerson("b", { tags_user: ["family"] }, "", NOW),
+    logic.toPerson("c", { tags: ["friend"] }, "", NOW),
+  ];
+  const slugs = (xs) => xs.map((p) => p.slug);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "tech-friend" })), ["a"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "family" })), ["b"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "friend" })), ["a", "c"]);
+  assert.equal(logic.parseFilters({ tag: "tech-friend" }).tag, "tech-friend");
+  assert.equal(logic.parseFilters({ tag: "family" }).tag, "family");
+  const cols = logic.kanbanByTag(ps);
+  const col = (k) => cols.find((c) => c.key === k).people.map((p) => p.slug);
+  assert.deepEqual(cols.slice(0, 3).map((c) => c.key), ["friend", "family", "tech-friend"]);
+  assert.deepEqual(col("tech-friend"), ["a"]);
+  assert.deepEqual(col("family"), ["b"]);
+  assert.deepEqual(col("friend"), ["a", "c"]);
+});
+
 test("sanitizeForExport strips romantic from every tag field and the evidence map", () => {
   const p = logic.toPerson("a", {
     tags: ["friend", "romantic"],
@@ -544,6 +567,11 @@ test("GET /people supports the table and kanban views", async (t) => {
   const kanban = (await call("GET", "/people?view=kanban")).text;
   assert.match(kanban, /data-column="friend"/);
   assert.match(kanban, /data-column="ship-lead"/);
+  assert.match(kanban, /data-column="family"/);
+  assert.match(kanban, /data-column="tech-friend"/);
+  const filter = (await call("GET", "/people")).text;
+  assert.match(filter, /<option value="family"/);
+  assert.match(filter, /<option value="tech-friend"/);
   const stages = (await call("GET", "/people?view=kanban&tag=ship-lead")).text;
   assert.match(stages, /data-column="qualified"/);
 });
@@ -610,6 +638,25 @@ test("PATCH /api/people/:slug writes owner fields, keeps other frontmatter and b
   }
   assert.equal((await call("PATCH", "/api/people/nobody", { json: { cadence: "weekly" } })).status, 404);
   fs.writeFileSync(file, before);
+});
+
+test("PATCH /api/people/:slug accepts family and tech-friend, which then filter and count", async (t) => {
+  const { call } = await startApp(t);
+  const file = path.join(peopleDir, "devon-quinn.md");
+  const before = fs.readFileSync(file, "utf8");
+  t.after(() => fs.writeFileSync(file, before));
+  const res = await call("PATCH", "/api/people/devon-quinn", { json: { tags_user: ["friend", "tech-friend", "family"] } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.person.tags, ["friend", "tech-friend", "family"]);
+  assert.match(fs.readFileSync(file, "utf8"), /\ntags_user: \[friend, tech-friend, family\]\n/);
+  for (const tag of ["family", "tech-friend"]) {
+    const list = (await call("GET", `/api/people?tag=${tag}`)).json;
+    assert.deepEqual(list.people.map((p) => p.slug), ["devon-quinn"], tag);
+  }
+  const s = (await call("GET", "/api/people/stats")).json;
+  assert.deepEqual(s.perTag.find((r) => r.tag === "family"), { tag: "family", count: 1 });
+  assert.deepEqual(s.perTag.find((r) => r.tag === "tech-friend"), { tag: "tech-friend", count: 1 });
+  assert.equal((await call("PATCH", "/api/people/devon-quinn", { json: { tags_user: ["cousin"] } })).status, 400);
 });
 
 test("POST /people/:slug form edits tags_user (including romantic), cadence and close, then redirects back", async (t) => {

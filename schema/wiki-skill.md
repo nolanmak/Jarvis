@@ -195,8 +195,11 @@ events:
 introduced_by: sarah-chen
 
 # Category tags (#2793). Fixed vocabulary: friend (hangs out in person),
-# coworker (collaborates on projects), community-builder, investor,
-# entrepreneur, industry, ship-lead, romantic. Unknown values are ignored.
+# family (a relative or a parent's partner, explicit in messages or the page),
+# tech-friend (a friend the owner talks tech/startups/building with; can be
+# both friend and tech-friend), coworker (collaborates on projects),
+# community-builder, investor, entrepreneur, industry, ship-lead, romantic.
+# Unknown values are ignored.
 # CLASSIFIER-WRITTEN ONLY (`augmentagent crm tags --apply`, nightly). Ingest
 # must never write tags, tag_evidence or tags_computed.
 tags: [friend, coworker]

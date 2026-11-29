@@ -92,6 +92,12 @@ fn tag_enum_offers_romantic_only_with_owner_flag() {
         .as_array()
         .unwrap()
         .contains(&json!("romantic")));
+    for a in [Audience::Shared, Audience::Owner] {
+        let e = enum_of(a);
+        let e = e.as_array().unwrap();
+        assert!(e.contains(&json!("family")), "{a:?}");
+        assert!(e.contains(&json!("tech-friend")), "{a:?}");
+    }
 }
 
 #[test]

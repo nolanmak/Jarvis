@@ -23,8 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 /// The fixed tag vocabulary. Anything else is dropped on read and on write.
-pub const VOCABULARY: [&str; 8] = [
+pub const VOCABULARY: [&str; 10] = [
     "friend",
+    "family",
+    "tech-friend",
     "coworker",
     "community-builder",
     "investor",
@@ -439,6 +441,8 @@ mod tests {
             VOCABULARY,
             [
                 "friend",
+                "family",
+                "tech-friend",
                 "coworker",
                 "community-builder",
                 "investor",
@@ -450,6 +454,37 @@ mod tests {
         );
         assert!(is_owner_only("romantic"));
         assert!(!is_owner_only("friend"));
+        assert!(!is_owner_only("family"));
+        assert!(!is_owner_only("tech-friend"));
+    }
+
+    #[test]
+    fn family_and_tech_friend_are_kept_on_read_and_write() {
+        let page = "---\nkind: person\ntags: [tech-friend, family, cousin]\ntags_user: [friend, tech-friend]\n---\nbody\n";
+        let t = PageTags::from_page(page);
+        assert_eq!(t.tags, vec!["tech-friend", "family"]);
+        assert_eq!(
+            t.tags_user,
+            Some(vec!["friend".to_string(), "tech-friend".to_string()])
+        );
+        assert_eq!(
+            public_tags(["family", "tech-friend", "cousin"]),
+            vec!["family", "tech-friend"]
+        );
+        let out = apply_findings(
+            PAGE,
+            &[
+                finding("tech-friend", &["m2"]),
+                finding("friend", &["m1"]),
+                finding("family", &["m3"]),
+            ],
+            "2026-11-28",
+        )
+        .unwrap();
+        assert!(
+            out.contains("\ntags: [friend, family, tech-friend]\n"),
+            "both new tags are written, in vocabulary order: {out}"
+        );
     }
 
     #[test]
