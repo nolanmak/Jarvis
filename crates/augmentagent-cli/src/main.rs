@@ -12113,6 +12113,11 @@ impl QueryHandler for WikiQuerier {
         self.final_spoken_turns.remove(turn_id).is_some()
     }
 
+    fn native_provider_ready(&self, provider: &str) -> bool {
+        augmentagent_channel_core::ProviderKind::parse(provider)
+            .is_some_and(|kind| self.reasoner.provider_ready(kind))
+    }
+
     async fn selected_model(&self, channel_id: u64) -> Result<Option<String>, String> {
         let store = augmentagent_channel_core::model_selection::SelectionStore::new(
             augmentagent_channel_core::model_selection::config_path());
