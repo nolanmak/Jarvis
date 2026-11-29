@@ -250,7 +250,7 @@ test("filterPeople: tag, band, drifting, text query; sortPeople by score/name/la
   // Last contact ascending = most recent first; unknown last.
   assert.deepEqual(slugs(logic.sortPeople(ps, "last", "asc")), ["a", "c", "b", "d"]);
   const parsed = logic.parseFilters({ tag: "friend", band: "bogus", drifting: "1", sort: "name", dir: "asc", q: " av " });
-  assert.deepEqual(parsed, { tag: "friend", band: undefined, drifting: true, q: "av", sort: "name", dir: "asc" });
+  assert.deepEqual(parsed, { tag: "friend", role: undefined, band: undefined, drifting: true, q: "av", sort: "name", dir: "asc" });
 });
 
 test("kanban groups by effective tag (a person in each of their tags) and ship-lead by stage", () => {
@@ -266,6 +266,59 @@ test("kanban groups by effective tag (a person in each of their tags) and ship-l
   assert.deepEqual(col("untagged"), ["c"]);
   const stages = logic.kanbanByStage(ps);
   assert.deepEqual(stages.map((c) => [c.key, c.people.map((p) => p.slug)]), [["contacted", ["a"]], ["unstaged", ["b"]]]);
+});
+
+test("family and tech-friend are known tags: kept, filterable, kanban columns, stats rows; a person can be friend and tech-friend", () => {
+  assert.deepEqual(logic.TAG_VOCABULARY.slice(0, 3), ["friend", "family", "tech-friend"]);
+  assert.deepEqual(person({ tags: ["friend", "tech-friend", "cousin"] }).tags, ["friend", "tech-friend"]);
+  assert.deepEqual(person({ tags_user: ["family", "stepdad"] }).tags, ["family"]);
+  const ps = [
+    logic.toPerson("a", { tags: ["friend", "tech-friend"] }, "", NOW),
+    logic.toPerson("b", { tags_user: ["family"] }, "", NOW),
+    logic.toPerson("c", { tags: ["friend"] }, "", NOW),
+  ];
+  const slugs = (xs) => xs.map((p) => p.slug);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "tech-friend" })), ["a"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "family" })), ["b"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { tag: "friend" })), ["a", "c"]);
+  assert.equal(logic.parseFilters({ tag: "tech-friend" }).tag, "tech-friend");
+  assert.equal(logic.parseFilters({ tag: "family" }).tag, "family");
+  const cols = logic.kanbanByTag(ps);
+  const col = (k) => cols.find((c) => c.key === k).people.map((p) => p.slug);
+  assert.deepEqual(cols.slice(0, 3).map((c) => c.key), ["friend", "family", "tech-friend"]);
+  assert.deepEqual(col("tech-friend"), ["a"]);
+  assert.deepEqual(col("family"), ["b"]);
+  assert.deepEqual(col("friend"), ["a", "c"]);
+});
+
+test("roles are a separate facet: parsed (unknown dropped), filterable, a kanban board and a stats row", () => {
+  assert.equal(logic.ROLE_VOCABULARY.length, 13);
+  const a = logic.toPerson("a", { tags: ["friend", "tech-friend"], roles: ["Engineer", "founder", "ninja", "engineer"] }, "", NOW);
+  assert.deepEqual(a.roles, ["engineer", "founder"]);
+  assert.deepEqual(a.tags, ["friend", "tech-friend"], "roles never leak into tags");
+  assert.deepEqual(person({ roles: "designer" }).roles, ["designer"]);
+  assert.deepEqual(person({}).roles, []);
+  const ps = [a, logic.toPerson("b", { roles: ["investor"], tags: ["investor"] }, "", NOW), logic.toPerson("c", {}, "", NOW)];
+  const slugs = (xs) => xs.map((p) => p.slug);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { role: "founder" })), ["a"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { role: "none" })), ["c"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { role: "investor", tag: "investor" })), ["b"]);
+  assert.deepEqual(slugs(logic.filterPeople(ps, { q: "founder" })), ["a"]);
+  assert.equal(logic.parseFilters({ role: "sales-gtm" }).role, "sales-gtm");
+  assert.equal(logic.parseFilters({ role: "none" }).role, "none");
+  assert.equal(logic.parseFilters({ role: "ninja" }).role, undefined);
+  const cols = logic.kanbanByRole(ps);
+  assert.deepEqual(cols.map((c) => c.key), [...logic.ROLE_VOCABULARY, "none"]);
+  const col = (k) => cols.find((c) => c.key === k).people.map((p) => p.slug);
+  assert.deepEqual(col("engineer"), ["a"]);
+  assert.deepEqual(col("founder"), ["a"]);
+  assert.deepEqual(col("none"), ["c"]);
+  const stats = logic.computeStats(ps, new Map(), NOW);
+  assert.deepEqual(stats.perRole.find((r) => r.role === "founder"), { role: "founder", count: 1 });
+  assert.deepEqual(stats.perRole.find((r) => r.role === "none"), { role: "none", count: 1 });
+  assert.deepEqual(logic.sanitizeForExport(a).roles, ["engineer", "founder"]);
+  assert.match(logic.peopleCsv([logic.sanitizeForExport(a)]), /^slug,name,tags,roles,/);
+  assert.match(logic.peopleCsv([logic.sanitizeForExport(a)]), /\na,A,friend;tech-friend,engineer;founder,/);
 });
 
 test("sanitizeForExport strips romantic from every tag field and the evidence map", () => {
@@ -527,6 +580,43 @@ test("romantic never appears in any JSON or export payload, and filtering by it 
   assert.deepEqual(exp.json.people.find((p) => p.slug === "blake-rivers").tags, ["investor"]);
 });
 
+// Visible text only: drop <title>/<script>/<style> elements, then every tag
+// (attributes such as title=, aria-label=, value=, data-*, href go with it).
+const visibleText = (html) =>
+  html
+    .replace(/<(title|script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ");
+
+test("romantic renders as a red dot, never the visible word, on every owner HTML view", async (t) => {
+  const { call } = await startApp(t);
+  const views = {
+    table: "/people",
+    filtered: "/people?tag=romantic",
+    board: "/people?view=kanban",
+    roleBoard: "/people?view=kanban&group=role",
+    person: "/people/avery-stone",
+    stats: "/people/stats",
+  };
+  for (const [name, url] of Object.entries(views)) {
+    const res = await call("GET", url);
+    assert.equal(res.status, 200, name);
+    assert.ok(!/romantic/i.test(visibleText(res.text)), `${name}: visible "romantic" text`);
+  }
+  const dot = /<span class="j-tag-dot" role="img" aria-label="romantic" title="romantic" style="[^"]*background:#ef4444/;
+  const table = (await call("GET", "/people")).text;
+  assert.match(table, dot, "table chip");
+  assert.match(table, /<option value="romantic"[^>]*title="romantic"[^>]*aria-label="romantic"[^>]*>●<\/option>/, "filter option");
+  const board = (await call("GET", "/people?view=kanban")).text;
+  assert.match(board, /data-column="romantic"[\s\S]*?<h2[^>]*title="romantic"[^>]*><span class="j-tag-dot"/, "board heading");
+  const page = (await call("GET", "/people/avery-stone")).text;
+  assert.match(page, dot, "person header");
+  assert.match(page, /name="tags_user" value="romantic"[^>]*aria-label="romantic"[^>]*> <span class="j-tag-dot"/, "edit checkbox");
+  const stats = (await call("GET", "/people/stats")).text;
+  assert.match(stats, /<circle [^>]*style="fill:#ef4444" role="img" aria-label="romantic">/, "stats row label");
+  // Other tags keep their words.
+  assert.match(visibleText(table), /\bfriend\b/);
+});
+
 test("the owner-authenticated HTML views do show romantic", async (t) => {
   const { call } = await startApp(t);
   const list = await call("GET", "/people");
@@ -554,6 +644,11 @@ test("GET /people supports the table and kanban views", async (t) => {
   const kanban = (await call("GET", "/people?view=kanban")).text;
   assert.match(kanban, /data-column="friend"/);
   assert.match(kanban, /data-column="ship-lead"/);
+  assert.match(kanban, /data-column="family"/);
+  assert.match(kanban, /data-column="tech-friend"/);
+  const filter = (await call("GET", "/people")).text;
+  assert.match(filter, /<option value="family"/);
+  assert.match(filter, /<option value="tech-friend"/);
   const stages = (await call("GET", "/people?view=kanban&tag=ship-lead")).text;
   assert.match(stages, /data-column="qualified"/);
 });
@@ -620,6 +715,74 @@ test("PATCH /api/people/:slug writes owner fields, keeps other frontmatter and b
   }
   assert.equal((await call("PATCH", "/api/people/nobody", { json: { cadence: "weekly" } })).status, 404);
   fs.writeFileSync(file, before);
+});
+
+test("PATCH /api/people/:slug accepts family and tech-friend, which then filter and count", async (t) => {
+  const { call } = await startApp(t);
+  const file = path.join(peopleDir, "devon-quinn.md");
+  const before = fs.readFileSync(file, "utf8");
+  t.after(() => fs.writeFileSync(file, before));
+  const res = await call("PATCH", "/api/people/devon-quinn", { json: { tags_user: ["friend", "tech-friend", "family"] } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.person.tags, ["friend", "tech-friend", "family"]);
+  assert.match(fs.readFileSync(file, "utf8"), /\ntags_user: \[friend, tech-friend, family\]\n/);
+  for (const tag of ["family", "tech-friend"]) {
+    const list = (await call("GET", `/api/people?tag=${tag}`)).json;
+    assert.deepEqual(list.people.map((p) => p.slug), ["devon-quinn"], tag);
+  }
+  const s = (await call("GET", "/api/people/stats")).json;
+  assert.deepEqual(s.perTag.find((r) => r.tag === "family"), { tag: "family", count: 1 });
+  assert.deepEqual(s.perTag.find((r) => r.tag === "tech-friend"), { tag: "tech-friend", count: 1 });
+  assert.equal((await call("PATCH", "/api/people/devon-quinn", { json: { tags_user: ["cousin"] } })).status, 400);
+});
+
+test("roles: PATCH writes them, they show as chips, filter /people, board by role and chart on stats", async (t) => {
+  const { call } = await startApp(t);
+  const file = path.join(peopleDir, "devon-quinn.md");
+  const before = fs.readFileSync(file, "utf8");
+  t.after(() => fs.writeFileSync(file, before));
+  const res = await call("PATCH", "/api/people/devon-quinn", { json: { roles: ["engineer", "founder"] } });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.person.roles, ["engineer", "founder"]);
+  assert.deepEqual(res.json.person.tags, ["coworker", "ship-lead"], "tags untouched");
+  let after = fs.readFileSync(file, "utf8");
+  assert.match(after, /\nroles: \[engineer, founder\]\n/);
+  assert.match(after, /\ntags: \[coworker, ship-lead\]\n/);
+  for (const body of [{ roles: ["ninja"] }, { roles: "engineer" }, { roles: ["friend"] }]) {
+    assert.equal((await call("PATCH", "/api/people/devon-quinn", { json: body })).status, 400, JSON.stringify(body));
+  }
+
+  const list = (await call("GET", "/api/people?role=founder")).json;
+  assert.deepEqual(list.people.map((p) => p.slug), ["devon-quinn"]);
+  assert.deepEqual((await call("GET", "/api/people?role=none")).json.people.map((p) => p.slug), ["avery-stone", "blake-rivers"]);
+
+  const table = (await call("GET", "/people")).text;
+  assert.match(table, /data-role="engineer"/);
+  assert.match(table, /<option value="sales-gtm"/);
+  const filtered = (await call("GET", "/people?role=founder")).text;
+  assert.match(filtered, /href="\/people\/devon-quinn"/);
+  assert.ok(!filtered.includes("Avery Stone</a>"));
+  const board = (await call("GET", "/people?view=kanban&group=role")).text;
+  assert.match(board, /data-column="founder"/);
+  assert.match(board, /data-column="none"/);
+  assert.ok(!board.includes('data-column="friend"'), "the role board has no tag columns");
+  assert.match(board, /name="group" value="role"/);
+  assert.match((await call("GET", "/people/devon-quinn")).text, /data-role="founder"/);
+  const statsHtml = (await call("GET", "/people/stats")).text;
+  assert.ok(statsHtml.includes("People per role"));
+  assert.match(statsHtml, /href="\/people\?role=founder"/);
+  const s = (await call("GET", "/api/people/stats")).json;
+  assert.deepEqual(s.perRole.find((r) => r.role === "founder"), { role: "founder", count: 1 });
+
+  // The person form round-trips roles; unticking every role removes the key.
+  let form = await call("POST", "/people/devon-quinn", { form: [["tags_mode", "classifier"], ["roles", "designer"], ["roles", "student"], ["cadence", ""]] });
+  assert.equal(form.status, 303);
+  after = fs.readFileSync(file, "utf8");
+  assert.match(after, /\nroles: \[designer, student\]\n/);
+  form = await call("POST", "/people/devon-quinn", { form: [["tags_mode", "classifier"], ["cadence", ""]] });
+  assert.equal(form.status, 303);
+  assert.ok(!fs.readFileSync(file, "utf8").includes("roles:"));
+  assert.equal((await call("POST", "/people/devon-quinn", { form: [["roles", "ninja"]] })).status, 400);
 });
 
 test("POST /people/:slug form edits tags_user (including romantic), cadence and close, then redirects back", async (t) => {

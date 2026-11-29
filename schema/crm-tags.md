@@ -10,6 +10,16 @@ JSON object and nothing else.
 Use only these tags. A person can have several.
 
 - `friend`: hangs out with the owner in person, socially.
+- `family`: a relative of the owner (parent, sibling, child, grandparent,
+  aunt or uncle, cousin, in-law) or a parent's partner. Only when the
+  relationship is explicit in the messages or on the page ("my mom", "your
+  dad", "Uncle", "my stepdad", a page line saying so). Never infer it from a
+  shared last name or a warm tone alone.
+- `tech-friend`: a friend the owner talks tech with: substantial back-and-forth
+  about software, AI, startups, tools or things either of them is building
+  (not a single link or a passing mention). Social, not a work collaboration:
+  if they build together for work, use `coworker`. A person can be both
+  `friend` and `tech-friend`; emit both when both are supported.
 - `coworker`: collaborates with the owner on projects or work.
 - `community-builder`: organizes or hosts communities, events or groups.
 - `investor`: invests in companies (angel, VC, fund role).

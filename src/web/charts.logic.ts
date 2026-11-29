@@ -18,7 +18,7 @@ function frame(w: number, h: number, title: string, inner: string): string {
 }
 
 /** Horizontal bars: one row per item, value label at the end. */
-export function barChart(title: string, items: Array<{ label: string; value: number; href?: string; color?: string }>): string {
+export function barChart(title: string, items: Array<{ label: string; value: number; href?: string; color?: string; dot?: string }>): string {
   const rowH = 24;
   const labelW = 130;
   const w = 520;
@@ -29,7 +29,10 @@ export function barChart(title: string, items: Array<{ label: string; value: num
     .map((it, i) => {
       const y = 4 + i * rowH;
       const bw = Math.max(it.value > 0 ? 2 : 0, (it.value / max) * barW);
-      const label = `<text x="${labelW - 8}" y="${y + 15}" text-anchor="end" style="${TEXT}">${esc(it.label)}</text>`;
+      // `dot`: draw the row label as a small coloured circle (name kept for assistive tech only).
+      const label = it.dot
+        ? `<circle cx="${labelW - 12}" cy="${y + 12}" r="4" style="fill:${it.dot}" role="img" aria-label="${esc(it.label)}"><title>${esc(it.label)}</title></circle>`
+        : `<text x="${labelW - 8}" y="${y + 15}" text-anchor="end" style="${TEXT}">${esc(it.label)}</text>`;
       const bar = `<rect x="${labelW}" y="${y + 4}" width="${bw.toFixed(1)}" height="${rowH - 8}" rx="3" style="${it.color ? `fill:${it.color}` : BAR}"><title>${esc(it.label)}: ${it.value}</title></rect>`;
       const val = `<text x="${(labelW + bw + 6).toFixed(1)}" y="${y + 15}" style="${TEXT}">${it.value}</text>`;
       const row = label + bar + val;
