@@ -89,6 +89,43 @@ async fn web_and_discord_racing_on_one_action_resolve_it_once_and_redraw_discord
     sends.assert_async().await;
 }
 
+/// #2861: a calendar proposal approved from the web records
+/// `status_source = web`, like the Gmail approve and skip paths.
+#[tokio::test]
+async fn web_calendar_approval_records_web_as_the_status_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(augmentagent_store::Store::open(dir.path().join("qa.db")).unwrap());
+    let id = crate::calendar_approval_tests::proposal(&store);
+    let mut server = mockito::Server::new_async().await;
+    let create = server
+        .mock("POST", "/api/v3/tools/execute/GOOGLECALENDAR_CREATE_EVENT")
+        .with_status(200)
+        .with_body(
+            json!({"successful": true, "data": {"response_data": {"id": "event_2861",
+                "htmlLink": "https://calendar.google.com/event?eid=e2861",
+                "hangoutLink": "https://meet.google.com/abc-defg-hij"}}})
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+    let mut approver = crate::test_support::approver_with_store(Arc::clone(&store));
+    approver.calendar = Arc::new(
+        augmentagent_channel_calendar::ComposioCalendarClient::new("test".into())
+            .with_base_url(server.url()),
+    );
+    let approver: Arc<dyn ApprovalActionHandler> = Arc::new(approver);
+    let web = SyncingActionHandler::new("web", approver, CardSurfaces::new());
+    let outcome = resolve_action(&web, &id, "approve", None).await.unwrap();
+    assert_eq!(outcome["outcome"]["kind"], "calendar_created", "{outcome}");
+    create.assert_async().await;
+    assert_eq!(status(&store, &id), "sent");
+    assert_eq!(
+        store.action_status_source(&id).unwrap().as_deref(),
+        Some("web")
+    );
+}
+
 #[tokio::test]
 async fn web_resolve_validates_verbs_and_notes() {
     let (_d, store) = store();

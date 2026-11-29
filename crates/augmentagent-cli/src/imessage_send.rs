@@ -793,6 +793,19 @@ mod tests {
         assert_eq!(status(&f.store, &id), "sending");
     }
 
+    /// #2861: an iMessage reply approved from the web records
+    /// `status_source = web` at approval time.
+    #[tokio::test]
+    async fn web_approved_imessage_records_web_as_the_status_source() {
+        use augmentagent_approval_discord::ApprovalActionHandler;
+        let f = fixture(true);
+        f.store.allow_imessage_outbound(PHONE).unwrap();
+        let id = seed(&f.store, PHONE, "see you at 8");
+        let out = augmentagent_approval_discord::deciding("web", f.approver.approve(&id)).await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        assert_eq!(f.store.action_status_source(&id).unwrap().as_deref(), Some("web"));
+    }
+
     // ---- #1640: scheduled iMessage sends ----
 
     fn in_an_hour() -> i64 {
