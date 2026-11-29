@@ -52,6 +52,9 @@ enum Op {
         verb: String,
         note: Option<String>,
     },
+    /// #2817 — a web reminder's Acknowledge (`ack`) / Dismiss (`dismiss`).
+    #[serde(rename = "loop.resolve")]
+    LoopResolve { turn_id: String, verb: String },
 }
 
 /// The thread object the dashboard client expects (`WebThread` in
@@ -116,6 +119,7 @@ impl WebSurface {
                 let status = self.runner.cancel(&turn_id)?;
                 json!({"turn_id": turn_id, "status": status.as_str()})
             }
+            Op::LoopResolve { turn_id, verb } => resolve_loop(&self.store, &turn_id, &verb)?,
             Op::ActionResolve { .. } => unreachable!("action.resolve is dispatched async"),
         })
     }
@@ -142,6 +146,33 @@ impl WebOps for WebSurface {
         }
         self.run(op).map_err(refusal)
     }
+}
+
+/// `loop.resolve` (#2817): close the nag cycle a web reminder was posted
+/// for, exactly as the Discord Acknowledge / Dismiss buttons do.
+fn resolve_loop(store: &Store, turn_id: &str, verb: &str) -> Result<Value, WebChatError> {
+    use augmentagent_approval_discord::{resolve_web_reminder, WebReminderOutcome};
+    let dismissed = match verb {
+        "ack" => false,
+        "dismiss" => true,
+        _ => return Err(WebChatError::BadRequest("verb must be ack or dismiss".into())),
+    };
+    // A post without controls is refused before anything is recorded.
+    store.web_loop_control(turn_id)?;
+    let outcome = resolve_web_reminder(store, turn_id, dismissed).map_err(|error| {
+        match error.downcast::<WebChatError>() {
+            Ok(refusal) => refusal,
+            Err(error) => WebChatError::Store(augmentagent_store::StoreError::InvalidInput(
+                format!("{error:#}"),
+            )),
+        }
+    })?;
+    let outcome = match outcome {
+        WebReminderOutcome::Acknowledged => "acknowledged",
+        WebReminderOutcome::Dismissed => "dismissed",
+        WebReminderOutcome::AlreadyHandled => "already_handled",
+    };
+    Ok(json!({"turn_id": turn_id, "outcome": outcome}))
 }
 
 /// `action.resolve` (§5.2.2): approve, skip or revise (with a non-empty
@@ -249,6 +280,7 @@ pub fn start(
     store: Arc<Store>,
     query: impl FnOnce(PathBuf) -> Arc<dyn augmentagent_approval_discord::QueryHandler>,
     actions: Option<Arc<dyn ApprovalActionHandler>>,
+    commands: Vec<Arc<dyn crate::web_turn_runner::WebCommand>>,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
     let Some(value) = std::env::var_os("AUGMENTAGENT_WEB_SOCKET") else {
@@ -286,7 +318,8 @@ pub fn start(
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let handler = query(wiki.clone());
-    let runner = WebTurnRunner::new(Arc::clone(&store), handler, cwd.display().to_string());
+    let runner =
+        WebTurnRunner::with_commands(Arc::clone(&store), handler, cwd.display().to_string(), commands);
     let surface = Arc::new(WebSurface::new(store, runner, actions));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
     Some(tokio::spawn(async move {

@@ -218,20 +218,16 @@ pub enum WebReminderOutcome {
     AlreadyHandled,
 }
 
-/// Acknowledge (`Verb::LoopAck`) or Dismiss (`Verb::LoopDismiss`) the
-/// reminder posted as web turn `turn_id`. Like the Discord buttons, it closes
-/// only the exact nag cycle the post was made for, recorded as a local
-/// decision; a stale control is closed without touching the loop.
+/// Acknowledge or (`dismissed`) Dismiss the reminder posted as web turn
+/// `turn_id`. Like the Discord buttons (and recorded under the same
+/// `loop_ack` / `loop_dismiss` verbs), it closes only the exact nag cycle the
+/// post was made for; a stale control is closed without touching the loop.
 pub fn resolve_web_reminder(
     store: &Store,
     turn_id: &str,
-    verb: Verb,
+    dismissed: bool,
 ) -> anyhow::Result<WebReminderOutcome> {
-    let dismissed = match verb {
-        Verb::LoopAck => false,
-        Verb::LoopDismiss => true,
-        other => anyhow::bail!("{} is not a reminder control", other.as_str()),
-    };
+    let verb = if dismissed { Verb::LoopDismiss } else { Verb::LoopAck };
     let control = store.web_loop_control(turn_id)?;
     if control.resolution.is_some() {
         return Ok(WebReminderOutcome::AlreadyHandled);

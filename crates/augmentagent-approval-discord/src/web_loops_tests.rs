@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use augmentagent_store::Store;
 
 use super::*;
-use crate::custom_id::Verb;
 
 fn tmp_store() -> (Arc<Store>, tempfile::NamedTempFile) {
     let file = tempfile::NamedTempFile::new().expect("tempfile");
@@ -223,19 +222,19 @@ async fn web_reminder_ack_and_dismiss_close_the_nag_cycle() {
     let first = loop_turns(&store, &thread.id)[0].clone();
     assert!(store.list_user_loops("owner-1").unwrap()[0].nag_cycle_ms.is_some());
 
-    assert_eq!(resolve_web_reminder(&store, &first, Verb::LoopAck).unwrap(), WebReminderOutcome::Acknowledged);
+    assert_eq!(resolve_web_reminder(&store, &first, false).unwrap(), WebReminderOutcome::Acknowledged);
     assert!(store.list_user_loops("owner-1").unwrap()[0].nag_cycle_ms.is_none());
     assert_eq!(
         store.web_loop_control(&first).unwrap().resolution,
         Some(augmentagent_store::web_chat::WebLoopResolution::Acknowledged)
     );
-    assert_eq!(resolve_web_reminder(&store, &first, Verb::LoopDismiss).unwrap(), WebReminderOutcome::AlreadyHandled);
+    assert_eq!(resolve_web_reminder(&store, &first, true).unwrap(), WebReminderOutcome::AlreadyHandled);
 
     // The next scheduled cycle nags again; Dismiss closes that one.
     advance_clock(&store, 3601);
     scheduler.tick().await.unwrap();
     let second = loop_turns(&store, &thread.id)[1].clone();
-    assert_eq!(resolve_web_reminder(&store, &second, Verb::LoopDismiss).unwrap(), WebReminderOutcome::Dismissed);
+    assert_eq!(resolve_web_reminder(&store, &second, true).unwrap(), WebReminderOutcome::Dismissed);
     assert!(store.list_user_loops("owner-1").unwrap()[0].nag_cycle_ms.is_none());
 
     // A stale button (the loop was stopped) is closed without touching the loop.
@@ -243,11 +242,10 @@ async fn web_reminder_ack_and_dismiss_close_the_nag_cycle() {
     scheduler.tick().await.unwrap();
     let third = loop_turns(&store, &thread.id)[2].clone();
     assert!(store.stop_user_loop("owner-1", &id).unwrap());
-    assert_eq!(resolve_web_reminder(&store, &third, Verb::LoopAck).unwrap(), WebReminderOutcome::AlreadyHandled);
+    assert_eq!(resolve_web_reminder(&store, &third, false).unwrap(), WebReminderOutcome::AlreadyHandled);
     assert_eq!(
         store.web_loop_control(&third).unwrap().resolution,
         Some(augmentagent_store::web_chat::WebLoopResolution::Expired)
     );
-    assert!(resolve_web_reminder(&store, "no-such-turn", Verb::LoopAck).is_err());
-    assert!(resolve_web_reminder(&store, &first, Verb::Approve).is_err(), "only loop verbs");
+    assert!(resolve_web_reminder(&store, "no-such-turn", false).is_err());
 }
