@@ -18,6 +18,19 @@
     if (e.detail.xhr && e.detail.xhr.status === 401) location.reload();
   });
 
+  // Message times: the server renders its own zone as a fallback; show the
+  // viewer's local time instead, with the full date and time on hover.
+  function localTimes() {
+    document.querySelectorAll("time.j-msg-time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      t.setAttribute("title", d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    });
+  }
+  localTimes();
+  body.addEventListener("htmx:afterSwap", localTimes);
+
   // UUIDv7 (D12): 48-bit ms timestamp, version 7, RFC 4122 variant, random rest.
   function uuidv7() {
     var b = new Uint8Array(16);
