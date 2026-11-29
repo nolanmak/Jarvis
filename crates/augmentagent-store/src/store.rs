@@ -1287,6 +1287,12 @@ impl Store {
                 [],
             )?;
         }
+        // #1721: NULL means the source adapter never stated whether the
+        // conversation is a group or a 1:1 — every legacy row, and every row
+        // from an adapter that cannot classify. Coverage fails closed on it.
+        if !column_exists(conn, "emails", "conversationKind")? {
+            conn.execute("ALTER TABLE emails ADD COLUMN conversationKind TEXT", [])?;
+        }
         // #472: NULL means legacy guard evidence must be fetched again.
         if !column_exists(conn, "emails", "retryGuardContext")? {
             conn.execute("ALTER TABLE emails ADD COLUMN retryGuardContext TEXT", [])?;

@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::auth::{asbd_id, ig_app_id, InstagramAuth};
 use crate::failure::{classify_body, FailureKind};
 use crate::types::{micros_to_ms, secs_to_ms, Dm, FeedPost};
+use augmentagent_store::ConversationKind;
 
 const BASE: &str = "https://www.instagram.com/api/v1";
 
@@ -311,8 +312,11 @@ impl InstagramApi for WebClient {
         &self,
         cursor: Option<&str>,
     ) -> Result<(Vec<Dm>, Option<String>), InstagramError> {
+        // #1721 — every group member's message must reach us with its own
+        // sender, so ask for each thread's recent tail, not just its newest
+        // item.
         let mut url = format!(
-            "{}/direct_v2/inbox/?persistentBadging=true&limit=20&thread_message_limit=1",
+            "{}/direct_v2/inbox/?persistentBadging=true&limit=20&thread_message_limit=20",
             self.base
         );
         if let Some(c) = cursor {
@@ -339,9 +343,7 @@ impl InstagramApi for WebClient {
             .unwrap_or_default();
         let mut out = Vec::new();
         for t in payload.inbox.threads {
-            if let Some(dm) = build_dm(&t, &my_pk) {
-                out.push(dm);
-            }
+            out.extend(build_dms(&t, &my_pk));
         }
         Ok((out, payload.inbox.oldest_cursor))
     }
@@ -500,6 +502,24 @@ struct Thread {
     users: Vec<IgUser>,
     #[serde(default)]
     items: Vec<Item>,
+    /// Instagram's own group flag on the thread, absent in older/partial
+    /// payloads (#1721).
+    #[serde(default)]
+    is_group: Option<bool>,
+}
+
+impl Thread {
+    /// The thread's own group/1:1 statement, `None` when the payload states
+    /// none — the coverage rule must not guess one (#1721).
+    fn conversation_kind(&self) -> Option<ConversationKind> {
+        self.is_group.map(|is_group| {
+            if is_group {
+                ConversationKind::Group
+            } else {
+                ConversationKind::OneToOne
+            }
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -555,30 +575,51 @@ impl Item {
     }
 }
 
-fn build_dm(t: &Thread, my_pk: &str) -> Option<Dm> {
-    let item = t.items.first()?;
-    // Peer = the first thread user who isn't us.
-    let peer = t
-        .users
-        .iter()
-        .find(|u| u.pk_str() != my_pk)
-        .or_else(|| t.users.first())?;
-    let text = item.text.clone().unwrap_or_default();
-    let media_only = text.trim().is_empty() && item.item_type != "text";
-    // A truly empty text + a "text" item carries nothing — drop it.
-    if text.trim().is_empty() && !media_only {
-        return None;
+/// Every item in `t`, each attributed to the thread member who actually sent
+/// it (#1721) — in a group thread that is not the thread's peer. Oldest
+/// first, since the wire order is newest-first, so a group thread cards up
+/// chronologically. Callers drop our own items via [`Dm::is_outbound`].
+fn build_dms(t: &Thread, my_pk: &str) -> Vec<Dm> {
+    let conversation_kind = t.conversation_kind();
+    // Peer = the first thread user who isn't us: the send target and the
+    // thread-level label on the card.
+    let Some(peer) = t.users.iter().find(|u| u.pk_str() != my_pk).or_else(|| t.users.first())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in t.items.iter().rev() {
+        let sender_pk = item.user_id_str();
+        if sender_pk.is_empty() {
+            continue;
+        }
+        // A sender missing from the roster still cards up: the numeric pk
+        // stands in for the display name the payload didn't give us.
+        let sender_name = t
+            .users
+            .iter()
+            .find(|u| u.pk_str() == sender_pk)
+            .map_or_else(|| sender_pk.clone(), |u| u.display());
+        let text = item.text.clone().unwrap_or_default();
+        let media_only = text.trim().is_empty() && item.item_type != "text";
+        // A truly empty text + a "text" item carries nothing — drop it.
+        if text.trim().is_empty() && !media_only {
+            continue;
+        }
+        out.push(Dm {
+            item_id: item.item_id.clone(),
+            thread_id: t.thread_id.clone(),
+            peer_name: peer.display(),
+            peer_pk: peer.pk_str(),
+            sender_name,
+            sender_pk,
+            text,
+            timestamp_ms: micros_to_ms(item.timestamp),
+            media_only,
+            conversation_kind,
+        });
     }
-    Some(Dm {
-        item_id: item.item_id.clone(),
-        thread_id: t.thread_id.clone(),
-        peer_name: peer.display(),
-        peer_pk: peer.pk_str(),
-        sender_pk: item.user_id_str(),
-        text,
-        timestamp_ms: micros_to_ms(item.timestamp),
-        media_only,
-    })
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -632,8 +673,12 @@ fn build_post(m: Media) -> Option<FeedPost> {
 mod tests {
     use super::*;
 
+    fn thread(raw: serde_json::Value) -> Thread {
+        serde_json::from_value(raw).unwrap()
+    }
+
     #[test]
-    fn build_dm_picks_non_self_peer() {
+    fn build_dms_picks_non_self_peer() {
         let raw = serde_json::json!({
             "thread_id": "340282",
             "users": [
@@ -646,17 +691,59 @@ mod tests {
             ]
         });
         let t: Thread = serde_json::from_value(raw).unwrap();
-        let dm = build_dm(&t, "456").unwrap();
+        let dm = &build_dms(&t, "456")[0];
         assert_eq!(dm.peer_name, "Tony Siu");
         assert_eq!(dm.peer_pk, "123");
+        assert_eq!(dm.sender_name, "Tony Siu");
         assert_eq!(dm.sender_pk, "123");
         assert_eq!(dm.text, "hey there");
         assert_eq!(dm.timestamp_ms, 1_715_900_000_000);
         assert!(!dm.media_only);
     }
 
+    /// #1721 — every item in a group thread becomes its own DM under the
+    /// member who actually sent it, oldest first, all on the one thread. A
+    /// sender the roster doesn't name keeps their pk as the label.
     #[test]
-    fn build_dm_flags_media_only_item() {
+    fn build_dms_attributes_every_group_item_to_its_sender() {
+        let item = |id: &str, pk: i64, at: i64| serde_json::json!({
+            "item_id": id, "user_id": pk, "timestamp": at, "item_type": "text", "text": "hi"
+        });
+        let mut raw = serde_json::json!({
+            "thread_id": "340282",
+            "is_group": true,
+            "users": [{ "pk": 123, "full_name": "Tony Siu" }, { "pk": 789, "full_name": "Mel Ruiz" }],
+            // Newest-first on the wire; 999 is absent from the roster.
+            "items": [item("i3", 999, 1_715_900_003_000_000), item("i2", 789, 1_715_900_002_000_000),
+                      item("i1", 123, 1_715_900_001_000_000)]
+        });
+        let dms = build_dms(&thread(raw.clone()), "456");
+        assert!(dms.iter().all(|d| d.thread_id == "340282"
+            && d.conversation_kind == Some(ConversationKind::Group)));
+        let got: Vec<_> = dms
+            .iter()
+            .map(|d| (d.item_id.as_str(), d.sender_pk.as_str(), d.sender_name.as_str(), d.timestamp_ms))
+            .collect();
+        assert_eq!(
+            got,
+            [("i1", "123", "Tony Siu", 1_715_900_001_000), ("i2", "789", "Mel Ruiz", 1_715_900_002_000),
+             ("i3", "999", "999", 1_715_900_003_000)],
+            "every item, oldest first, under its own sender"
+        );
+        // The verdict is the thread's own flag — never a count of senders, or
+        // these same three would still read as a group.
+        for (flag, want) in [
+            (serde_json::json!(false), Some(ConversationKind::OneToOne)),
+            (serde_json::json!(null), None),
+        ] {
+            raw["is_group"] = flag;
+            let got = build_dms(&thread(raw.clone()), "456");
+            assert!(got.iter().all(|d| d.conversation_kind == want), "{raw}");
+        }
+    }
+
+    #[test]
+    fn build_dms_flags_media_only_item() {
         let raw = serde_json::json!({
             "thread_id": "t",
             "users": [ { "pk": 123, "username": "tony", "full_name": "Tony" } ],
@@ -666,13 +753,13 @@ mod tests {
             ]
         });
         let t: Thread = serde_json::from_value(raw).unwrap();
-        let dm = build_dm(&t, "456").unwrap();
+        let dm = &build_dms(&t, "456")[0];
         assert!(dm.media_only);
         assert_eq!(dm.text, "");
     }
 
     #[test]
-    fn build_dm_drops_empty_text_item() {
+    fn build_dms_drops_empty_text_item() {
         let raw = serde_json::json!({
             "thread_id": "t",
             "users": [ { "pk": 123 } ],
@@ -682,7 +769,7 @@ mod tests {
             ]
         });
         let t: Thread = serde_json::from_value(raw).unwrap();
-        assert!(build_dm(&t, "456").is_none());
+        assert!(build_dms(&t, "456").is_empty());
     }
 
     #[test]

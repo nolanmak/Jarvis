@@ -46,7 +46,7 @@ use augmentagent_channel_core::reasoner::{socialapi_draft_opts, triage_opts};
 use augmentagent_channel_core::trigger::kind as work_item_kind;
 use augmentagent_channel_core::trigger::{InboundSource, WorkItem, WorkItemHandler};
 use augmentagent_channel_core::Reasoner;
-use augmentagent_store::{ActionStatus, Email, Store, TriageResult};
+use augmentagent_store::{ActionStatus, ConversationKind, Email, Store, TriageResult};
 
 use crate::client::SocialApiClient;
 use crate::types::{Conversation, DmMessage};
@@ -142,6 +142,7 @@ impl From<DmWebhookPayload> for SocialApiDmPayload {
             with,
             message_id: w.id,
             author: w.author,
+            conversation_kind: None, // a push states nothing (#1721)
             text: w.text,
             created_at: w.created_at,
         }
@@ -161,8 +162,14 @@ pub struct SocialApiDmPayload {
     pub with: String,
     /// Platform-native message id (dedup key + `Email.message_id`).
     pub message_id: String,
-    /// Author of the inbound message (the other party).
+    /// Author of the inbound message — the handle of whoever sent *this*
+    /// message, which in a group thread is not `with` (#1721).
     pub author: String,
+    /// Group / 1:1 as the provider stated it, `None` when it stated nothing
+    /// — including every webhook push. Persisted on the row so the
+    /// teammate-coverage rule never infers it (#1721).
+    #[serde(default)]
+    pub conversation_kind: Option<ConversationKind>,
     pub text: String,
     pub created_at: String,
     /// Underlying social network this DM actually arrived on ("instagram",
@@ -221,6 +228,7 @@ impl SocialApiDmPayload {
             with,
             message_id: msg.id.clone(),
             author: sender_handle(msg),
+            conversation_kind: conv.conversation_kind(),
             text: msg.text.clone(),
             created_at: msg.created_at.clone(),
             attachment_url: msg.attachment_url.clone().filter(|u| !u.trim().is_empty()),
@@ -240,17 +248,22 @@ impl SocialApiDmPayload {
         // #574: never emit a dangling `<socialapi:>`. When we have no handle
         // at all, the display name alone is more honest than an empty field.
         let handle = self.author.trim();
+        // #1721: the label names the SENDER, not the thread's counterparty —
+        // in a group they differ, and the coverage rule reads `from` as the
+        // sender. `author` is already this message's own sender name (or id,
+        // via `sender_handle`); `with` only stands in when nobody was named.
+        let sender = if handle.is_empty() { self.with.as_str() } else { handle };
         let from = match (&label, handle.is_empty()) {
             (Some(_), false) => {
-                format!("{} <socialapi:{}:{}>", self.with, self.sub_platform, handle)
+                format!("{sender} <socialapi:{}:{handle}>", self.sub_platform)
             }
-            (Some(_), true) => format!("{} <socialapi:{}>", self.with, self.sub_platform),
-            (None, false) => format!("{} <socialapi:{}>", self.with, handle),
-            (None, true) => self.with.clone(),
+            (Some(_), true) => format!("{sender} <socialapi:{}>", self.sub_platform),
+            (None, false) => format!("{sender} <socialapi:{handle}>"),
+            (None, true) => sender.to_string(),
         };
         let subject = match &label {
-            Some(p) => format!("[{p} DM from {}]", self.with),
-            None => format!("[DM from {}]", self.with),
+            Some(p) => format!("[{p} DM from {sender}]"),
+            None => format!("[DM from {sender}]"),
         };
         let body = body_with_media(self.text, self.attachment_url.as_deref());
         Email {
@@ -682,8 +695,11 @@ impl<R: Reasoner + 'static> SocialApiDmChannel<R> {
         // The ledger is keyed on (conversation, message) and `into_email`
         // consumes the payload, so keep a copy for the terminal `mark_seen`.
         let dm = payload.clone();
+        // #1721 — the provider's group/1:1 verdict is stamped on the row.
+        let conversation_kind = payload.conversation_kind;
         let email = payload.into_email();
-        self.store.upsert_email(&email)?;
+        self.store
+            .upsert_email_with_conversation_kind(&email, conversation_kind)?;
         // #795 — an `error` row is NOT settled: it means triage or the
         // approval post failed with **no card posted**, and nothing retries
         // socialapi error rows (`list_retryable_replies` is gmail-scoped
@@ -1220,6 +1236,7 @@ mod tests {
             with: "jane".into(),
             message_id: "m1".into(),
             author: "jane".into(),
+            conversation_kind: None,
             text: "hey".into(),
             created_at: "2026-05-28T00:00:00Z".into(),
         }
@@ -1479,6 +1496,7 @@ mod tests {
                 with: "jane".into(),
                 message_id: "m_e".into(),
                 author: "jane".into(),
+                conversation_kind: None,
                 text: "you around?".into(),
                 created_at: rfc3339_ago(1),
             }).await.unwrap());
@@ -1501,6 +1519,7 @@ mod tests {
                 with: "jane".into(),
                 message_id: "m_e".into(),
                 author: "jane".into(),
+                conversation_kind: None,
                 text: "you around?".into(),
                 created_at: rfc3339_ago(1),
             }).await.unwrap());
@@ -1540,6 +1559,7 @@ mod tests {
                 with: "jane".into(),
                 message_id: "m1".into(),
                 author: "jane".into(),
+                conversation_kind: None,
                 text: "you around?".into(),
                 created_at: rfc3339_ago(1),
             })
@@ -1576,6 +1596,7 @@ mod tests {
             with: "jane".into(),
             message_id: "m1".into(),
             author: "jane".into(),
+            conversation_kind: None,
             text: "Can we hop on a call this week?".into(),
             created_at: "2026-05-28T00:00:00Z".into(),
         };
@@ -1602,6 +1623,7 @@ mod tests {
             with: "spammer".into(),
             message_id: "spam1".into(),
             author: "spammer".into(),
+            conversation_kind: None,
             text: "🔥 buy now 🔥".into(),
             created_at: "2026-05-28T00:00:00Z".into(),
         };
@@ -1811,6 +1833,44 @@ mod tests {
         assert_eq!(email.from, "jane <socialapi:jane>");
     }
 
+    /// #1721 — in a group thread each message is stored under the member who
+    /// sent it, not under the one other party the provider happens to name in
+    /// `participant_*`, and the row is stamped `group`. A webhook push states
+    /// nothing, so it stays unclassified.
+    #[test]
+    fn group_dm_payloads_carry_each_message_sender_and_group_classification() {
+        let conv: Conversation = serde_json::from_value(serde_json::json!({
+            "id": "conv_g", "account_id": "acc_1", "platform": "instagram",
+            "participant_id": "p1", "participant_name": "jane", "is_group": true
+        }))
+        .unwrap();
+        for (id, sender, at) in
+            [("m1", "jane", "2026-08-04T00:00:00Z"), ("m2", "bo", "2026-08-04T00:05:00Z")]
+        {
+            let msg: DmMessage = serde_json::from_value(serde_json::json!({
+                "id": id, "conversation_id": "conv_g", "direction": "incoming",
+                "text": "where is the deck?", "sender_id": sender,
+                "sender_name": sender, "created_at": at
+            }))
+            .unwrap();
+            let payload = SocialApiDmPayload::new(&conv, &msg);
+            assert_eq!(payload.conversation_kind, Some(ConversationKind::Group));
+            let email = payload.into_email();
+            assert_eq!(email.from, format!("{sender} <socialapi:instagram:{sender}>"));
+            assert_eq!(email.thread_id.as_deref(), Some("conv_g"));
+            assert_eq!((email.message_id.as_str(), email.date.as_str()), (id, at));
+        }
+        let push: DmWebhookPayload = serde_json::from_value(serde_json::json!({
+            "id": "m1", "conversation_id": "c1", "account_id": "acc_1",
+            "with": "jane", "author": "bo", "text": "hi",
+            "created_at": "2026-05-28T00:00:00Z"
+        }))
+        .unwrap();
+        let pushed = SocialApiDmPayload::from(push);
+        assert_eq!(pushed.conversation_kind, None, "a push states nothing");
+        assert_eq!(pushed.into_email().from, "bo <socialapi:bo>");
+    }
+
     // --- card titles must name the network the DM came from ---
 
     fn dm_payload(sub_platform: &str) -> SocialApiDmPayload {
@@ -1822,6 +1882,7 @@ mod tests {
             with: "jane".into(),
             message_id: "m1".into(),
             author: "jane".into(),
+            conversation_kind: None,
             text: "hey".into(),
             created_at: "2026-08-04T00:00:00Z".into(),
         }
