@@ -136,6 +136,7 @@ fn platform_label(email: &Email) -> String {
         "slack" => "Slack".into(),
         "discord" => "Discord".into(),
         "imessage" => "iMessage".into(),
+        "whatsapp" => "WhatsApp".into(),
         "telegram" => "Telegram".into(),
         "github" => "GitHub".into(),
         "gcal" => "Calendar".into(),
