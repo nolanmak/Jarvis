@@ -4975,9 +4975,13 @@ impl Store {
         let mut guard = self.conn.lock().expect("store mutex poisoned");
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let superseded = {
-            let mut q = tx.prepare("SELECT a.id FROM actions a JOIN emails e ON e.messageId=a.messageId
-                WHERE a.threadId=?1 AND e.platform='imessage' AND e.kind='compose'
-                AND a.status='pending' AND a.scheduledAtMs IS NULL ORDER BY a.createdAt,a.id")?;
+            // Every pending card on the conversation, reply cards included:
+            // the compose the owner just asked for is their reply now, so an
+            // older auto-drafted card would only be a duplicate (#1635 keeps
+            // the reverse: a new inbound never replaces an owner compose).
+            let mut q = tx.prepare("SELECT a.id FROM actions a
+                WHERE a.threadId=?1 AND a.status='pending' AND a.scheduledAtMs IS NULL
+                ORDER BY a.createdAt,a.id")?;
             let rows = q.query_map([thread], |r| r.get::<_,String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };

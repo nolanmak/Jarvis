@@ -93,9 +93,21 @@ export function platformLabel(p?: string): string {
 // Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
 const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
-function approvalsLocals() {
+/** The bold line on an approval card. Email shows its subject. Chat cards
+ * show their conversation label ("iMessage: Charlotte"); a compose card's
+ * subject is its first draft, which would sit above the revised text and
+ * make a revision look like it did nothing, so it is not shown. */
+export function cardSubject(a: { platform?: string; subject?: string | null }): string | null {
+  const subject = (a.subject ?? "").trim();
+  if (!subject) return null;
+  const platform = a.platform || "gmail";
+  if (platform === "gmail" || platform === "email" || platform === "outlook") return subject;
+  return /^[A-Za-z][\w .-]{0,30}: /.test(subject) && subject.length <= 120 ? subject : null;
+}
+
+function approvalsLocals(freshId?: string) {
   const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel, cardSubject, freshId };
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
@@ -213,9 +225,13 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/approvals/:id", handle(async (req, res) => {
     // An empty revise note box rides along with every verb; drop it.
     const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note : undefined;
-    const { outcome } = await resolveApproval(String(req.params.id), { verb: req.body?.verb, note });
+    const actionId = String(req.params.id);
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note });
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
-    res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome: { ...outcome, link } });
+    // A revised card stays in the list with new text: mark it so it is
+    // highlighted and scrolled into view instead of looking unchanged.
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link } });
   }));
 
   router.get("/web/palette", handle((req, res) => {

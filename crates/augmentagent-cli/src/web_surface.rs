@@ -224,7 +224,7 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Skipped => plain("skipped", "Skipped.".into()),
         O::Revised { .. } => plain(
             "revised",
-            "Revised: a new draft is waiting for approval.".into(),
+            "Draft revised: the card shows the new version, still waiting for your approval.".into(),
         ),
         O::Scheduled { local, .. } => Ok(json!({
             "kind": "scheduled",
