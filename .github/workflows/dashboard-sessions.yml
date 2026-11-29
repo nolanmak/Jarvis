@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Nightly backstop for macOS batching (docs/ci/macos-batching.md): the
+    # macOS leg waits for its Linux leg, so two close pushes can reach the
+    # batching group out of order and leave the newer commit without a run.
+    - cron: '13 9 * * *'
 
 permissions:
   contents: read
@@ -20,7 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # A single entry on purpose: the check name keeps its
+        # `(ubuntu-latest)` suffix. The macOS leg is the `sessions-macos` job.
+        os: [ubuntu-latest]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -40,3 +47,32 @@ jobs:
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions/5"
 
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions/6"
+
+  sessions-macos:
+    # Mirrors `sessions`; scripts/tests/ci_contract_test.py fails if they
+    # drift. Starts only after the Linux leg passes for the same commit.
+    name: sessions (macos-latest)
+    needs: [sessions]
+    runs-on: macos-latest
+    # macOS batching (docs/ci/macos-batching.md): on main one run of this job
+    # is in progress and at most one waits; a newer push replaces the waiting
+    # one. The workflow-level policy cancels a pull request's superseded runs.
+    concurrency:
+      group: "${{ github.workflow }}-sessions-macos-${{ github.event.pull_request.number || github.ref }}"
+      cancel-in-progress: false
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Record OS, architecture and runtime
+        shell: bash
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions-macos/2"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions-macos/3"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions-macos/4"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions-macos/5"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id dashboard-sessions/sessions-macos/6"
