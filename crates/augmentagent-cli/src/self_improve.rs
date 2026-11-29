@@ -96,6 +96,10 @@ mod review_recovery;
 mod nightly_review;
 #[path = "self_improve_stale_prs.rs"]
 mod stale_prs;
+/// `augmentagent stale-pr-sweep`: finish pull requests nobody is working.
+pub async fn stale_pr_sweep(repo_root: &Path, dry_run: bool, only: Option<u64>) -> Result<()> {
+    stale_prs::run_command(repo_root, dry_run, only).await.map(|_| ())
+}
 #[cfg(test)]
 #[path = "self_improve_manual_pr_routing_tests.rs"]
 mod manual_pr_routing_tests;
@@ -13185,35 +13189,6 @@ impl AutoPrLoop {
                     result = nightly_review::run_if_due(&canary_root) => {
                         if let Err(error) = result {
                             warn!("autoship nightly review incomplete: {error:#}");
-                        }
-                    }
-                }
-                // PRs idle for two days get a merge / continue / close
-                // verdict on the same hourly scheduler.
-                tokio::select! {
-                    _ = canary_stop.cancelled() => return Ok(()),
-                    result = stale_prs::run_if_due(&canary_root) => {
-                        if let Err(error) = result {
-                            warn!("autoship stale PR sweep incomplete: {error:#}");
-                        }
-                    }
-                }
-                // The reviewer lease is refused while a shipping workflow holds
-                // one, which at the top of a busy hour is always. A due pass
-                // retries between ticks until the next hourly turn.
-                for _ in 0..stale_prs::RETRIES_PER_HOUR {
-                    if !stale_prs::pending() { break; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(stale_prs::RETRY_INTERVAL) => {}
-                    }
-                    if gh_budget::low(&canary_root, "stale PR sweep").await { continue; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        result = stale_prs::run_if_due(&canary_root) => {
-                            if let Err(error) = result {
-                                warn!("autoship stale PR sweep incomplete: {error:#}");
-                            }
                         }
                     }
                 }
