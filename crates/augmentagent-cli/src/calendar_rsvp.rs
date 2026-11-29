@@ -681,6 +681,35 @@ mod tests {
         m.assert_async().await;
     }
 
+    /// #2875 — the dashboard's Decline goes through the web-origin
+    /// `SyncingActionHandler` to this same decline, once.
+    #[tokio::test]
+    async fn web_decline_declines_once_through_the_syncing_handler() {
+        let (store, _d) = store();
+        let d = decision(RsvpResponse::Accepted);
+        let mid = auto_rsvp_message_id(&d.entity_id, &d.target_event_id);
+        let id = record_auto_rsvp(&store, &d, &mid, "notice").unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let m = mock_proxy_rsvp(&mut server, "evt-1", "declined", "all").await;
+        let mut approver = test_support::approver_with_store(store.clone());
+        approver.calendar = Arc::new(ComposioCalendarClient::new("k".into()).with_base_url(server.url()));
+        let web = augmentagent_approval_discord::SyncingActionHandler::new(
+            "web",
+            Arc::new(approver),
+            augmentagent_approval_discord::CardSurfaces::new(),
+        );
+        let out = crate::web_card_actions::resolve(&web, &store, &id, "calendar_decline", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["outcome"]["kind"], "calendar_responded", "{out}");
+        let again = crate::web_card_actions::resolve(&web, &store, &id, "calendar_decline", None)
+            .await
+            .unwrap();
+        assert_eq!(again.unwrap_err().code, "already_resolved");
+        m.assert_async().await;
+    }
+
     /// A failed Decline (provider 503, lost connection) must not fence the
     /// receipt: an own-response write is idempotent, so the next click runs.
     #[tokio::test]
