@@ -19,8 +19,11 @@
 //!   its turn's channel in a short-lived route file just before it calls
 //!   TabAgent. The link goes there when that channel is the owner's own
 //!   (`DISCORD_CHANNEL_ID`, `DISCORD_QUERY_CHANNEL_ID`, or a DM with
-//!   `DISCORD_ALLOWED_USER_ID`), and to `DISCORD_CHANNEL_ID` otherwise. It is
-//!   never sent to Slack, a webhook or any other surface.
+//!   `DISCORD_ALLOWED_USER_ID`), and to `DISCORD_CHANNEL_ID` otherwise. A web
+//!   turn records its Jarvis Dashboard thread instead (#2876), and the link
+//!   is posted into that thread as a Jarvis message, falling back to
+//!   `DISCORD_CHANNEL_ID` if that fails. It is never sent to Slack, a webhook
+//!   or any other surface.
 //! - **Secrecy.** The link takes over one tab until the handoff ends, so it is
 //!   never logged, and the message suppresses link previews and mentions.
 use std::net::SocketAddr;
@@ -41,6 +44,8 @@ pub const PORT_ENV: &str = "AUGMENTAGENT_TABAGENT_HANDOFF_PORT";
 pub const DEFAULT_PORT: u16 = 47625;
 /// Set on the `tabagent-tool` MCP child: the turn's Discord channel.
 pub const CHANNEL_ENV: &str = "AUGMENTAGENT_TABAGENT_CHANNEL";
+/// Set on the `tabagent-tool` MCP child of a web turn: its dashboard thread.
+pub const WEB_THREAD_ENV: &str = "AUGMENTAGENT_TABAGENT_WEB_THREAD";
 /// Set on the `tabagent-tool` MCP child: where it records that channel.
 pub const ROUTE_ENV: &str = "AUGMENTAGENT_TABAGENT_HANDOFF_ROUTE";
 const SECRET_FILE: &str = "tabagent-handoff.secret";
@@ -141,8 +146,41 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Where the turn that asked for the handoff is talking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Discord(u64),
+    /// A Jarvis Dashboard thread id.
+    Web(String),
+}
+
+/// A dashboard thread id: 1..=128 letters, digits or `-`.
+fn plain_thread_id(thread: &str) -> bool {
+    !thread.is_empty()
+        && thread.len() <= 128
+        && thread.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Record `channel` for the next handoff webhook (0600, replaced atomically).
 pub fn write_route(path: &Path, channel: u64) -> Result<()> {
+    write_route_value(path, json!({"channel": channel, "atMs": now_ms()}))
+}
+
+/// Record the web thread `thread` for the next handoff webhook.
+pub fn write_web_route(path: &Path, thread: &str) -> Result<()> {
+    anyhow::ensure!(plain_thread_id(thread), "web thread id is not plain");
+    write_route_value(path, json!({"webThread": thread, "atMs": now_ms()}))
+}
+
+/// Record `route` for the next handoff webhook.
+pub fn record_route(path: &Path, route: &Route) -> Result<()> {
+    match route {
+        Route::Discord(channel) => write_route(path, *channel),
+        Route::Web(thread) => write_web_route(path, thread),
+    }
+}
+
+fn write_route_value(path: &Path, value: serde_json::Value) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().context("route file has no directory")?;
@@ -153,11 +191,7 @@ pub fn write_route(path: &Path, channel: u64) -> Result<()> {
         .mode(0o600)
         .open(&temporary)
         .context("route file cannot be created")?;
-    file.write_all(
-        json!({"channel": channel, "atMs": now_ms()})
-            .to_string()
-            .as_bytes(),
-    )?;
+    file.write_all(value.to_string().as_bytes())?;
     drop(file);
     std::fs::rename(&temporary, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&temporary);
@@ -165,8 +199,8 @@ pub fn write_route(path: &Path, channel: u64) -> Result<()> {
     Ok(())
 }
 
-/// The recorded channel when it is fresh. The file is consumed either way.
-pub fn take_route(path: &Path, now_ms: i64) -> Option<u64> {
+/// The recorded route when it is fresh. The file is consumed either way.
+pub fn take_route(path: &Path, now_ms: i64) -> Option<Route> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     let text = (metadata.is_file() && metadata.len() <= 1024)
         .then(|| std::fs::read_to_string(path).ok())
@@ -175,7 +209,16 @@ pub fn take_route(path: &Path, now_ms: i64) -> Option<u64> {
     let route: serde_json::Value = serde_json::from_str(&text?).ok()?;
     let at = route["atMs"].as_i64()?;
     (now_ms >= at && now_ms - at <= ROUTE_FRESH_MS).then_some(())?;
-    route["channel"].as_u64().filter(|channel| *channel > 0)
+    if let Some(thread) = route.get("webThread") {
+        return thread
+            .as_str()
+            .filter(|thread| plain_thread_id(thread))
+            .map(|thread| Route::Web(thread.to_string()));
+    }
+    route["channel"]
+        .as_u64()
+        .filter(|channel| *channel > 0)
+        .map(Route::Discord)
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +295,29 @@ pub fn message(start: &Start) -> String {
     text
 }
 
+/// The dashboard message: the same facts, with the link as a "Take over in
+/// browser" link. Origin and reason sit in code spans so their text never
+/// renders as markdown.
+pub fn web_message(start: &Start) -> String {
+    let origin = clean(&start.origin, 200);
+    let reason = clean(&start.reason, 300);
+    let mut text = format!("**Jarvis needs you** on `{origin}`\n\n`{reason}`\n\n");
+    match &start.url {
+        Some(url) => {
+            // `(` and `)` would end the markdown link early.
+            let url = url.replace('(', "%28").replace(')', "%29");
+            text.push_str(&format!(
+                "[Take over in browser]({url})\n\nA one-time link for this tab only{}; it stops working when the handoff ends. Tap Done when you finish.",
+                expires(start.expires_at.as_deref())
+            ));
+        }
+        None => text.push_str(
+            "Finish it in the browser on the Legion, then press Done in its side panel.",
+        ),
+    }
+    text
+}
+
 // ---------------------------------------------------------------------------
 // Delivery
 // ---------------------------------------------------------------------------
@@ -261,6 +327,25 @@ pub trait Poster: Send + Sync {
     /// The channel is a DM between the bot and the owner.
     async fn owner_dm(&self, channel: u64) -> bool;
     async fn post(&self, channel: u64, text: &str) -> Result<()>;
+}
+
+/// Posts into a Jarvis Dashboard thread.
+#[async_trait]
+pub trait WebPoster: Send + Sync {
+    async fn post(&self, thread: &str, text: &str) -> Result<()>;
+}
+
+/// Writes the notice into the daemon's web chat store.
+pub struct StoreWebPoster(pub Arc<augmentagent_store::Store>);
+
+#[async_trait]
+impl WebPoster for StoreWebPoster {
+    async fn post(&self, thread: &str, text: &str) -> Result<()> {
+        self.0
+            .web_post_notice(thread, text)
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("web thread refused the handoff message: {}", error.code()))
+    }
 }
 
 /// The owner's channels, from the daemon environment.
@@ -349,6 +434,8 @@ pub struct Webhook {
     pub target: Target,
     pub route: Option<PathBuf>,
     pub poster: Arc<dyn Poster>,
+    /// The dashboard thread writer; `None` sends web routes to Discord.
+    pub web: Option<Arc<dyn WebPoster>>,
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -390,8 +477,25 @@ async fn receive(
         .route
         .as_deref()
         .and_then(|path| take_route(path, now_ms()));
-    let channel = choose_channel(&*hook.poster, &hook.target, route).await;
     let origin = clean(&start.origin, 200);
+    let discord_route = match route {
+        Some(Route::Web(thread)) => {
+            if let Some(web) = &hook.web {
+                match tokio::time::timeout(POST_DEADLINE, web.post(&thread, &web_message(&start))).await {
+                    Ok(Ok(())) => {
+                        // Never the link: it takes over the tab until the handoff ends.
+                        info!(%origin, remote = start.url.is_some(), "TabAgent handoff: owner notified in the web thread");
+                        return StatusCode::NO_CONTENT;
+                    }
+                    _ => warn!(%origin, "TabAgent handoff: web thread post failed; falling back to Discord"),
+                }
+            }
+            None
+        }
+        Some(Route::Discord(channel)) => Some(channel),
+        None => None,
+    };
+    let channel = choose_channel(&*hook.poster, &hook.target, discord_route).await;
     match tokio::time::timeout(POST_DEADLINE, hook.poster.post(channel, &message(&start))).await {
         Ok(Ok(())) => {
             // Never the link: it takes over the tab until the handoff ends.
@@ -431,7 +535,10 @@ pub async fn serve(
 
 /// Start the listener in `serve` when TabAgent and the Discord bot are both
 /// configured. Never fails the daemon: a problem turns the webhook off.
-pub async fn start(shutdown: CancellationToken) -> Option<tokio::task::JoinHandle<Result<()>>> {
+pub async fn start(
+    shutdown: CancellationToken,
+    store: Arc<augmentagent_store::Store>,
+) -> Option<tokio::task::JoinHandle<Result<()>>> {
     let lookup = |name: &str| std::env::var(name).ok();
     if matches!(crate::tabagent_tool::readiness_configured(&lookup), false) {
         return None;
@@ -467,6 +574,7 @@ pub async fn start(shutdown: CancellationToken) -> Option<tokio::task::JoinHandl
         target,
         route: route_path(),
         poster: Arc::new(poster),
+        web: Some(Arc::new(StoreWebPoster(store))),
     });
     Some(tokio::spawn(async move {
         if let Err(error) = serve(listener, hook, shutdown).await {
