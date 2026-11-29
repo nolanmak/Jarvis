@@ -16254,10 +16254,8 @@ impl ReplyApprover {
                 // #2859 — the card and the audit read the To from the row.
                 // cc/bcc are rewritten as they were.
                 if readdressed.is_some() {
-                    let keep = |f: fn(&augmentagent_store::ActionEnvelope) -> &Option<String>| {
-                        envelope.as_ref().and_then(|env| f(env).clone())
-                    };
-                    let (cc, bcc) = (keep(|e| &e.cc), keep(|e| &e.bcc));
+                    let cc = envelope.as_ref().and_then(|env| env.cc.clone());
+                    let bcc = envelope.as_ref().and_then(|env| env.bcc.clone());
                     match self.store.set_action_envelope(action_id, Some(&to), cc.as_deref(), bcc.as_deref()) {
                         Ok(()) => tracing::info!(action_id, to = %to, "revise: re-addressed the draft"),
                         Err(e) => tracing::warn!(action_id, "revise: could not persist the new recipient: {e}"),
