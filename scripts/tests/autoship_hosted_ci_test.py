@@ -164,7 +164,7 @@ class EvidenceTests(unittest.TestCase):
    self.assertFalse([c for c in self.calls if '/contents/' in c or '/git/trees/' in c],self.calls)
  def test_local_policy_bytes_are_still_hashed(self):
   root,commit=self.git_checkout(b'edited')
-  self.request['git_dir']=root;self.head=commit;self.pull['head']['sha']=commit
+  self.request['git_dir']=root;self.head=self.base=commit;self.pull['head']['sha']=self.pull['base']['sha']=commit
   with self.assertRaisesRegex(ValueError,'policy changed'):self.evaluate_with_git(hosted.Cache({}))
   self.assertFalse([c for c in self.calls if '/contents/' in c],self.calls)
  def test_commit_missing_locally_falls_back_to_the_api(self):
