@@ -479,6 +479,10 @@ impl Sweep<'_> {
         if staged.trim().is_empty() && !merge_in_progress {
             return Ok(false);
         }
+        // A builder round takes minutes. If the PR was merged or closed in the
+        // meantime its branch may be gone, and a push would bring it back.
+        let state = self.gh(&["pr", "view", &pr.number.to_string(), "--json", "state", "--jq", ".state"]).await?;
+        anyhow::ensure!(state.trim() == "OPEN", "the PR is {} now; the builder's edit was not pushed", state.trim().to_lowercase());
         self.git(checkout, &["commit", "--quiet", "--no-verify", "-m", message]).await?;
         self.git(checkout, &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{}", pr.branch)]).await?;
         Ok(true)
