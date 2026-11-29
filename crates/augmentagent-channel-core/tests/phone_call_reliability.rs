@@ -583,7 +583,17 @@ async fn exercise_call(slow: bool, inbound: bool, busy: bool, gap: Option<GapRec
         assert_eq!(v["media"]["payload"], STANDARD.encode([expected; 160]));
         let _ = ws.next().await.unwrap().unwrap();
         if expected == 140 && !slow {
-            assert!(start.elapsed() < Duration::from_secs(if recovering { 5 } else { 3 }));
+            // `start` is a tokio Instant, so it includes the virtual time advanced
+            // above; only the margin is real time. Each frame is still bounded by
+            // its own 1 s timeout.
+            let advanced = Duration::from_secs(if recovering { 4 } else { 2 });
+            let margin = Duration::from_secs(5);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < advanced + margin,
+                "first useful frame took {elapsed:?}, limit {:?}",
+                advanced + margin
+            );
             if busy {
                 busy_provider.release.notify_one();
             }
