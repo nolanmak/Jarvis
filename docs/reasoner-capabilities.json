@@ -176,6 +176,16 @@
         "mcp__web__fetch",
         "mcp__web__set_provider (owner-authorized normal turns only)"
       ]
+    },
+    "source-edit": {
+      "scope": "Source edits inside one disposable pull request checkout; no commands; every commit, push and GitHub write is made by the caller",
+      "operations": [
+        "Read",
+        "Grep",
+        "Glob",
+        "Write",
+        "Edit"
+      ]
     }
   },
   "presets": [
@@ -734,6 +744,19 @@
       "provider_conformance": "verified"
     },
     {
+      "callsite": "crates/augmentagent-channel-core/src/crm_tags.rs::classifier_opts",
+      "permission_profile": "text",
+      "output_contract": "Structured CRM tag proposals with confidence and evidence ids; Rust validates vocabulary, ids and thresholds before writing",
+      "model_tier": "quality",
+      "tier_rationale": "Pins the quality tier: relationship judgement from message excerpts (including the romantic 2-of-3 rule) where errors are visible to the owner; nightly batch is capped at 25 people.",
+      "conformance": [
+        "crm_tags::tests::answers_are_held_to_vocabulary_confidence_and_shown_ids",
+        "crm_tags::tests::romantic_follows_the_two_of_three_rule",
+        "crm_tags::tests::run_writes_only_with_apply_and_never_touches_owner_fields"
+      ],
+      "provider_conformance": "verified"
+    },
+    {
       "callsite": "crates/augmentagent-channel-core/src/phone_agent.rs::attach_tools",
       "permission_profile": "owner-phone-mcp",
       "output_contract": "Preserve the originating query contract; phone speech and durable transcript delivery use separate receipts.",
@@ -917,6 +940,17 @@
         "tabagent_tool::tests::prompt_says_when_to_browse_act_and_announce_consequential_steps"
       ],
       "provider_conformance": "pending: owner-run live receipt (tabagent_tool::tests::live_tabagent_reads_a_synthetic_page) against the paired TabAgent on the Legion"
+    },
+    {
+      "callsite": "crates/augmentagent-cli/src/self_improve_stale_prs.rs::builder_opts",
+      "permission_profile": "source-edit",
+      "output_contract": "Source edits in the checkout and a one-sentence summary; the sweep validates, commits and publishes them, and GitHub's required checks gate the merge",
+      "model_tier": "preserved",
+      "tier_rationale": "Wraps fix_opts, preserving its pinned auto-PR build model while narrowing tools to file edits and dropping the shared build environment.",
+      "conformance": [
+        "self_improve::stale_prs::tests::builder_opts_allow_only_file_tools_and_keep_the_build_model"
+      ],
+      "provider_conformance": "Deterministic tool-scope and model-preservation coverage; a live stale PR builder round is not provider-verified."
     }
   ]
 }
