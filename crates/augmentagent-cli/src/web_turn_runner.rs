@@ -84,6 +84,8 @@ pub struct WebTurnRunner {
 }
 
 impl WebTurnRunner {
+    /// A runner with no pre-model commands (tests).
+    #[cfg(test)]
     pub fn new(store: Arc<Store>, handler: Arc<dyn QueryHandler>, cwd: String) -> Arc<Self> {
         Self::with_commands(store, handler, cwd, Vec::new())
     }
