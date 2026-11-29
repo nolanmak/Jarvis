@@ -10,7 +10,8 @@
 #
 # Legion: starts augmentagent-update.service (the one-shot behind
 #   augmentagent-update.timer), waits for it to finish, and prints the new
-#   update.log lines (update available OLD -> NEW / up to date / failures).
+#   update.log lines (update available OLD -> NEW, rebuild deferred, up to
+#   date, failures).
 #   A Rust rebuild can take a while; DEPLOY_NOW_LEGION_TIMEOUT caps the wait
 #   (default 1800s), after which the service keeps running on its own.
 # Mini: kickstarts com.shipsystems.jarvis-mini-update (scripts/mini-update.sh)
@@ -51,7 +52,7 @@ while [ "\$(systemctl --user is-active augmentagent-update.service)" = activatin
   sleep 5
 done
 tail -n +\$((start + 1)) "\$log" | grep '\[update\]' |
-  grep -E 'update available|up to date|pull failed|DIVERGED|DIRTY|FAILED|failed|restarted|nothing to do' || true
+  grep -E 'update available|update complete|up to date|rebuilding|deferred|pull failed|DIVERGED|DIRTY|PINNED|FAILED|failed|restarted|nothing to do' || true
 [ "\$(systemctl --user show -p Result --value augmentagent-update.service)" = success ]
 EOF
 )
