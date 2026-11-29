@@ -70,6 +70,8 @@ pub enum SignalKind {
     StaleContact,
     StaleCommitment,
     EventReminder,
+    /// #2798 — weekly roll-up of strong contacts gone quiet.
+    DriftingDigest,
 }
 
 impl SignalKind {
@@ -78,6 +80,7 @@ impl SignalKind {
             Self::StaleContact => "stale_contact",
             Self::StaleCommitment => "stale_commitment",
             Self::EventReminder => "event_reminder",
+            Self::DriftingDigest => "drifting_digest",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -85,6 +88,7 @@ impl SignalKind {
             "stale_contact" => Some(Self::StaleContact),
             "stale_commitment" => Some(Self::StaleCommitment),
             "event_reminder" => Some(Self::EventReminder),
+            "drifting_digest" => Some(Self::DriftingDigest),
             _ => None,
         }
     }
@@ -178,6 +182,7 @@ mod tests {
             SignalKind::StaleContact,
             SignalKind::StaleCommitment,
             SignalKind::EventReminder,
+            SignalKind::DriftingDigest,
         ] {
             assert_eq!(SignalKind::parse(k.as_str()), Some(k));
         }
