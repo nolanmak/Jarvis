@@ -56,6 +56,8 @@ mod web_surface_action_tests;
 #[cfg(test)]
 mod calendar_approval_tests;
 #[cfg(test)]
+mod revise_recipient_tests;
+#[cfg(test)]
 mod calendar_live_tests;
 #[cfg(test)]
 mod slack_approval_tests;

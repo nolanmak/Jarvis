@@ -26,6 +26,7 @@ pub mod dm_alert;
 pub mod draft_context;
 pub mod draft_evidence;
 pub mod draft_workflow;
+pub mod revise_recipient;
 pub mod engagement;
 pub mod fallback;
 pub mod gemini;
