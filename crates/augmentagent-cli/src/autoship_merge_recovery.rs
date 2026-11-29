@@ -150,7 +150,7 @@ pub async fn resolve(
         ensure!(
             repository["full_name"]
                 .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&record.repository)),
+                .is_some_and(|name| crate::self_improve::same_repository(name, &record.repository)),
             "GitHub repository identity differs"
         );
         if repository["permissions"]["admin"] != true {
@@ -176,7 +176,7 @@ pub async fn resolve(
         || remote["node_id"].as_str() != Some(record.node.as_str())
         || !remote["base"]["repo"]["full_name"]
             .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&record.repository))
+            .is_some_and(|name| crate::self_improve::same_repository(name, &record.repository))
     {
         return failure(
             operation,
