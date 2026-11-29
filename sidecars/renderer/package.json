@@ -11,11 +11,11 @@
     "ensure-browser": "remotion browser ensure"
   },
   "dependencies": {
-    "@remotion/bundler": "4.0.462",
-    "@remotion/renderer": "4.0.462",
+    "@remotion/bundler": "4.0.547",
+    "@remotion/renderer": "4.0.547",
     "react": "19.1.0",
     "react-dom": "19.1.0",
-    "remotion": "4.0.462"
+    "remotion": "4.0.547"
   },
   "devDependencies": {
     "@types/react": "19.1.0",
