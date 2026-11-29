@@ -888,24 +888,30 @@ where
 /// exit; this covers a child that was killed outright. Ending a session twice,
 /// or one that never made a call, is harmless. Best effort, 5 s deadline.
 pub async fn end_turn_session(ctx: &AuditCtx) {
-    end_turn_session_with(ctx, &|name| std::env::var(name).ok()).await;
+    let server = turn_session_server(ctx, &|name| std::env::var(name).ok());
+    if let Some(server) = server {
+        server.end_session().await;
+    }
 }
 
 pub(crate) async fn end_turn_session_with(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) {
+    // Resolved before any await, so the caller's future stays `Send`.
+    let server = turn_session_server(ctx, lookup);
+    if let Some(server) = server {
+        server.end_session().await;
+    }
+}
+
+/// A proxy bound to the turn's session and run id, when TabAgent is
+/// configured: loopback URL and a usable token file.
+fn turn_session_server(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Server> {
     if !valid_session(&ctx.session_id) {
-        return;
+        return None;
     }
     let url = lookup(URL_ENV).filter(|value| !value.trim().is_empty());
-    let Ok(base) = validate_bridge_url(url.as_deref().unwrap_or(DEFAULT_URL)) else {
-        return;
-    };
-    let Some(Ok(credential)) = token_path(lookup).map(|file| read_token(&file)) else {
-        return;
-    };
-    Server::new(base, credential, ctx.session_id.clone(), Vec::new())
-        .with_run(run_id(ctx))
-        .end_session()
-        .await;
+    let base = validate_bridge_url(url.as_deref().unwrap_or(DEFAULT_URL)).ok()?;
+    let credential = read_token(&token_path(lookup)?).ok()?;
+    Some(Server::new(base, credential, ctx.session_id.clone(), Vec::new()).with_run(run_id(ctx)))
 }
 
 /// The TabAgent tools can be attached: the token file is usable.
