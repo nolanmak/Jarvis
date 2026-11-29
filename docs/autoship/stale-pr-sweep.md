@@ -39,6 +39,11 @@ Each run takes the single next step for each PR it is working:
 | Required checks cancelled | Re-run the cancelled runs. |
 | Required checks green | A reviewer reads the diff. On approve, merge. On reject, the builder fixes the finding next run. |
 
+A finding survives a head that moved without a builder touching the change,
+such as a merge of `main`, and is dropped by the next builder round, whatever
+that round was for. One round is spent on a finding, and then the reviewer reads
+what came out of it: a defect that survived the round is raised again.
+
 When a PR that is conflicting or failing is first picked up, a triage reviewer
 decides whether it is worth finishing. Only that reviewer can close a PR that
 still has work on it, and only an unhealthy one.
