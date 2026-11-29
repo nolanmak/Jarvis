@@ -74,6 +74,12 @@ pub(crate) fn repository_url_number(url: &str, repository: &str, kind: &str) -> 
     Policy::from_env().ok()?.url_number(url, repository, kind)
 }
 
+/// Every other `owner/name` the operator alias policy maps onto
+/// `repository`, for readers that compare GitHub's own repository names.
+pub(crate) fn repository_aliases(repository: &str) -> Vec<String> {
+    Policy::from_env().map(|policy| policy.aliases(repository)).unwrap_or_default()
+}
+
 pub(crate) fn same_repository_url(url: &str, repository: &str, kind: &str, number: u64) -> bool {
     repository_url_number(url, repository, kind) == Some(number)
 }
@@ -118,6 +124,19 @@ impl Policy {
             }
         }
         Ok(Self { names, legacy_urls })
+    }
+    pub(super) fn aliases(&self, repository: &str) -> Vec<String> {
+        let Ok(canonical) = self.canonical(repository) else { return Vec::new() };
+        let mut names: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(name, target)| **target == canonical && **name != canonical)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if repository.to_ascii_lowercase() != canonical {
+            names.push(canonical);
+        }
+        names
     }
     pub(super) fn canonical(&self, name: &str) -> Result<String> {
         let name = slug(name)?;
@@ -256,6 +275,11 @@ mod tests {
             assert!(policy.same(observed, "nolanmak/jarvis"), "{observed}");
         }
         assert!(!policy.same("Ship-Systems/Other", "nolanmak/jarvis"));
+        assert_eq!(
+            policy.aliases("nolanmak/jarvis"),
+            vec!["nolanmak/myagentassistant".to_string(), "ship-systems/jarvis".to_string()]
+        );
+        assert!(Policy::parse("").unwrap().aliases("nolanmak/jarvis").is_empty());
         assert!(!policy.same("not a slug", "nolanmak/jarvis"));
         assert_eq!(
             policy.url_number("https://github.com/Ship-Systems/Jarvis/issues/2412", "nolanmak/jarvis", "issues"),
