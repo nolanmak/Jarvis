@@ -185,6 +185,16 @@ async fn core_remaining(root: &Path) -> Option<u64> {
 const DEFAULT_MERGE_RESERVE: u64 = 400;
 const MERGE_RESERVE_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_MERGE_RESERVE";
 
+/// #2909: below this many remaining REST core requests the worker does not
+/// read main's CI at all; it yields the tick and leaves the rest to the
+/// merge path and to everything else on the login.
+pub(super) const DEFAULT_MAIN_CI_FLOOR: u64 = 500;
+const MAIN_CI_FLOOR_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_MAIN_CI_FLOOR";
+
+pub(super) fn main_ci_floor() -> u64 {
+    std::env::var(MAIN_CI_FLOOR_ENV).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAIN_CI_FLOOR)
+}
+
 fn merge_reserve() -> u64 {
     std::env::var(MERGE_RESERVE_ENV).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MERGE_RESERVE)
 }
