@@ -12,6 +12,12 @@ that are in this repository, written by a trusted author and idle for that
 long. It picks up at most 4 at a time, oldest number first. It never touches
 forks, untrusted authors, or the issue lane's own `agent-fix/issue-*` branches.
 
+The CI agent's PRs are never swept. A PR that carries the `ci-agent` label or
+sits on a `ci-agent/` head branch is not eligible, and a PR that closes an
+issue labelled `ci-agent` is neither picked up nor, if it was picked up
+earlier, worked any further: no label, comment, push, close or merge. If such
+a source issue cannot be read, the PR is left for a later run.
+
 A picked-up PR is labelled `autoship-manual`, which keeps the issue lanes off
 it, and gets a comment saying the sweep has it. From then on the sweep works
 that PR on every run until it is merged, closed or given up.

@@ -21,6 +21,11 @@
 //! and GitHub write itself, and GitHub's required checks are the test gate.
 //! After [`MAX_ROUNDS`] builder rounds without a merge the sweep says why on
 //! the PR and stops working it.
+//!
+//! The CI agent's PRs are never the sweep's. One that carries its label or
+//! sits on its `ci-agent/` head branch is not eligible, and one that closes
+//! one of its issues is neither picked up nor worked further: no label,
+//! comment, push, close or merge.
 use super::*;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
@@ -75,6 +80,8 @@ pub(super) struct Pr {
     pub merge_state: String,
     pub conflicting: bool,
     pub manual: bool,
+    /// URLs of the issues this PR closes.
+    pub sources: Vec<String>,
     pub checks: Checks,
     pub idle_days: i64,
 }
@@ -180,11 +187,16 @@ fn checks(row: &serde_json::Value) -> Checks {
 }
 
 /// Every open PR the sweep may touch: same repository (GitHub's own flag), a
-/// trusted author, and not one of the issue lane's own `agent-fix` branches.
+/// trusted author, not one of the issue lane's own `agent-fix` branches, and
+/// not the CI agent's by label or head branch.
 pub(super) fn eligible(raw: &str, now: DateTime<Utc>, allowlist: &[String]) -> Vec<Pr> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap_or_default();
     let mut prs: Vec<Pr> = rows.iter().filter_map(|row| {
         if row["isCrossRepository"].as_bool()? {
+            return None;
+        }
+        let routed = agent_claims::routed_away(row);
+        if routed == Some(agent_claims::RoutedAway::CiAgent) {
             return None;
         }
         let author = row.pointer("/author/login")?.as_str()?;
@@ -208,8 +220,9 @@ pub(super) fn eligible(raw: &str, now: DateTime<Utc>, allowlist: &[String]) -> V
             base_oid: text("baseRefOid"),
             merge_state: text("mergeStateStatus"),
             conflicting: row["mergeable"].as_str() == Some("CONFLICTING"),
-            manual: row["labels"].as_array().into_iter().flatten()
-                .any(|label| label["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(MANUAL_ENGINEERING_LABEL))),
+            manual: routed == Some(agent_claims::RoutedAway::Manual),
+            sources: row["closingIssuesReferences"].as_array().into_iter().flatten()
+                .filter_map(|source| source["url"].as_str().map(str::to_ascii_lowercase)).collect(),
             checks: checks(row),
             idle_days: (now - updated).num_days(),
         })
@@ -381,6 +394,20 @@ impl Sweep<'_> {
         } else {
             Base::Unlanded
         }
+    }
+
+    /// Does this PR close an issue of this repository that the CI agent owns?
+    /// A source that cannot be read is an error: the PR is then left untouched.
+    async fn closes_ci_agent_issue(&self, pr: &Pr) -> Result<bool> {
+        let prefix = format!("https://github.com/{}/issues/", self.repository).to_ascii_lowercase();
+        for number in pr.sources.iter().filter_map(|url| url.strip_prefix(&prefix)?.parse::<u64>().ok()) {
+            let raw = self.gh(&["api", &format!("repos/{}/issues/{number}", self.repository)]).await?;
+            let issue: serde_json::Value = serde_json::from_str(&raw).context("source issue malformed")?;
+            if agent_claims::routed_away(&issue) == Some(agent_claims::RoutedAway::CiAgent) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn diff(&self, pr: &Pr) -> Result<String> {
@@ -639,7 +666,7 @@ pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist:
     let mut sweep = Sweep { root, gh: gh.to_string(), repository: repository.to_string(), agent,
         scratch: scratch.to_path_buf(), dry_run, builds_left: MAX_BUILDS_PER_RUN };
     let raw = sweep.gh(&["pr", "list", "--state", "open", "--limit", "200", "--json",
-        "number,title,body,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isCrossRepository,author,labels,updatedAt,statusCheckRollup"]).await?;
+        "number,title,body,isDraft,headRefName,headRefOid,baseRefName,baseRefOid,mergeable,mergeStateStatus,isCrossRepository,author,labels,closingIssuesReferences,updatedAt,statusCheckRollup"]).await?;
     let all = eligible(&raw, now, allowlist);
     let mut state = State::load(state_path);
     let mut report = Report::default();
@@ -663,6 +690,11 @@ pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist:
             if only.is_none() && matches!(sweep.base_of(pr, &all).await, Base::ParentOpen(_) | Base::Unlanded) {
                 continue;
             }
+            match sweep.closes_ci_agent_issue(pr).await {
+                Ok(false) => {}
+                Ok(true) => { info!(pr = pr.number, "stale PR sweep: closes a CI agent issue; left to the CI agent"); continue; }
+                Err(error) => { warn!(pr = pr.number, "stale PR sweep: not picked up: {error:#}"); continue; }
+            }
             match sweep.pick_up(pr, &mut state, &mut report).await {
                 Ok(true) => info!(pr = pr.number, idle_days = pr.idle_days, "stale PR sweep: picked up"),
                 Ok(false) => {}
@@ -681,6 +713,18 @@ pub(super) async fn run_pass(root: &Path, gh: &str, repository: &str, allowlist:
             continue;
         }
         let Some(pr) = all.iter().find(|pr| pr.number == number) else { continue };
+        // A PR that came to close a CI agent issue after pick-up is dropped
+        // without a word; one whose source cannot be read waits.
+        match sweep.closes_ci_agent_issue(pr).await {
+            Ok(false) => {}
+            Ok(true) => {
+                info!(pr = number, "stale PR sweep: closes a CI agent issue; no longer worked");
+                state.prs.remove(&number);
+                if !dry_run { state.save(state_path)?; }
+                continue;
+            }
+            Err(error) => { warn!(pr = number, "stale PR sweep: {error:#}"); report.waiting.push(number); continue; }
+        }
         if let Err(error) = sweep.advance(pr, &all, &mut state, &mut report).await {
             warn!(pr = number, "stale PR sweep: {error:#}");
             report.waiting.push(number);
@@ -896,6 +940,47 @@ mod tests {
         assert_eq!(agent.calls.lock().unwrap().as_slice(), ["review:Pull request #1: t"]);
         let state = State::load(&dir.path().join("state.json"));
         assert!(state.prs.is_empty() && state.last_scan_ms.is_none(), "a merge forces a rescan for children: {state:?}");
+    }
+
+    #[test]
+    fn ci_agent_prs_are_not_eligible() {
+        let picked = prs(serde_json::json!([
+            with(row(1, OLD), "labels", serde_json::json!([{"name": "autoship-manual"}, {"name": "CI-Agent"}])),
+            with(row(2, OLD), "headRefName", "ci-agent/issue-7-1".into()),
+            with(row(3, OLD), "labels", serde_json::json!([{"name": "autoship-manual"}])),
+            row(4, OLD),
+        ]));
+        assert_eq!(picked.iter().map(|pr| (pr.number, pr.manual)).collect::<Vec<_>>(), vec![(3, true), (4, false)]);
+    }
+
+    /// Every PR here would be closed, retargeted or merged if it were not the
+    /// CI agent's: 5 is labelled, 6 sits on its branch and is fully on main,
+    /// 7 closes its issue 70, and 8 does too but was picked up earlier.
+    #[tokio::test]
+    async fn a_pass_leaves_ci_agent_prs_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let closes = |number: u64| with(row(number, OLD), "closingIssuesReferences", serde_json::json!([
+            {"number": 12, "url": "https://github.com/other/r/issues/12"},
+            {"number": 70, "url": "https://github.com/O/r/issues/70"}]));
+        let mut branch = with(row(6, OLD), "headRefName", "ci-agent/issue-9-2".into());
+        branch["headRefOid"] = "landed".into();
+        let gh = fake_gh(dir.path(), serde_json::json!([
+            with(row(5, OLD), "labels", serde_json::json!([{"name": "ci-agent"}])), branch, closes(7), closes(8)]));
+        let script = std::fs::read_to_string(&gh).unwrap().replace("api\\ *)",
+            "'api repos/o/r/issues/70') echo '{\"number\":70,\"labels\":[{\"name\":\"ci-agent\"}]}';;\n api\\ *)");
+        assert!(script.contains("issues/70"), "{script}");
+        std::fs::write(&gh, script).unwrap();
+        let mut state = State::default();
+        state.prs.insert(8, Tracked::default());
+        state.save(&dir.path().join("state.json")).unwrap();
+        let agent = agent("VERDICT: APPROVE | ok");
+        let report = pass(dir.path(), &gh, &agent).await;
+        assert_eq!(report, Report::default());
+        let calls = log(dir.path());
+        assert_eq!(calls.lines().filter(|call| !call.starts_with("pr list ")).collect::<Vec<_>>(),
+            vec!["api repos/o/r/issues/70"; 2], "only the source issue is read: {calls}");
+        assert!(agent.calls.lock().unwrap().is_empty());
+        assert!(State::load(&dir.path().join("state.json")).prs.is_empty(), "nothing is tracked");
     }
 
     #[tokio::test]

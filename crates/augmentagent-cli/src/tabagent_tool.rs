@@ -136,9 +136,22 @@ pub(crate) fn configure_with(
         return;
     };
     let mut env = json!({URL_ENV: base.as_str().trim_end_matches('/'), TOKEN_FILE_ENV: file});
-    if let (Some(channel), Some(route)) = (ctx.channel_id, crate::tabagent_handoff::route_path()) {
-        env[crate::tabagent_handoff::CHANNEL_ENV] = json!(channel.get().to_string());
-        env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+    if let Some(route) = crate::tabagent_handoff::route_path() {
+        match ctx.channel_id {
+            Some(channel) => {
+                env[crate::tabagent_handoff::CHANNEL_ENV] = json!(channel.get().to_string());
+                env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+            }
+            // A web turn: the link goes to its dashboard thread (#2876).
+            None => {
+                if let Some(thread) = crate::web_turn_runner::web_thread_scope()
+                    .and_then(|scope| scope.strip_prefix("web:").map(str::to_string))
+                {
+                    env[crate::tabagent_handoff::WEB_THREAD_ENV] = json!(thread);
+                    env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+                }
+            }
+        }
     }
     settings["mcpServers"]["tabagent"] = json!({
         "command": bin,
@@ -498,8 +511,9 @@ pub struct Server {
     deadline: Duration,
     captcha_deadline: Duration,
     handoff_deadline: Duration,
-    /// Where `auth_handoff` records this turn's channel for the webhook.
-    route: Option<(PathBuf, u64)>,
+    /// Where `auth_handoff` records this turn's channel or web thread for
+    /// the webhook.
+    route: Option<(PathBuf, crate::tabagent_handoff::Route)>,
     calls: AtomicUsize,
     killed: AtomicBool,
 }
@@ -542,8 +556,14 @@ impl Server {
 
     /// Record the turn's channel for [`crate::tabagent_handoff`] on each
     /// `auth_handoff`.
-    pub fn with_route(mut self, path: PathBuf, channel: u64) -> Self {
-        self.route = Some((path, channel));
+    pub fn with_route(self, path: PathBuf, channel: u64) -> Self {
+        self.with_handoff_route(path, crate::tabagent_handoff::Route::Discord(channel))
+    }
+
+    /// Record `route` (a Discord channel or a web thread) on each
+    /// `auth_handoff`.
+    pub fn with_handoff_route(mut self, path: PathBuf, route: crate::tabagent_handoff::Route) -> Self {
+        self.route = Some((path, route));
         self
     }
 
@@ -670,9 +690,9 @@ impl Server {
             Err(text) => return fail(text),
         };
         if name == "auth_handoff" {
-            if let Some((path, channel)) = &self.route {
+            if let Some((path, route)) = &self.route {
                 // Best effort: without it the link goes to the default channel.
-                let _ = crate::tabagent_handoff::write_route(path, *channel);
+                let _ = crate::tabagent_handoff::record_route(path, route);
             }
         }
         match self.post(name, &body).await {
@@ -744,10 +764,15 @@ pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
         session.to_string(),
         served_tools(tools),
     );
-    let channel = lookup(crate::tabagent_handoff::CHANNEL_ENV).and_then(|c| c.parse::<u64>().ok());
+    let channel = lookup(crate::tabagent_handoff::CHANNEL_ENV)
+        .and_then(|c| c.parse::<u64>().ok())
+        .map(crate::tabagent_handoff::Route::Discord);
+    let web = lookup(crate::tabagent_handoff::WEB_THREAD_ENV)
+        .filter(|thread| !thread.is_empty())
+        .map(crate::tabagent_handoff::Route::Web);
     let route = lookup(crate::tabagent_handoff::ROUTE_ENV).map(PathBuf::from).filter(|p| p.is_absolute());
-    if let (Some(channel), Some(route)) = (channel, route) {
-        server = server.with_route(route, channel);
+    if let (Some(target), Some(route)) = (channel.or(web), route) {
+        server = server.with_handoff_route(route, target);
     }
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();

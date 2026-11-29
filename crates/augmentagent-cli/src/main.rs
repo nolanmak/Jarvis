@@ -4145,7 +4145,7 @@ async fn main() -> Result<()> {
 
             // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
             if !dry_run {
-                if let Some(webhook) = tabagent_handoff::start(shutdown.clone()).await {
+                if let Some(webhook) = tabagent_handoff::start(shutdown.clone(), Arc::clone(&store)).await {
                     tasks.push(webhook);
                 }
             }
@@ -14970,12 +14970,16 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        // A redraft takes seconds; the card may have been approved, skipped
+        // or superseded by a newer compose meanwhile. Only a still-pending
+        // card takes the new text — never resurrect a resolved one.
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist revision: {error}"),
+            },
+        }
         tracing::info!(action_id, platform = %action.email.platform, "revise: new draft persisted");
         ApprovalActionOutcome::Revised {
             email: action.email,
@@ -15236,12 +15240,13 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist GitHub revision: {error}"),
+            },
+        }
         let _ = self.store.reset_nudge_schedule(action_id);
         tracing::info!(action_id, "github revise: new draft persisted");
         ApprovalActionOutcome::Revised {
