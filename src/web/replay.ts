@@ -132,11 +132,29 @@ export function listRecordings(runId: string, settled = false): Promise<Recordin
   return value;
 }
 
+// Each `aws` is a full CLI process; a strip of thumbnails must not start dozens at once.
+const MAX_AWS = 4;
+let awsRunning = 0;
+const awsQueue: Array<() => void> = [];
+
+async function limitedAws(args: string[]): Promise<string> {
+  // A finishing call hands its slot straight to the next waiter.
+  if (awsRunning >= MAX_AWS) await new Promise<void>((resolve) => awsQueue.push(resolve));
+  else awsRunning++;
+  try {
+    return await run("aws", args, "AWS CLI");
+  } finally {
+    const next = awsQueue.shift();
+    if (next) next();
+    else awsRunning--;
+  }
+}
+
 async function presign(uri: string): Promise<string> {
   const now = Date.now();
   const hit = presigned.get(uri);
   if (hit && now - hit.at < PRESIGN_REUSE_MS) return hit.url;
-  const out = await run("aws", ["s3", "presign", uri, "--expires-in", String(PRESIGN_EXPIRES_S), ...awsArgs()], "AWS CLI");
+  const out = await limitedAws(["s3", "presign", uri, "--expires-in", String(PRESIGN_EXPIRES_S), ...awsArgs()]);
   const url = out.trim();
   // https, or plain http to a loopback endpoint (a local S3-compatible store).
   if (!/^(https:\/\/|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/)\S+$/.test(url)) throw new ReplayError("AWS CLI returned something other than a presigned URL");

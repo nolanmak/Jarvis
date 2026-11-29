@@ -304,6 +304,27 @@ test("a recording not uploaded yet is read from TabAgent's recordings folder onl
   assert.match(refused, /Could not load this recording: recording is outside TabAgent&#39;s recordings folder\./);
 });
 
+test("at most four aws processes run at once", async (t) => {
+  const { base, dir } = await setup(t);
+  const spans = path.join(dir, "spans.log");
+  fs.writeFileSync(
+    path.join(dir, "bin", "aws"),
+    `#!/usr/bin/env node\nconst fs = require("fs");\nfs.appendFileSync(${JSON.stringify(spans)}, "+" + Date.now() + "\\n");\n` +
+      `setTimeout(() => { fs.appendFileSync(${JSON.stringify(spans)}, "-" + Date.now() + "\\n"); process.stdout.write("http://127.0.0.1:1/x?${SECRET}\\n"); }, 150);\n`,
+  );
+  fs.chmodSync(path.join(dir, "bin", "aws"), 0o755);
+  const frames = Array.from({ length: 9 }, (_, i) => `/web/turns/${TURN}/replay/${REC}/frames/00000${i + 1}.jpg`);
+  await Promise.all(frames.map((f) => get(base, f)));
+  const events = fs.readFileSync(spans, "utf8").trim().split("\n").map((l) => [Number(l.slice(1)), l[0] === "+" ? 1 : -1]);
+  events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let running = 0;
+  let peak = 0;
+  for (const [, d] of events) peak = Math.max(peak, (running += d));
+  assert.equal(events.filter(([, d]) => d === 1).length, 9);
+  assert.ok(peak <= 4, `peak ${peak}`);
+  assert.ok(peak >= 2, "presigns still run in parallel");
+});
+
 // --- log slot and vendored player ---
 
 test("finished turns get a lazy, preserved replay slot; running turns none", async () => {
