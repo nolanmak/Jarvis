@@ -307,6 +307,57 @@ async fn web_resend_after_restart_succeeds() {
     assert_eq!(provider.calls().len(), 1);
 }
 
+/// #2858: "use codex for this thread" on the web. The model-switch tool
+/// persists the choice under the thread's tool scope, and the thread's next
+/// turn is served by codex.
+#[tokio::test]
+async fn web_model_switch_routes_the_next_turn_to_the_chosen_profile() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_model_switch_routes_the_next_turn_to_the_chosen_profile",
+        "WEB_TURN_MODEL_SWITCH_ROOT",
+    ) else {
+        return;
+    };
+    let selection = root.join("model-selection.json");
+    std::env::set_var("AUGMENTAGENT_MODEL_SELECTION_CONFIG", &selection);
+    let claude = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let codex = Arc::new(RecordingNativeProvider::new(ProviderKind::Codex));
+    let mut handler = querier(&root, &claude);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, Arc::clone(&codex) as Arc<dyn Reasoner>),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(root.join("cooldowns.json")),
+    ));
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    let scope = in_web_turn(&thread, async {
+        crate::web_turn_runner::web_thread_scope()
+    })
+    .await
+    .unwrap();
+    let reply = augmentagent_channel_core::model_selection::run_command(
+        &augmentagent_channel_core::model_selection::SelectionStore::new(&selection),
+        &scope,
+        "model set codex",
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(reply.contains("set to codex"), "{reply}");
+
+    runner.submit(&thread, "after-switch", "hello").unwrap();
+    let done = terminal(&store, "after-switch").await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+    assert_eq!(codex.calls().len(), 1, "the turn after the switch runs on codex");
+    assert!(claude.calls().is_empty(), "claude served a codex-selected thread");
+}
+
 #[tokio::test]
 async fn web_cancel_while_queued_never_runs_the_turn() {
     let Some(root) = isolated(

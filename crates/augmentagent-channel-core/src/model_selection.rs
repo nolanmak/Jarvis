@@ -387,6 +387,34 @@ mod tests {
         assert_eq!(store.selected(Some(slack)).unwrap(), None);
     }
 
+    /// #2858 — a Jarvis Dashboard thread is keyed `web:<thread uuid>` (the
+    /// web turn runner's tool scope); the model-switch tool must be able to
+    /// persist a choice for it, beside Discord channel IDs.
+    #[test]
+    fn web_thread_keys_persist_beside_discord_channel_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SelectionStore::new(temp.path().join("selection.json"));
+        let web = "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11";
+        store.set(Some(web), Some(ProviderKind::Codex)).unwrap();
+        store.set(Some("123"), Some(ProviderKind::Claude)).unwrap();
+        assert_eq!(store.describe(web).unwrap(), (Some(ProviderKind::Codex), "conversation"));
+        assert_eq!(store.selected(Some("123")).unwrap(), Some(ProviderKind::Claude));
+        assert!(run_command(&store, web, "/model set claude", |_| Ok(())).unwrap().contains("set to claude"));
+        assert_eq!(store.selected(Some(web)).unwrap(), Some(ProviderKind::Claude));
+        for bad in [
+            "web:",
+            "web:not-a-uuid",
+            "web:../../etc/passwd",
+            "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11/x",
+            "web:01A224CC-5B7E-4C1D-9F3A-2B8E6D4C0A11 ",
+            "WEB:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11",
+        ] {
+            assert!(store.set(Some(bad), Some(ProviderKind::Codex)).is_err(), "{bad:?}");
+        }
+        store.set(Some(web), None).unwrap();
+        assert_eq!(store.selected(Some(web)).unwrap(), None);
+    }
+
     #[tokio::test]
     async fn a_surface_turn_carries_its_conversation_selection_to_the_legacy_route() {
         assert_eq!(conversation_selection(), None);
