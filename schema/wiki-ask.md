@@ -934,6 +934,41 @@ session dir, so **Read the printed path**. Same 25 MB cap, same per-fetch
 retrieval cost, same rule: fetch only what the answer needs. A line without an
 `s3://` part has no uploaded copy; say so rather than guessing.
 
+## Keeping images in the knowledge base (#2915)
+
+When the owner asks to store an image in the knowledge base (for example "keep
+my license photos in the KB"), keep the file itself, not only a transcription.
+Run this once for each image the owner asked to keep:
+
+```
+augmentagent wiki attach <image-path> <page-key>
+```
+
+`<image-path>` is the image as you received it (for example a fetched
+attachment's printed path). `<page-key>` is the page's file stem, lowercase
+letters, digits and dashes only: `drivers-license` for `about/drivers-license.md`.
+The command copies the image to `assets/<page-key>/` and prints a Markdown link
+such as `[front.jpg](../assets/drivers-license/front.jpg)`, relative to a page
+one folder deep (`about/`, `people/`, `projects/`). A repeated name gets `-2`,
+`-3` and never overwrites. Only png, jpg, jpeg, gif, webp and heic up to 15 MB
+are accepted; a refusal is the answer, so tell the owner the file was not kept.
+
+Then add a `## Files` section to the page (or extend the existing one) with one
+bullet per image, using the printed link:
+
+```
+## Files
+
+- <short description>: [<file>](<link>)
+```
+
+For example `- Driver's license, front: [front.jpg](../assets/drivers-license/front.jpg)`.
+
+- Never write image bytes, base64 or temp paths into Markdown. Link only to the
+  copy under `assets/`.
+- Never attach an image the owner did not ask to keep. Images shared only to
+  answer a question are read and transcribed, not stored.
+
 ## Personal finance
 
 Use `augmentagent finance status`, `augmentagent finance transactions --start YYYY-MM-DD --end YYYY-MM-DD [--account ID]`, and `augmentagent finance summary --start YYYY-MM-DD --end YYYY-MM-DD [--account ID]` for local bank records and exact totals. These three finance subcommands are allowed Bash commands, with or without arguments. They read local records and do not require bank credentials. Do not attempt connect, complete, sync, export, or statements commands from the model session.

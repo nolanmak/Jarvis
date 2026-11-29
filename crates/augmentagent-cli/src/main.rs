@@ -165,6 +165,7 @@ mod gmail_attach;
 mod google_cmd;
 mod gdrive_query;
 mod repo_docs;
+mod wiki_attach;
 mod finance;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -3192,6 +3193,19 @@ enum WikiOp {
         #[arg(long)]
         no_pull: bool,
     },
+    /// Keep an owner-requested image as a file in the wiki (#2915).
+    ///
+    /// Copies the image into `<wiki>/assets/<page-key>/` (mode 0600, never
+    /// overwriting: a name collision gets `-2`, `-3`, ...) and prints the
+    /// Markdown link for a page one folder deep, e.g. `about/`. Accepts png,
+    /// jpg, jpeg, gif, webp and heic up to 15 MB. The wiki is `--wiki-dir`,
+    /// else `WIKI_ROOT`.
+    Attach {
+        /// The image file to copy.
+        image: PathBuf,
+        /// Asset folder name, `[a-z0-9-]+` (usually the page's file stem).
+        page_key: String,
+    },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// catalog of every page under people/, threads/, projects/ —
     /// generated, never hand-kept.
@@ -3399,6 +3413,11 @@ async fn main() -> Result<()> {
     }
     if let Cmd::RepoDocs { ref op } = cli.cmd {
         return repo_docs::run(op, cli.wiki_dir.as_deref()).await;
+    }
+    if let Cmd::Wiki { op: WikiOp::Attach { ref image, ref page_key } } = cli.cmd {
+        let root = wiki_attach::resolve_wiki_root(cli.wiki_dir.as_deref())?;
+        println!("{}", wiki_attach::attach(&root, image, page_key)?);
+        return Ok(());
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
@@ -4943,6 +4962,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
+            WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
             since,
