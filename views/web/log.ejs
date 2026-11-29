@@ -41,6 +41,11 @@
     </div>
   </div>
   <% } %>
+  <% if (!r.cancellable) {
+       const endedAt = r.answerAt ?? (r.turn && r.turn.finished_at);
+       const settled = endedAt && Date.now() - endedAt > 120000 ? '?settled=1' : ''; %>
+  <div id="replay-<%= r.turnId %>" class="j-replay-slot" hx-preserve hx-get="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay<%= settled %>" hx-trigger="intersect once" hx-swap="outerHTML"></div>
+  <% } %>
 <% }) %>
 </div>
 <% if (locals.thread && !locals.inPage) { %><%- include("thread-header", { thread, missing: false, oob: true }) %><% } %>

@@ -1,6 +1,7 @@
 // Jarvis Dashboard browser glue (spec D9, D12, §5.4). Everything else is
 // server-rendered HTML driven by htmx attributes. This file only handles
-// shortcuts, pane switching, turn_id minting, SSE filtering and reloads.
+// shortcuts, pane switching, turn_id minting, SSE filtering, reloads and
+// mounting the browser replay player.
 (function () {
   "use strict";
   var body = document.body;
@@ -177,6 +178,48 @@
     if (e.detail.target.id === "log" && stick) scrollToEnd();
   });
 
+  // Browser replay (#2845). A log refresh keeps only settled replay slots
+  // (data-final; the slots in log.ejs are hx-preserve), so an open player
+  // survives and the other slots load again.
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log") return;
+    document.querySelectorAll(".j-replay-slot:not([data-final])").forEach(function (s) { s.removeAttribute("id"); });
+  });
+  // The player mounts when a replay is first opened.
+  function mountReplay(d) {
+    if (d.replayPlayer) return d.replayPlayer;
+    var el = d.querySelector("[data-replay-player]");
+    var data = null;
+    try { data = JSON.parse(d.dataset.replay || "null"); } catch (err) {}
+    if (!el || !data || !window.TabAgentReplay) {
+      if (el) el.textContent = "The replay player is not available.";
+      return (d.replayPlayer = Promise.resolve(null));
+    }
+    var base = d.dataset.replayBase;
+    d.replayPlayer = window.TabAgentReplay.mount(el, {
+      manifest: data.manifest,
+      steps: data.steps,
+      frameUrl: function (name) { return base + name.slice("frames/".length); },
+    }).catch(function () { return null; });
+    return d.replayPlayer;
+  }
+  document.addEventListener("toggle", function (e) {
+    var d = e.target;
+    if (d.classList && d.classList.contains("j-replay") && d.open) mountReplay(d);
+  }, true);
+  function seekReplay(el) {
+    var d = el.closest("details.j-replay");
+    var index = Number(el.dataset.index);
+    d.open = true;
+    mountReplay(d).then(function (player) {
+      if (!player) return;
+      player.pause();
+      player.seek(index);
+      var view = d.querySelector("[data-replay-player]");
+      if (view.scrollIntoView) view.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }
+
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
     if (composer && e.detail.elt === composer) {
@@ -349,6 +392,7 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
+      case "replay-seek": return seekReplay(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;
