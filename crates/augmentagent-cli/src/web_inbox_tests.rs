@@ -97,7 +97,11 @@ impl ApprovalBroker for Surfaces {
         self.calls.lock().unwrap().push("trust".into());
         Ok(())
     }
-    async fn refresh_owner_alert(&self, url: &str, alert: &OwnerAlert) -> Result<(), ApprovalError> {
+    async fn refresh_owner_alert(
+        &self,
+        url: &str,
+        alert: &OwnerAlert,
+    ) -> Result<(), ApprovalError> {
         self.refreshed
             .lock()
             .unwrap()
@@ -182,17 +186,29 @@ async fn each_broker_notice_writes_exactly_one_row_and_still_reaches_the_surface
     let surfaces = Arc::new(Surfaces::default());
     let broker = InboxBroker::new(surfaces.clone(), Arc::clone(&store));
 
-    broker.post_flag_notice(&email(), "Asked for the numbers by Friday").await.unwrap();
+    broker
+        .post_flag_notice(&email(), "Asked for the numbers by Friday")
+        .await
+        .unwrap();
     assert_eq!(rows(&store), 1);
-    broker.post_digest("Drive digest", "3 files changed").await.unwrap();
+    broker
+        .post_digest("Drive digest", "3 files changed")
+        .await
+        .unwrap();
     assert_eq!(rows(&store), 2);
-    broker.post_trust_notice(&TrustNotice {
-        newly_pending: vec![("sam-rivera".into(), "0123456789abcdef".into())],
-        alerts: Vec::new(),
-    }).await.unwrap();
+    broker
+        .post_trust_notice(&TrustNotice {
+            newly_pending: vec![("sam-rivera".into(), "0123456789abcdef".into())],
+            alerts: Vec::new(),
+        })
+        .await
+        .unwrap();
     assert_eq!(rows(&store), 3);
     // Approval cards have their own pane; they are not inbox rows.
-    broker.post_approval("act-1", &email(), "draft").await.unwrap();
+    broker
+        .post_approval("act-1", &email(), "draft")
+        .await
+        .unwrap();
     assert_eq!(rows(&store), 3);
     assert_eq!(surfaces.calls(), ["flag", "digest", "trust", "approval"]);
 
@@ -201,10 +217,19 @@ async fn each_broker_notice_writes_exactly_one_row_and_still_reaches_the_surface
     assert!(flag.title.contains("Quarterly numbers"), "{}", flag.title);
     assert!(flag.body.contains("Asked for the numbers by Friday"));
     let digest = page.iter().find(|n| n.kind == "digest").unwrap();
-    assert_eq!((digest.title.as_str(), digest.body.as_str()), ("Drive digest", "3 files changed"));
+    assert_eq!(
+        (digest.title.as_str(), digest.body.as_str()),
+        ("Drive digest", "3 files changed")
+    );
     let trust = page.iter().find(|n| n.kind == "trust").unwrap();
-    assert_eq!(trust.actions, [WebNotificationAction::new(
-        "confirm:sam-rivera", "Confirm sam-rivera", "au:confirm:sam-rivera@0123456789abcdef")]);
+    assert_eq!(
+        trust.actions,
+        [WebNotificationAction::new(
+            "confirm:sam-rivera",
+            "Confirm sam-rivera",
+            "au:confirm:sam-rivera@0123456789abcdef"
+        )]
+    );
 }
 
 #[tokio::test]
@@ -216,7 +241,9 @@ async fn an_owner_alert_is_one_row_with_its_controls_even_when_it_escalates_agai
 
     assert_eq!(broker.post_owner_alert(&alert).await.unwrap(), URL);
     let id = store.web_notifications(10, 0).unwrap()[0].id;
-    store.web_notifications_mark_read(Some(&[id]), T0 + 1).unwrap();
+    store
+        .web_notifications_mark_read(Some(&[id]), T0 + 1)
+        .unwrap();
     broker.post_owner_alert(&alert).await.unwrap();
     assert_eq!(rows(&store), 1);
     let row = store.web_notification(id).unwrap().unwrap();
@@ -225,8 +252,19 @@ async fn an_owner_alert_is_one_row_with_its_controls_even_when_it_escalates_agai
     assert_eq!(row.link.as_deref(), Some(URL));
     assert!(row.title.contains("Review the meeting brief"));
     assert!(row.body.contains("Test Sender"));
-    let verbs: Vec<_> = row.actions.iter().map(|a| (a.verb.as_str(), a.control.as_str())).collect();
-    assert_eq!(verbs, [("ack", "oa:ack:alert-1"), ("snooze", "oa:snooze:alert-1"), ("resolve", "oa:resolve:alert-1")]);
+    let verbs: Vec<_> = row
+        .actions
+        .iter()
+        .map(|a| (a.verb.as_str(), a.control.as_str()))
+        .collect();
+    assert_eq!(
+        verbs,
+        [
+            ("ack", "oa:ack:alert-1"),
+            ("snooze", "oa:snooze:alert-1"),
+            ("resolve", "oa:resolve:alert-1")
+        ]
+    );
 }
 
 #[tokio::test]
@@ -235,12 +273,18 @@ async fn autonomy_notices_carry_undo_only_while_reversible() {
     let surfaces = Arc::new(Surfaces::default());
     let broker = InboxBroker::new(surfaces.clone(), Arc::clone(&store));
     assert!(broker.can_post_autonomy_notice());
-    assert_eq!(broker.post_autonomy_notice(&notice(7, true)).await.unwrap(), "42");
+    assert_eq!(
+        broker.post_autonomy_notice(&notice(7, true)).await.unwrap(),
+        "42"
+    );
     let row = &store.web_notifications(10, 0).unwrap()[0];
     assert_eq!(row.kind, "autonomy");
     let verbs: Vec<_> = row.actions.iter().map(|a| a.control.as_str()).collect();
     assert_eq!(verbs, ["au:undo:7", "au:pause:sam-rivera", "au:pauseall:-"]);
-    let verbs: Vec<_> = autonomy_actions(&notice(8, false)).into_iter().map(|a| a.verb).collect();
+    let verbs: Vec<_> = autonomy_actions(&notice(8, false))
+        .into_iter()
+        .map(|a| a.verb)
+        .collect();
     assert_eq!(verbs, ["pause", "pauseall"]);
 }
 
@@ -260,23 +304,36 @@ impl NotificationSink for Posted {
 #[tokio::test]
 async fn one_routed_notify_call_writes_exactly_one_row() {
     let (_d, store) = store();
-    let map: BTreeMap<String, String> =
-        [("AUGMENTAGENT_NOTIFY_SURFACES".to_string(), "discord".to_string())].into();
+    let map: BTreeMap<String, String> = [(
+        "AUGMENTAGENT_NOTIFY_SURFACES".to_string(),
+        "discord".to_string(),
+    )]
+    .into();
     let (routes, errors) = Routes::from_lookup(|k| map.get(k).cloned());
     assert!(errors.is_empty());
     let discord = Arc::new(Posted(Mutex::new(0)));
     let router = NotifyRouter::new(routes)
-        .with_discord(DiscordTarget::Channel, discord.clone() as Arc<dyn NotificationSink>)
+        .with_discord(
+            DiscordTarget::Channel,
+            discord.clone() as Arc<dyn NotificationSink>,
+        )
         .with_inbox(Arc::clone(&store));
 
-    router.deliver(Notice::new("email_digest", "Five new emails"), None).await;
+    router
+        .deliver(Notice::new("email_digest", "Five new emails"), None)
+        .await;
     assert_eq!(rows(&store), 1);
     assert_eq!(*discord.0.lock().unwrap(), 1);
     // The same notice again (a producer run twice) stays one row.
-    router.deliver(Notice::new("email_digest", "Five new emails"), None).await;
+    router
+        .deliver(Notice::new("email_digest", "Five new emails"), None)
+        .await;
     assert_eq!(rows(&store), 1);
     let row = &store.web_notifications(10, 0).unwrap()[0];
-    assert_eq!((row.kind.as_str(), row.body.as_str()), ("digest", "Five new emails"));
+    assert_eq!(
+        (row.kind.as_str(), row.body.as_str()),
+        ("digest", "Five new emails")
+    );
 }
 
 #[test]
@@ -289,7 +346,10 @@ fn autoship_progress_updates_one_row_in_place() {
     let page = store.web_notifications(10, 0).unwrap();
     let wf1 = page.iter().find(|n| n.body.contains("#13")).unwrap();
     assert_eq!(wf1.kind, "autoship");
-    assert_eq!(wf1.body, "Opened PR #13", "the delivery marker is not shown");
+    assert_eq!(
+        wf1.body, "Opened PR #13",
+        "the delivery marker is not shown"
+    );
     assert_eq!(wf1.created_at, T0);
 }
 
@@ -298,7 +358,10 @@ fn autoship_progress_updates_one_row_in_place() {
 async fn alert_row(store: &Arc<Store>, id: &str) -> (Arc<Surfaces>, i64) {
     let surfaces = Arc::new(Surfaces::default());
     let broker = InboxBroker::new(surfaces.clone(), Arc::clone(store));
-    broker.post_owner_alert(&new_alert(store, id)).await.unwrap();
+    broker
+        .post_owner_alert(&new_alert(store, id))
+        .await
+        .unwrap();
     let row = store.web_notifications(10, 0).unwrap()[0].id;
     (surfaces, row)
 }
@@ -307,24 +370,54 @@ async fn alert_row(store: &Arc<Store>, id: &str) -> (Arc<Surfaces>, i64) {
 async fn act_ack_runs_the_owner_alert_control_as_web_and_refreshes_the_discord_card() {
     let (_d, store) = store();
     let (surfaces, row) = alert_row(&store, "alert-ack").await;
-    let out = act(&store, Some(surfaces.as_ref()), row, "ack", T0 + 1_000).await.unwrap();
-    assert!(out["summary"].as_str().unwrap().contains("Marked as seen"), "{out}");
+    let out = act(&store, Some(surfaces.as_ref()), row, "ack", T0 + 1_000)
+        .await
+        .unwrap();
+    assert!(
+        out["summary"].as_str().unwrap().contains("Marked as seen"),
+        "{out}"
+    );
     assert_eq!(out["notification"]["acted_verb"], "ack");
-    assert_eq!(store.owner_alert("alert-ack").unwrap().unwrap().state, AlertState::Acknowledged);
-    assert_eq!(*surfaces.refreshed.lock().unwrap(), [(URL.to_string(), AlertState::Acknowledged)]);
+    assert_eq!(
+        store.owner_alert("alert-ack").unwrap().unwrap().state,
+        AlertState::Acknowledged
+    );
+    assert_eq!(
+        *surfaces.refreshed.lock().unwrap(),
+        [(URL.to_string(), AlertState::Acknowledged)]
+    );
     let surface: String = store
-        .with_conn(|c| c.query_row(
-            "SELECT surface FROM approval_history WHERE action_id='alert-ack'", [], |r| r.get(0)))
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT surface FROM approval_history WHERE action_id='alert-ack'",
+                [],
+                |r| r.get(0),
+            )
+        })
         .unwrap();
     assert_eq!(surface, "web");
     let acted = store.web_notification(row).unwrap().unwrap();
-    assert_eq!((acted.acted_verb.as_deref(), acted.read_at), (Some("ack"), Some(T0 + 1_000)));
+    assert_eq!(
+        (acted.acted_verb.as_deref(), acted.read_at),
+        (Some("ack"), Some(T0 + 1_000))
+    );
 
     // Resolve, then a second resolve answers from the real handler.
-    act(&store, Some(surfaces.as_ref()), row, "resolve", T0 + 2_000).await.unwrap();
-    assert_eq!(store.owner_alert("alert-ack").unwrap().unwrap().state, AlertState::Resolved);
+    act(&store, Some(surfaces.as_ref()), row, "resolve", T0 + 2_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.owner_alert("alert-ack").unwrap().unwrap().state,
+        AlertState::Resolved
+    );
     let again = act(&store, None, row, "resolve", T0 + 3_000).await.unwrap();
-    assert!(again["summary"].as_str().unwrap().contains("Already resolved"), "{again}");
+    assert!(
+        again["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Already resolved"),
+        "{again}"
+    );
 }
 
 #[tokio::test]
@@ -334,7 +427,11 @@ async fn act_snooze_uses_the_given_clock() {
     let now = T0 + 60_000;
     act(&store, None, row, "snooze", now).await.unwrap();
     assert_eq!(
-        store.owner_alert("alert-snooze").unwrap().unwrap().snoozed_until_ms,
+        store
+            .owner_alert("alert-snooze")
+            .unwrap()
+            .unwrap()
+            .snoozed_until_ms,
         Some(now + 600_000)
     );
 }
@@ -343,16 +440,36 @@ async fn act_snooze_uses_the_given_clock() {
 async fn act_refuses_unknown_rows_and_verbs() {
     let (_d, store) = store();
     let (_surfaces, row) = alert_row(&store, "alert-bad").await;
-    assert_eq!(act(&store, None, 9_999, "ack", T0).await.unwrap_err().code, "notification_not_found");
-    assert_eq!(act(&store, None, row, "undo", T0).await.unwrap_err().code, "bad_request");
+    assert_eq!(
+        act(&store, None, 9_999, "ack", T0).await.unwrap_err().code,
+        "notification_not_found"
+    );
+    assert_eq!(
+        act(&store, None, row, "undo", T0).await.unwrap_err().code,
+        "bad_request"
+    );
     let plain = store
-        .web_notify(&NewWebNotification {
-            key: None, kind: "digest", title: "Digest", body: "b",
-            actions: Vec::new(), link: None, reopen: false,
-        }, T0)
+        .web_notify(
+            &NewWebNotification {
+                key: None,
+                kind: "digest",
+                title: "Digest",
+                body: "b",
+                actions: Vec::new(),
+                link: None,
+                reopen: false,
+            },
+            T0,
+        )
         .unwrap();
-    assert_eq!(act(&store, None, plain, "ack", T0).await.unwrap_err().code, "bad_request");
-    assert_eq!(store.owner_alert("alert-bad").unwrap().unwrap().state, AlertState::Open);
+    assert_eq!(
+        act(&store, None, plain, "ack", T0).await.unwrap_err().code,
+        "bad_request"
+    );
+    assert_eq!(
+        store.owner_alert("alert-bad").unwrap().unwrap().state,
+        AlertState::Open
+    );
 }
 
 #[tokio::test]
@@ -366,18 +483,30 @@ async fn act_pauseall_runs_the_installed_autonomy_controls() {
         },
     ));
     let broker = InboxBroker::new(Arc::new(Surfaces::default()), Arc::clone(&store));
-    broker.post_autonomy_notice(&notice(3, false)).await.unwrap();
+    broker
+        .post_autonomy_notice(&notice(3, false))
+        .await
+        .unwrap();
     let row = store.web_notifications(10, 0).unwrap()[0].id;
     assert!(!store.autonomy_global_pause().unwrap());
     let out = act(&store, None, row, "pauseall", T0).await.unwrap();
-    assert!(out["summary"].as_str().unwrap().contains("Paused all autonomy"), "{out}");
+    assert!(
+        out["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Paused all autonomy"),
+        "{out}"
+    );
     assert!(store.autonomy_global_pause().unwrap());
 }
 
 // -- Socket ops ---------------------------------------------------------------
 
 async fn op(store: &Store, op: &str, args: Value) -> Result<Value, String> {
-    dispatch(store, op, &args).await.expect("a notifications op").map_err(|e| e.code.to_string())
+    dispatch(store, op, &args)
+        .await
+        .expect("a notifications op")
+        .map_err(|e| e.code.to_string())
 }
 
 #[tokio::test]
@@ -388,26 +517,66 @@ async fn list_and_mark_read_ops() {
     broker.post_digest("Two", "2").await.unwrap();
     broker.post_digest("Three", "3").await.unwrap();
 
-    assert!(dispatch(&store, "thread.create", &json!({})).await.is_none());
-    let page = op(&store, "notifications.list", json!({"limit": 2})).await.unwrap();
+    assert!(dispatch(&store, "thread.create", &json!({}))
+        .await
+        .is_none());
+    let page = op(&store, "notifications.list", json!({"limit": 2}))
+        .await
+        .unwrap();
     assert_eq!(page["unread"], 3);
     let items = page["notifications"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["title"], "Three");
     assert_eq!(items[0]["read_at"], Value::Null);
     assert_eq!(page["next_offset"], 2);
-    let rest = op(&store, "notifications.list", json!({"limit": 2, "offset": 2})).await.unwrap();
+    let rest = op(
+        &store,
+        "notifications.list",
+        json!({"limit": 2, "offset": 2}),
+    )
+    .await
+    .unwrap();
     assert_eq!(rest["notifications"].as_array().unwrap().len(), 1);
     assert_eq!(rest["next_offset"], Value::Null);
 
     let id = items[0]["id"].as_i64().unwrap();
-    let marked = op(&store, "notifications.mark_read", json!({"ids": [id]})).await.unwrap();
-    assert_eq!((marked["marked"].clone(), marked["unread"].clone()), (json!(1), json!(2)));
-    let all = op(&store, "notifications.mark_read", json!({"all": true})).await.unwrap();
-    assert_eq!((all["marked"].clone(), all["unread"].clone()), (json!(2), json!(0)));
+    let marked = op(&store, "notifications.mark_read", json!({"ids": [id]}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (marked["marked"].clone(), marked["unread"].clone()),
+        (json!(1), json!(2))
+    );
+    let all = op(&store, "notifications.mark_read", json!({"all": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        (all["marked"].clone(), all["unread"].clone()),
+        (json!(2), json!(0))
+    );
 
-    assert_eq!(op(&store, "notifications.mark_read", json!({})).await.unwrap_err(), "bad_request");
-    assert_eq!(op(&store, "notifications.list", json!({"limit": "x"})).await.unwrap_err(), "bad_request");
-    assert_eq!(op(&store, "notifications.act", json!({"id": 1})).await.unwrap_err(), "bad_request");
-    assert_eq!(op(&store, "notifications.nope", json!({})).await.unwrap_err(), "bad_request");
+    assert_eq!(
+        op(&store, "notifications.mark_read", json!({}))
+            .await
+            .unwrap_err(),
+        "bad_request"
+    );
+    assert_eq!(
+        op(&store, "notifications.list", json!({"limit": "x"}))
+            .await
+            .unwrap_err(),
+        "bad_request"
+    );
+    assert_eq!(
+        op(&store, "notifications.act", json!({"id": 1}))
+            .await
+            .unwrap_err(),
+        "bad_request"
+    );
+    assert_eq!(
+        op(&store, "notifications.nope", json!({}))
+            .await
+            .unwrap_err(),
+        "bad_request"
+    );
 }

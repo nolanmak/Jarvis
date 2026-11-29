@@ -30,6 +30,7 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_inbox;
 mod web_surface;
 mod web_surface_transport;
 mod web_turn_runner;
@@ -12054,7 +12055,14 @@ impl QueryHandler for WikiQuerier {
     fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {autoship_discord_command::ack_uncertain(&autoship_workflow::default_path(),bot,owner)}
     fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {autoship_discord_command::progress_uncertain(&autoship_workflow::default_path(),bot,owner)}
     fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {autoship_discord_command::progress_pending(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&autoship_workflow::default_path(),delivery)}
+    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
+        let reply=autoship_discord_command::progress_claim(&autoship_workflow::default_path(),delivery)?;
+        // #2873 — the dashboard inbox shows the same progress, one row per workflow.
+        if let (Some(store),Some(reply))=(&self.conversation_store,&reply) {
+            web_inbox::record_autoship_progress(store,&delivery.workflow,&reply.content,chrono::Utc::now().timestamp_millis());
+        }
+        Ok(reply)
+    }
     fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&autoship_workflow::default_path(),delivery,message)}
     fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&autoship_workflow::default_path(),delivery,retry_after_ms)}
     fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&autoship_workflow::default_path(),delivery)}
@@ -17035,6 +17043,11 @@ async fn build_approval_surfaces(
     } else {
         Arc::new(augmentagent_approval_discord::MultiSurfaceBroker::new(brokers))
     };
+    // #2873 — every owner notice is also written to the dashboard inbox,
+    // and a web decision on an owner alert redraws its Discord card.
+    web_inbox::set_card_refresher(Arc::clone(&surfaces_broker));
+    let surfaces_broker: Arc<dyn ApprovalBroker> =
+        Arc::new(web_inbox::InboxBroker::new(surfaces_broker, Arc::clone(&approver.store)));
     // #1833 D6 — every channel's post_approval passes through here: wrap the
     // final broker in the autonomy gate (a pass-through unless
     // AUGMENTAGENT_AUTONOMY=on; see autonomy_cmd).
