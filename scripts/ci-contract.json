@@ -1021,7 +1021,7 @@
           "runs-on": "ubuntu-24.04",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1032,7 +1032,7 @@
               "timeout-minutes": 5
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.9.25"
               }
@@ -1049,12 +1049,12 @@
         }
       },
       "role": "validation",
-      "sha256": "5bc76db36b34f9f211d6005a854a53fbca8659bb336b124c47aec3fd91b479b1"
+      "sha256": "eaf224335af613c88414ea95d3ba44b586fbae409d372ae82366fbdc225a6e0c"
     },
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
       "role": "excluded",
-      "sha256": "350b8a4deee9e416c7e655a047f5996a7674a4ec7d244c19d200d7947e32fde0"
+      "sha256": "f9b9ff852fc7cc5f2256a365c349993f134a4c8a2966f2f5afe05a0d7e5d03db"
     },
     ".github/workflows/bridge-suites.yml": {
       "defaults": {},
@@ -1075,7 +1075,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1115,7 +1115,7 @@
         }
       },
       "role": "validation",
-      "sha256": "26f54edc2167585d49c090cef230adcbe01b1446837b7774902aa27206f3c589"
+      "sha256": "7c2906111809bd4f1b0d73aabfc7042035c0449688f745cd2ed5b427980f3503"
     },
     ".github/workflows/browser-sidecar.yml": {
       "defaults": {},
@@ -1163,13 +1163,13 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "cache": "pip",
                 "cache-dependency-path": "sidecars/browser/requirements.txt",
@@ -1198,7 +1198,7 @@
         }
       },
       "role": "validation",
-      "sha256": "4aaf54389a43b36713c1fbf1f6edbf7acbb889dd5ebf956e6c08c37d272ef965"
+      "sha256": "b2419532f43dd36c1850dbcccb8d6552da14919a08df5d04749694cf0d5b0b64"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",
@@ -1234,13 +1234,13 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/computer-use/package-lock.json",
@@ -1291,7 +1291,7 @@
         }
       },
       "role": "validation",
-      "sha256": "7b708b2869c8634de732babe20cf127b01348bc2325a997533f5d76d50e9cc33"
+      "sha256": "b913c73e6880c4e2ad23f59854a37cd7606b196a50b8383b84e23aefc873d79b"
     },
     ".github/workflows/dashboard-sessions.yml": {
       "defaults": {},
@@ -1310,13 +1310,13 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "cache": "npm",
                 "node-version": "22"
@@ -1353,7 +1353,7 @@
         }
       },
       "role": "validation",
-      "sha256": "822f8454dc2b2d539f39d9eaa98ebef7d482164a170d5ce033fb0af7cce78020"
+      "sha256": "eb32f7616821439d3d38d1d7a1c43d628625252f613d01dda61b8311f025a0f5"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1401,13 +1401,13 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "cache": "npm",
                 "cache-dependency-path": "sidecars/discord-voice/package-lock.json",
@@ -1431,7 +1431,7 @@
         }
       },
       "role": "validation",
-      "sha256": "2d73f657173af44ceaed93529f3cc1cb489dc7c32d3f7660bdb5034031d68f81"
+      "sha256": "075dbd6a890acfca7c920d45fc51b0dc6f6ffb98a2d997f89d9931d7aaa108cb"
     },
     ".github/workflows/imessage.yml": {
       "defaults": {},
@@ -1455,7 +1455,7 @@
           "runs-on": "ubuntu-24.04",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1466,7 +1466,7 @@
               "timeout-minutes": 5
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.9.25"
               }
@@ -1478,12 +1478,12 @@
         }
       },
       "role": "validation",
-      "sha256": "a1688061546408f7835a0a4948b980ed12459dedadba9ecff3f3868d891e4e1b"
+      "sha256": "8704f3c1d543998b3ea25412996a80368c705062857d2dcfeeead3f8b31f8c1f"
     },
     ".github/workflows/issue-to-pr.yml": {
       "reason": "issue-driven implementation and publication, not PR validation",
       "role": "excluded",
-      "sha256": "c9b351c41ade38928a1a84a3d746002aafc128756fc6b2165f96d5ff8b243f6d"
+      "sha256": "28df47125626ad7c315c27da3c3a0b39a0e343830f7016e9d63d267fe25a939b"
     },
     ".github/workflows/macos.yml": {
       "defaults": {},
@@ -1539,7 +1539,7 @@
           "runs-on": "macos-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1571,7 +1571,7 @@
               "shell": "bash"
             },
             {
-              "uses": "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+              "uses": "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
               "with": {
                 "cache-dependency-path": "sidecars/wa-sidecar/go.sum",
                 "go-version": "1.27.1"
@@ -1602,7 +1602,7 @@
               "name": "WhatsApp Rust channel lint"
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.12"
               }
@@ -1698,7 +1698,7 @@
             {
               "if": "always()",
               "name": "Upload offline phone evidence (not live qualification)",
-              "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+              "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
               "with": {
                 "if-no-files-found": "error",
                 "name": "phone-offline-macos-latest",
@@ -1717,7 +1717,7 @@
           "runs-on": "macos-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1859,7 +1859,7 @@
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "node-version": "22"
               }
@@ -1879,7 +1879,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c20d234daa6a7a5a807c5e21565af4a4c09ff35742cf645b23648c89a924bf11"
+      "sha256": "351343d6e8b044eedadffaf247b3952c5e4c06d58e7f88127392d0b6516b479b"
     },
     ".github/workflows/model-router.yml": {
       "defaults": {},
@@ -1964,7 +1964,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -1980,13 +1980,13 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "node-version": 22
               }
@@ -2010,13 +2010,13 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2043,7 +2043,7 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2099,7 +2099,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2117,7 +2117,7 @@
         }
       },
       "role": "validation",
-      "sha256": "ed55a1f011912fb82060b86ceddbe28e520d4bbbb8104ee1c8cc898e69d3d395"
+      "sha256": "123876698418741e29823573f28a9d19aeab01f44f3258bde0ed6696bb1f275d"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
@@ -2130,7 +2130,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "fetch-depth": 0,
                 "persist-credentials": false
@@ -2144,7 +2144,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c9f617a7630fdad3b58946f28cac9e31a8585314cc1187eb2dceedc4e8a1b292"
+      "sha256": "e793f55a22aefb203ee276aa7899a0c01620943c1937407b8eaa41fd16f67b60"
     },
     ".github/workflows/platform.yml": {
       "defaults": {},
@@ -2182,7 +2182,7 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2337,7 +2337,7 @@
               "name": "Launchd installer contract tests"
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "node-version": "22"
               }
@@ -2365,7 +2365,7 @@
         }
       },
       "role": "validation",
-      "sha256": "7d0cdc75761ba085806989ee56c43f3afd92e396db227305be85038e42e26f6f"
+      "sha256": "23eba489de3095c07643f602a7d22f8137b7f0277f5561aa5519c7dfb684562f"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
@@ -2383,13 +2383,13 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "uses": "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
               "with": {
                 "cache": "npm",
                 "node-version": 22
@@ -2413,7 +2413,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2427,7 +2427,7 @@
               "name": "Check tracked files, including templates"
             },
             {
-              "uses": "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+              "uses": "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
               "with": {
                 "cache": false,
                 "go-version": "1.27.1"
@@ -2447,12 +2447,12 @@
         }
       },
       "role": "validation",
-      "sha256": "3f504dfae00685432887a4b327ed1d1c38818e643037f3320a766a6051fc0c46"
+      "sha256": "d48f83e734268109e755da42a826d75fbc39c53108b34e95db5a3e8d154fe7fc"
     },
     ".github/workflows/rust-cache.yml": {
       "reason": "main-branch Rust dependency cache warming, not PR validation",
       "role": "excluded",
-      "sha256": "cac07b6c4b9ee594f3805919f66dfcbbe24fa8d26628eba23df06ffeeff2c57f"
+      "sha256": "d6a627bda577525bb668d96e9eab3de863f98bcd15a96196424d7a179f2b585f"
     },
     ".github/workflows/rust.yml": {
       "defaults": {},
@@ -2490,7 +2490,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2566,7 +2566,7 @@
           "runs-on": "${{ matrix.os }}",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2688,7 +2688,7 @@
               "shell": "bash"
             },
             {
-              "uses": "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+              "uses": "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
               "with": {
                 "cache-dependency-path": "sidecars/wa-sidecar/go.sum",
                 "go-version": "1.27.1"
@@ -2743,7 +2743,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2830,7 +2830,7 @@
           "runs-on": "ubuntu-24.04",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2841,7 +2841,7 @@
               "timeout-minutes": 5
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.9.25"
               }
@@ -2903,7 +2903,7 @@
           "runs-on": "macos-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -2940,13 +2940,13 @@
           "runs-on": "ubuntu-24.04",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.12"
               }
@@ -3035,7 +3035,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "persist-credentials": false
               }
@@ -3059,7 +3059,7 @@
               }
             },
             {
-              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "uses": "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
               "with": {
                 "python-version": "3.12"
               }
@@ -3155,7 +3155,7 @@
             {
               "if": "always()",
               "name": "Upload offline phone evidence (not live qualification)",
-              "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+              "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
               "with": {
                 "if-no-files-found": "error",
                 "name": "phone-offline-ubuntu-latest",
@@ -3167,7 +3167,7 @@
         }
       },
       "role": "validation",
-      "sha256": "58ab1cf3528735e23a7c6a84999bef2e2b8d1589949d4f822c782dfeadd226f0"
+      "sha256": "64ff3427b7be7ecb73c363a29495956625cdda5a9a8c46c9e632d7b7c614e5cb"
     },
     ".github/workflows/security.yml": {
       "defaults": {},
@@ -3253,7 +3253,7 @@
           "runs-on": "ubuntu-latest",
           "steps": [
             {
-              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
               "with": {
                 "fetch-depth": 0,
                 "persist-credentials": false
@@ -3299,7 +3299,7 @@
               "name": "Provision the pinned PDF runtime"
             },
             {
-              "uses": "actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff",
+              "uses": "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e",
               "with": {
                 "cache-dependency-path": "sidecars/wa-sidecar/go.sum",
                 "go-version": "1.27.1"
@@ -3330,7 +3330,7 @@
         }
       },
       "role": "validation",
-      "sha256": "d13808c4bf72eb670c0039c815f488c58d636ef97ab8e0df0c40c9c5659dc175"
+      "sha256": "c4799aa37154a5cd5f1ec2984492d4d882040055b82465ce653e9c256b0e2348"
     }
   }
 }
