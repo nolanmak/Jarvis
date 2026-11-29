@@ -52,7 +52,7 @@ while [ "\$(systemctl --user is-active augmentagent-update.service)" = activatin
   sleep 5
 done
 tail -n +\$((start + 1)) "\$log" | grep '\[update\]' |
-  grep -E 'update available|up to date|rebuilding|deferred|pull failed|DIVERGED|DIRTY|PINNED|FAILED|failed|restarted|nothing to do' || true
+  grep -E 'update available|update complete|up to date|rebuilding|deferred|pull failed|DIVERGED|DIRTY|PINNED|FAILED|failed|restarted|nothing to do' || true
 [ "\$(systemctl --user show -p Result --value augmentagent-update.service)" = success ]
 EOF
 )
