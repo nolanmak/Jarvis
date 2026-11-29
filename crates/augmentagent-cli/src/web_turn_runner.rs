@@ -65,20 +65,41 @@ pub fn web_thread_scope() -> Option<String> {
     WEB_THREAD.try_with(|thread| format!("web:{thread}")).ok()
 }
 
+/// A command typed in a web thread that is answered without the model, as
+/// Discord answers `loop …` (#2817). The runner asks each in order; the first
+/// reply ends the turn.
+#[async_trait::async_trait]
+pub trait WebCommand: Send + Sync {
+    /// The reply to `text` in thread `thread_id`, or `None` for the model.
+    async fn reply(&self, thread_id: &str, text: &str) -> Option<String>;
+}
+
 pub struct WebTurnRunner {
     store: Arc<Store>,
     handler: Arc<dyn QueryHandler>,
     cwd: String,
+    commands: Vec<Arc<dyn WebCommand>>,
     permits: Semaphore,
     cancels: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl WebTurnRunner {
     pub fn new(store: Arc<Store>, handler: Arc<dyn QueryHandler>, cwd: String) -> Arc<Self> {
+        Self::with_commands(store, handler, cwd, Vec::new())
+    }
+
+    /// A runner that answers `commands` before the model.
+    pub fn with_commands(
+        store: Arc<Store>,
+        handler: Arc<dyn QueryHandler>,
+        cwd: String,
+        commands: Vec<Arc<dyn WebCommand>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             handler,
             cwd,
+            commands,
             permits: Semaphore::new(WEB_TURN_PERMITS),
             cancels: Mutex::default(),
         })
@@ -122,7 +143,28 @@ impl WebTurnRunner {
         self.cancels.lock().expect("web cancel registry poisoned")
     }
 
+    async fn command_reply(&self, thread_id: &str, text: &str) -> Option<String> {
+        for command in &self.commands {
+            if let Some(reply) = command.reply(thread_id, text).await {
+                return Some(reply);
+            }
+        }
+        None
+    }
+
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
+        if let Some(reply) = self.command_reply(thread_id, text).await {
+            // No model, no session: the turn just carries the reply.
+            match self.store.web_start_turn(turn_id) {
+                Ok(true) => self.end(turn_id, WebTurnEnd::Done(&reply)),
+                Ok(false) => self.end(turn_id, WebTurnEnd::Cancelled),
+                Err(error) => {
+                    let text = format!("{error}");
+                    self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+                }
+            }
+            return;
+        }
         let turn = web_turn_ref(thread_id, turn_id);
         let request = SurfaceTurnRequest {
             turn: &turn,
