@@ -1,4 +1,4 @@
-<header id="thread-header" class="j-head"<% if (locals.oob) { %> hx-swap-oob="true"<% } %>>
+<header id="thread-header" class="j-head"<% if (thread) { %> data-title="<%= thread.title %>"<% } %><% if (locals.oob) { %> hx-swap-oob="true"<% } %>>
   <div class="j-head-title">
     <h1 id="thread-title"><%= thread ? thread.title : (missing ? 'Thread not found' : 'Jarvis') %></h1>
     <% if (thread && (thread.pinned || thread.archived)) { %>
