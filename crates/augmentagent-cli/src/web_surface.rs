@@ -51,6 +51,8 @@ enum Op {
         action_id: String,
         verb: String,
         note: Option<String>,
+        /// `quick_refine`'s preset id (#2875).
+        preset: Option<String>,
     },
 }
 
@@ -133,11 +135,22 @@ impl WebOps for WebSurface {
             action_id,
             verb,
             note,
+            preset,
         } = op
         {
             let Some(actions) = &self.actions else {
                 return Err(OpError::new("internal", "approvals are not available"));
             };
+            let card = crate::web_card_actions::resolve(
+                actions.as_ref(),
+                &self.store,
+                &action_id,
+                &verb,
+                preset.as_deref(),
+            );
+            if let Some(result) = card.await {
+                return result;
+            }
             return resolve_action(actions.as_ref(), &action_id, &verb, note.as_deref()).await;
         }
         self.run(op).map_err(refusal)

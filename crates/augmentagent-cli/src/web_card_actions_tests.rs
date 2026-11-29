@@ -116,7 +116,7 @@ async fn quick_refine_refuses_unknown_presets_and_the_iteration_cap_without_revi
         .unwrap()
         .unwrap_err();
     assert_eq!(err.code, "bad_request");
-    assert!(err.message.contains("limit"), "{}", err.message);
+    assert!(err.error.contains("limit"), "{}", err.error);
     assert!(handler.0.lock().unwrap().is_empty(), "nothing reached revise");
 }
 

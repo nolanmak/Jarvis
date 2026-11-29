@@ -176,6 +176,10 @@ impl ApprovalActionHandler for SyncingActionHandler {
         let out = deciding(self.origin, self.inner.recompose(action_id)).await;
         self.synced(action_id, out).await
     }
+    async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
+        let out = deciding(self.origin, self.inner.calendar_decline(action_id)).await;
+        self.synced(action_id, out).await
+    }
     async fn is_schedule_live(&self, action_id: &str) -> bool {
         self.inner.is_schedule_live(action_id).await
     }
