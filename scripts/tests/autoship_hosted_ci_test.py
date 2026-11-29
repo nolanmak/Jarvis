@@ -66,7 +66,7 @@ class EvidenceTests(unittest.TestCase):
   self.jobs=[{'id':i,'run_id':10,'run_attempt':1,'head_sha':self.head,'name':name,'status':'completed','conclusion':'success'} for i,name in enumerate(['tests (ubuntu-latest)','privacy','node-release'],1)]
   self.required=[{'name':'privacy','state':'SUCCESS'},{'name':'node-release','state':'SUCCESS'}]
   self.after=None;self.policy=b'policy';self.files=[{'filename':'src/a.rs'}]
-  self.calls=[]
+  self.calls=[];self.trees={};self.blobs={};self.truncated=False
   fixture=self
   class API:
    binary='fake-gh'
@@ -75,7 +75,15 @@ class EvidenceTests(unittest.TestCase):
     if '/pulls/' in endpoint and not endpoint.endswith('/files'):
      n=sum('/pulls/' in e and not e.endswith('/files') for e in fixture.calls)
      return fixture.after if n>1 and fixture.after is not None else fixture.pull
-    if '/contents/' in endpoint:return {'type':'file','encoding':'base64','content':base64.b64encode(fixture.policy).decode()}
+    if '/git/trees/' in endpoint:
+     ref=endpoint.split('/git/trees/',1)[1].split('?',1)[0]
+     if ref not in fixture.trees:raise ValueError('GitHub evidence unavailable')
+     return {'truncated':fixture.truncated,'tree':[{'path':p,'type':'blob','sha':b} for p,b in fixture.trees[ref].items()]+[{'path':'src','type':'tree','sha':'9'*40}]}
+    if '/contents/' in endpoint:
+     path,ref=endpoint.split('/contents/',1)[1].split('?ref=')
+     blob=fixture.trees.get(ref,{}).get(path)
+     if blob:return {'type':'file','encoding':'base64','sha':blob,'content':base64.b64encode(fixture.blobs[blob]).decode()}
+     return {'type':'file','encoding':'base64','content':base64.b64encode(fixture.policy).decode()}
     if endpoint.endswith('/branches/main'):return {'commit':{'sha':getattr(fixture,'main_tip',fixture.head)}}
     if '/compare/' in endpoint:return getattr(fixture,'compare',{'status':'diverged','behind_by':1})
     raise AssertionError(endpoint)
@@ -105,6 +113,64 @@ class EvidenceTests(unittest.TestCase):
   self.assertTrue(any('/actions/runs?' in c for c in self.calls))
   self.assertEqual(sum('/pulls/7' in c for c in self.calls),2)
   self.assertEqual(again.updates,{})
+ def test_policy_bytes_shared_by_many_commits_are_read_once(self):
+  # #2929: every open PR head and base carries the same workflow files. One
+  # tree listing per commit names their blobs; a blob is read once.
+  good,bad='1'*40,'2'*40;self.blobs={good:b'policy',bad:b'edited'}
+  self.trees={self.head:{self.path:good},self.base:{self.path:good}}
+  known={}
+  def observe():
+   self.calls=[];cache=hosted.Cache(known);result=self.evaluate(cache);known.update(cache.updates);return result
+  self.assertEqual(observe()['state'],'passed')
+  self.assertEqual(sum('/contents/' in c for c in self.calls),1,self.calls)
+  self.assertEqual(sum('/git/trees/' in c for c in self.calls),2,self.calls)
+  # A new head with the same files costs one listing and no file read.
+  self.head='c'*40;self.pull['head']['sha']=self.head;self.trees[self.head]={self.path:good}
+  for row in self.runs+self.jobs:row['head_sha']=self.head
+  self.assertEqual(observe()['state'],'passed')
+  self.assertFalse([c for c in self.calls if '/contents/' in c],self.calls)
+  self.assertEqual(sum('/git/trees/' in c for c in self.calls),1,self.calls)
+  # Seen again, it costs neither.
+  observe()
+  self.assertFalse([c for c in self.calls if '/contents/' in c or '/git/trees/' in c],self.calls)
+  # A head that edits the file has another blob: it is read and refused.
+  self.head='d'*40;self.pull['head']['sha']=self.head;self.trees[self.head]={self.path:bad}
+  with self.assertRaisesRegex(ValueError,'policy changed'):observe()
+ def test_unusable_tree_listing_falls_back_to_reading_each_file(self):
+  good='1'*40;self.blobs={good:b'policy'}
+  self.trees={self.head:{self.path:good},self.base:{self.path:good}};self.truncated=True
+  cache=hosted.Cache({})
+  self.assertEqual(self.evaluate(cache)['state'],'passed')
+  self.assertEqual(sum('/contents/' in c for c in self.calls),2,self.calls)
+  self.assertFalse([k for k in cache.updates if k.startswith(('policytree:','blob:'))])
+ def test_held_verdict_costs_one_identity_read_while_the_pr_is_unchanged(self):
+  # #2929: inside the controller's backoff an unfinished verdict stands for
+  # the exact head and base it was read at. Only the PR identity is read.
+  self.jobs[0]['status']='in_progress'
+  first=self.evaluate()
+  self.assertEqual((first['state'],first['base']),('pending',self.base))
+  self.request['held']={'head':self.head,'base':self.base,'result':first};self.calls=[]
+  again=self.evaluate()
+  self.assertEqual(self.calls,['repos/o/r/pulls/7'])
+  self.assertEqual((again['state'],again['reused']),('pending',True))
+  # A moved head or base, or a green verdict, is always read in full.
+  for held in [{'head':'c'*40,'base':self.base,'result':first},{'head':self.head,'base':'c'*40,'result':first},
+               {'head':self.head,'base':self.base,'result':{**first,'state':'passed'}},'junk']:
+   self.request['held']=held;self.calls=[]
+   self.assertNotIn('reused',self.evaluate())
+   self.assertGreater(len(self.calls),1)
+ def test_requests_use_the_current_repository_name_and_keys_the_canonical_one(self):
+  # #2929: after a transfer the canonical name keeps stored state valid,
+  # while requests go to the name GitHub now serves.
+  self.request.update(repository='old/r',aliases=['o/r'],api_repository='o/r')
+  cache=hosted.Cache({})
+  with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],0,json.dumps(self.required),'')) as run:
+   self.assertEqual(hosted.evaluate(self.request,self.api,cache)['state'],'passed')
+  self.assertTrue(all(c.startswith('repos/o/r/') for c in self.calls),self.calls)
+  self.assertIn('o/r',run.call_args[0][0])
+  self.assertTrue(all(':old/r:' in k for k in cache.updates),list(cache.updates))
+  self.request['api_repository']='evil/r'
+  with self.assertRaisesRegex(ValueError,'invalid repository'):self.evaluate()
  def test_cached_policy_hash_still_refuses_a_changed_policy(self):
   cache=hosted.Cache({})
   self.evaluate(cache)
@@ -281,6 +347,18 @@ class RateLimitTests(unittest.TestCase):
   self.assertEqual(result['state'],'unknown')
   self.assertIn('deferred',result['reason'])
 
+class CallCountTests(unittest.TestCase):
+ def test_every_request_is_counted_and_reported(self):
+  # #2929: the controller budgets the worker by what the reader spent.
+  gh=hosted.GitHub('fake-gh')
+  with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'{"workflow_runs":[],"total_count":0}','')):
+   gh.api('x');gh.pages('y?z=1','workflow_runs')
+  self.assertEqual(gh.calls,2)
+  import io,contextlib
+  out=io.StringIO()
+  with patch.object(hosted.sys,'stdin',io.StringIO(json.dumps({'gh':'fake-gh','repository':'o/r','pr':7}))),contextlib.redirect_stdout(out):
+   with patch.object(hosted.subprocess,'run',return_value=subprocess.CompletedProcess([],1,'','boom')):hosted.main()
+  self.assertEqual(json.loads(out.getvalue())['calls'],1)
 class RunInventoryPaginationTests(unittest.TestCase):
  def test_filtered_search_limit_and_incomplete_inventory_hold(self):
   for total,rows in [(1001,100),(101,99),(99,100)]:
