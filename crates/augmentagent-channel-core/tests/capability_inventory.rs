@@ -997,13 +997,17 @@ fn imessage_compose_matches_social_card_scope_and_forbids_send_controls() {
         let has=|s:&str|opts.allowed_tools.iter().any(|t|t==s);
         assert_eq!(has("Bash(augmentagent imessage compose *)"),has("Bash(augmentagent socialapi dm *)"));
         assert_eq!(has("Bash(augmentagent imessage allowlist)"),has("Bash(augmentagent socialapi dm *)"));
+        assert_eq!(has("Bash(augmentagent whatsapp compose *)"),has("Bash(augmentagent socialapi dm *)"));
+        assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(" whatsapp *)")||t.contains("whatsapp allow-")||t.contains("whatsapp login")));
         for forbidden in ["imessage *","imessage approve *","imessage allow-outbound *","imessage alerts *","imessage outbox *","imessage contact-defaults *"] {
             assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(&format!(" {forbidden})"))));
         }
     }
     let opts=ask_opts(wiki.clone(),wiki);
     assert!(opts.system_prompt.contains("imessage compose"));
+    assert!(opts.system_prompt.contains("whatsapp compose"));
     assert!(opts.system_prompt.contains("--post"));
     let manifest:serde_json::Value=serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
     assert!(manifest.to_string().contains("imessage compose"));
+    assert!(manifest.to_string().contains("whatsapp compose"));
 }
