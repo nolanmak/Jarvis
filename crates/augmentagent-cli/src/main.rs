@@ -165,6 +165,7 @@ mod gmail_attach;
 mod google_cmd;
 mod gdrive_query;
 mod repo_docs;
+mod wiki_attach;
 mod finance;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -3198,6 +3199,19 @@ enum WikiOp {
         #[arg(long)]
         no_pull: bool,
     },
+    /// Keep an owner-requested image as a file in the wiki (#2915).
+    ///
+    /// Copies the image into `<wiki>/assets/<page-key>/` (mode 0600, never
+    /// overwriting: a name collision gets `-2`, `-3`, ...) and prints the
+    /// Markdown link for a page one folder deep, e.g. `about/`. Accepts png,
+    /// jpg, jpeg, gif, webp and heic up to 15 MB. The wiki is `--wiki-dir`,
+    /// else `WIKI_ROOT`.
+    Attach {
+        /// The image file to copy.
+        image: PathBuf,
+        /// Asset folder name, `[a-z0-9-]+` (usually the page's file stem).
+        page_key: String,
+    },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// catalog of every page under people/, threads/, projects/ —
     /// generated, never hand-kept.
@@ -3405,6 +3419,11 @@ async fn main() -> Result<()> {
     }
     if let Cmd::RepoDocs { ref op } = cli.cmd {
         return repo_docs::run(op, cli.wiki_dir.as_deref()).await;
+    }
+    if let Cmd::Wiki { op: WikiOp::Attach { ref image, ref page_key } } = cli.cmd {
+        let root = wiki_attach::resolve_wiki_root(cli.wiki_dir.as_deref())?;
+        println!("{}", wiki_attach::attach(&root, image, page_key)?);
+        return Ok(());
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
@@ -3892,6 +3911,9 @@ async fn main() -> Result<()> {
             } else {
                 interrupt_dead_discord_turns(&store)
             };
+            if !dry_run {
+                install_owner_image_archive();
+            }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
@@ -4949,6 +4971,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
+            WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
             since,
@@ -18494,6 +18517,20 @@ async fn run_fetch_attachment(
     let bytes = source.fetch(s3_uri, &dest).await?;
     println!("saved: {} ({bytes} bytes)", dest.display());
     Ok(())
+}
+
+/// #2914 — owner Discord images are archived through the shared S3 signer; the Discord crate
+/// sits below channel-journal, so the daemon hands it the upload. No bucket configured
+/// installs nothing, and archiving is a silent no-op.
+fn install_owner_image_archive() {
+    use augmentagent_channel_journal::s3;
+    let Ok(source) = s3::AttachmentSource::from_owner_upload_env() else { return };
+    info!(bucket = source.bucket(), "owner Discord images are archived to S3");
+    let source = Arc::new(source);
+    augmentagent_approval_discord::owner_images::set_owner_image_uploader(Box::new(move |key, body, content_type| {
+        let source = Arc::clone(&source);
+        Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
+    }));
 }
 
 /// #888 — the ask agent cannot delete what it fetched (`rm` is off its Bash allowlist, `/tmp`
