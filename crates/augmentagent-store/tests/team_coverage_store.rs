@@ -2,7 +2,7 @@
 //! decision log. Temporary stores and synthetic addresses only.
 
 use augmentagent_store::team_coverage::TeamCoverageDecision;
-use augmentagent_store::{Email, Recipients, Store};
+use augmentagent_store::{ConversationKind, Email, Recipients, Store};
 
 fn temp_store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -46,6 +46,47 @@ fn thread_messages_are_scoped_to_thread_and_mailbox_with_recipients() {
         Some(Recipients { to: vec!["asker@example.org".into()], cc: vec![] })
     );
     assert_eq!(got[1].recipients, None, "no headers = unknown");
+}
+
+/// #1721 — the group gate the coverage rule consults. Only the verdict the
+/// source adapter stamped on the row clears it: absent, legacy, malformed and
+/// 1:1 rows all fail closed, a re-ingest that states nothing never downgrades
+/// a stamped row, and platforms that classify by id shape are unaffected.
+#[test]
+fn group_gate_requires_a_stored_group_verdict_on_classified_platforms() {
+    let (_d, store) = temp_store();
+    for platform in augmentagent_store::team_coverage::CLASSIFIED_CHAT_PLATFORMS {
+        let row = |id: &str| Email {
+            platform: platform.into(),
+            ..email(id, "T", "acc", "dana@example.org", "")
+        };
+        for (id, kind, want) in [
+            ("group", Some(ConversationKind::Group), true),
+            ("dm", Some(ConversationKind::OneToOne), false),
+            ("legacy", None, false),
+        ] {
+            let id = format!("{platform}-{id}");
+            store.upsert_email_with_conversation_kind(&row(&id), kind).unwrap();
+            assert_eq!(store.clears_group_gate(platform, &id).unwrap(), want, "{id}");
+        }
+        assert!(!store.clears_group_gate(platform, "no-such-row").unwrap());
+
+        let group = format!("{platform}-group");
+        store.upsert_email_with_conversation_kind(&row(&group), None).unwrap();
+        assert!(store.clears_group_gate(platform, &group).unwrap(), "stamp survives re-ingest");
+
+        // A value this build does not recognise reads as unclassified.
+        store
+            .with_conn(|c| {
+                c.execute(
+                    "UPDATE emails SET conversationKind = 'broadcast' WHERE messageId = ?1",
+                    augmentagent_store::rusqlite::params![group],
+                )
+            })
+            .unwrap();
+        assert!(!store.clears_group_gate(platform, &group).unwrap());
+    }
+    assert!(store.clears_group_gate("slack", "no-such-row").unwrap());
 }
 
 #[test]
