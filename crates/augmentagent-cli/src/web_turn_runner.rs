@@ -153,17 +153,9 @@ impl WebTurnRunner {
     }
 
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
+        // #2817 — a registered command is answered without a model call.
         if let Some(reply) = self.command_reply(thread_id, text).await {
-            // No model, no session: the turn just carries the reply.
-            match self.store.web_start_turn(turn_id) {
-                Ok(true) => self.end(turn_id, WebTurnEnd::Done(&reply)),
-                Ok(false) => self.end(turn_id, WebTurnEnd::Cancelled),
-                Err(error) => {
-                    let text = format!("{error}");
-                    self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
-                }
-            }
-            return;
+            return self.answer_command(turn_id, &reply);
         }
         let turn = web_turn_ref(thread_id, turn_id);
         let request = SurfaceTurnRequest {
@@ -217,6 +209,21 @@ impl WebTurnRunner {
             }
         };
         self.end(turn_id, end);
+    }
+
+    /// Record a command reply as the turn's answer. A turn cancelled while
+    /// queued stays cancelled and gets no reply.
+    fn answer_command(&self, turn_id: &str, reply: &str) {
+        match self.store.web_start_turn(turn_id) {
+            Ok(true) => self.end(turn_id, WebTurnEnd::Done(reply)),
+            Ok(false) => {
+                self.registry().remove(turn_id);
+            }
+            Err(error) => {
+                let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+            }
+        }
     }
 
     fn end(&self, turn_id: &str, end: WebTurnEnd<'_>) {
