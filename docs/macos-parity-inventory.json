@@ -4262,6 +4262,34 @@
     "evidence": null
   },
   {
+    "id": "route:web/replay:GET:/web/turns/:id/replay",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/turns/:id/replay/:rec/frames/:file",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:auto-pr-worker",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux runs opted-in auto-ship in an independent process, retaining active work across serving-daemon updates.",

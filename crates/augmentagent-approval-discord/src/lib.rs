@@ -31,6 +31,8 @@ mod nudge;
 pub mod owner_alerts;
 // #1292 — the shared owner-command registry (Discord triggers, Slack mapping).
 pub mod owner_commands;
+// #2914 — archive owner Discord images to S3; delete a turn's image temp files.
+pub mod owner_images;
 pub mod phone;
 pub mod autoship;
 pub mod nonce;
