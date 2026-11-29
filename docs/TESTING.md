@@ -79,7 +79,8 @@ to be required alongside `privacy` and `node-release`.
 In both modes the job then waits for every other Linux validation job that
 applies to the change, and fails if any of them fails or is cancelled,
 skipped or missing. Requiring `targeted` therefore requires all of them.
-macOS is not waited on: it runs post-merge (`macos.yml`).
+macOS is not waited on: it runs post-merge (`macos.yml`), batched as
+described in [ci/macos-batching.md](ci/macos-batching.md).
 `scripts/tests/ci_targeted_test.py` checks the following:
 
 - the planner and the path filters agree for every tracked file;
@@ -87,7 +88,8 @@ macOS is not waited on: it runs post-merge (`macos.yml`).
 - cross-crate file references are covered;
 - the wait verdict behaves as described.
 
-The full suites, Platform and macOS still run on every push to `main`.
+The full suites and Platform still run on every push to `main`. macOS runs
+on `main` are batched: one in progress and the newest push waiting.
 
 ## CI: Code Mode
 
