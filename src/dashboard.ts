@@ -74,6 +74,7 @@ import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
 import { createReplayRoutes } from "./web/replay";
+import { createPeopleRoutes } from "./web/people";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
@@ -160,6 +161,8 @@ router.use(createWebRoutes());
 router.use(createFragmentRoutes());
 // A turn's TabAgent browser replay (#2845), loaded lazily by the log.
 router.use(createReplayRoutes());
+// People / CRM view and relationship stats (#2797).
+router.use(createPeopleRoutes());
 
 function getComposioClient(): Composio | null {
   const apiKey = getConfig("composio_api_key") || process.env.COMPOSIO_API_KEY;
