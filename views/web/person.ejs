@@ -7,6 +7,7 @@
     <a href="/people" class="text-sm text-j-muted hover:text-j-fg">← People</a>
     <h1 class="text-xl font-semibold"><%= person.name %></h1>
     <%- include('people-tags', { tags: person.tags }) %>
+    <%- include('people-roles', { roles: person.roles }) %>
     <% if (person.drifting) { %><span class="j-tag text-j-warn">drifting · <%= person.daysSinceLast %> d (target <%= person.driftThreshold %> d)</span><% } %>
     <% if (person.awaitingReplyDays) { %><span class="j-tag text-j-warn">awaiting reply <%= person.awaitingReplyDays %> d</span><% } %>
   </div>
@@ -56,14 +57,22 @@
       <% if (saved) { %><p class="text-sm text-j-ok">Saved.</p><% } %>
       <form method="post" action="/people/<%= encodeURIComponent(person.slug) %>" class="flex flex-col gap-3 text-sm">
         <fieldset class="flex flex-col gap-2">
-          <legend class="mb-1 text-j-muted">Tags <span class="text-xs text-j-faint">(yours win over the classifier's: <%= person.tagsClassifier.join(', ') || 'none' %>)</span></legend>
+          <legend class="mb-1 text-j-muted">Tags <span class="text-xs text-j-faint">(yours win over the classifier's: <% if (person.tagsClassifier.length) { %><%- person.tagsClassifier.map((t) => tagLabel(t)).join(', ') %><% } else { %>none<% } %>)</span></legend>
           <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="user"<%= person.tagsUser ? ' checked' : '' %>> Use my tags</label>
           <div class="flex flex-wrap gap-2 pl-6">
             <% vocabulary.forEach((t) => { const on = (person.tagsUser || person.tagsClassifier).includes(t); %>
-            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="tags_user" value="<%= t %>"<%= on ? ' checked' : '' %>> <%= t %><%= person.tagsSuggested.includes(t) ? ' (suggested)' : '' %></label>
+            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="tags_user" value="<%= t %>"<%= on ? ' checked' : '' %><% if (ownerOnlyTags.includes(t)) { %> aria-label="<%= t %>" title="<%= t %>"<% } %>> <%- tagLabel(t) %><%= person.tagsSuggested.includes(t) ? ' (suggested)' : '' %></label>
             <% }) %>
           </div>
           <label class="flex items-center gap-2"><input type="radio" name="tags_mode" value="classifier"<%= person.tagsUser ? '' : ' checked' %>> Use the classifier's tags</label>
+        </fieldset>
+        <fieldset class="flex flex-col gap-2">
+          <legend class="mb-1 text-j-muted">Roles <span class="text-xs text-j-faint">(what they do, separate from tags)</span></legend>
+          <div class="flex flex-wrap gap-2 pl-6">
+            <% roleVocabulary.forEach((r) => { %>
+            <label class="flex items-center gap-1 rounded-lg bg-j-elev px-2 py-1"><input type="checkbox" name="roles" value="<%= r %>"<%= person.roles.includes(r) ? ' checked' : '' %>> <%= r %></label>
+            <% }) %>
+          </div>
         </fieldset>
         <label class="flex flex-col gap-1"><span class="text-j-muted">Cadence (drifting after this long without hearing from them)</span>
           <select name="cadence" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
