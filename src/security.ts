@@ -195,6 +195,11 @@ function isLocalBrowser(req: Request): boolean {
 // needs a valid Cf-Access-Jwt-Assertion, the API key, or the loopback admit.
 // The session cookie and /login are off. Partial config refuses to start.
 
+/** True when Access mode is on (all AUGMENTAGENT_CF_ACCESS_* set). */
+export function accessModeEnabled(): boolean {
+  return accessConfigFromEnv(process.env) !== null;
+}
+
 /** Call at startup; throws on partial Access config. */
 export function assertAccessConfig(): void {
   accessConfigFromEnv(process.env);
