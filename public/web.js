@@ -68,6 +68,19 @@
   if (vv) { vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
   fit();
 
+  // Message times: the server renders its own zone as a fallback; show the
+  // viewer's local time instead, with the full date and time on hover.
+  function localTimes() {
+    document.querySelectorAll("time.j-msg-time[datetime]").forEach(function (t) {
+      var d = new Date(t.getAttribute("datetime"));
+      if (isNaN(d.getTime())) return;
+      t.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+      t.setAttribute("title", d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }));
+    });
+  }
+  localTimes();
+  body.addEventListener("htmx:afterSwap", localTimes);
+
   // Panes (phones): one at a time; hidden panes are inert but stay mounted.
   function showPane(name) {
     body.dataset.pane = name;
@@ -187,11 +200,25 @@
     if (dialog && e.detail.successful) dialog.close();
   });
 
+  // The header (refreshed out of band after an auto-title or rename) carries
+  // the current title; the tab title and the rename box follow it.
+  function syncTitle() {
+    var header = document.getElementById("thread-header");
+    var title = header && header.dataset.title;
+    if (!title) return;
+    document.title = title + " \u00b7 Jarvis";
+    var dialog = document.getElementById("rename-dialog");
+    var input = document.getElementById("rename-title");
+    if (input && !(dialog && dialog.open)) input.value = title;
+  }
+  body.addEventListener("htmx:afterSwap", syncTitle);
+  body.addEventListener("htmx:oobAfterSwap", syncTitle);
+
   // Approvals: the 20 s refetch waits while a card is being worked on, a failed
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
   });
   // A revise redraft takes several seconds: show which button is working so
   // the card does not look frozen, and restore it if the request fails.
@@ -207,8 +234,9 @@
     }
   });
   body.addEventListener("htmx:afterRequest", function (e) {
-    var card = e.detail.elt;
-    if (!card.classList || !card.classList.contains("j-card")) return;
+    // Schedule chips sit inside the card, so find the card from the element.
+    var card = e.detail.elt.closest && e.detail.elt.closest(".j-card");
+    if (!card) return;
     card.classList.remove("is-busy");
     card.querySelectorAll("[data-idle-label]").forEach(function (b) {
       b.textContent = b.dataset.idleLabel;
@@ -323,8 +351,16 @@
       case "expand": el.classList.add("is-open"); return;
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
+        el.closest("form").querySelector(".j-schedule").hidden = true;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) panel.querySelector("textarea").focus();
+        return;
+      }
+      case "schedule": {
+        // No autofocus: on a phone the presets are the point, not the keyboard.
+        var picker = el.closest("form").querySelector(".j-schedule");
+        el.closest("form").querySelector(".j-revise").hidden = true;
+        picker.hidden = !picker.hidden;
         return;
       }
       case "copy": {
@@ -341,6 +377,12 @@
     if (e.key === "Escape" && drawer.matches && railVisible() && !document.querySelector("dialog[open]")) {
       setRail("closed");
       if (headerToggle()) headerToggle().focus();
+      return;
+    }
+    // Enter in the custom send time schedules; the form's default button is Approve.
+    if (e.key === "Enter" && e.target.name === "when_text") {
+      e.preventDefault();
+      e.target.closest(".j-schedule").querySelector('button[value="schedule"]').click();
       return;
     }
     var mod = e.metaKey || e.ctrlKey;
