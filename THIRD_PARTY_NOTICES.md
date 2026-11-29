@@ -21,3 +21,7 @@ The explicit gateway installer downloads the pinned [OmniRoute npm package](http
 ## Vendored htmx
 
 `public/vendor/` contains unmodified copies of [htmx](https://www.npmjs.com/package/htmx.org) and its [SSE extension](https://www.npmjs.com/package/htmx-ext-sse), both licensed under the BSD Zero Clause License. Versions and SRI hashes are in `public/vendor/VERSIONS.md`.
+
+## Vendored TabAgent replay player
+
+`public/vendor/tabagent-replay-player.js` is the standalone replay player built from [TabAgent](https://github.com/nolanmak/tabagent) (`@nolmak/tabagent`), licensed under MIT. Only a header comment naming the version and source commit was added. Version, commit and SRI hash are in `public/vendor/VERSIONS.md`.
