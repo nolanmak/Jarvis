@@ -18,7 +18,7 @@ sidecars/renderer/
   src/index.ts      # Remotion entrypoint (registerRoot)
   src/Root.tsx      # registers the ShortCard composition
   src/ShortCard.tsx # the 1080x1920 branded title/body card
-  package.json      # pinned Remotion 4.0.462 deps
+  package.json      # pinned Remotion 4.0.547 deps
   tsconfig.json
   setup.sh          # npm ci + Chrome Headless Shell
 ```
