@@ -744,6 +744,19 @@
       "provider_conformance": "verified"
     },
     {
+      "callsite": "crates/augmentagent-channel-core/src/crm_tags.rs::classifier_opts",
+      "permission_profile": "text",
+      "output_contract": "Structured CRM tag proposals with confidence and evidence ids; Rust validates vocabulary, ids and thresholds before writing",
+      "model_tier": "quality",
+      "tier_rationale": "Pins the quality tier: relationship judgement from message excerpts (including the romantic 2-of-3 rule) where errors are visible to the owner; nightly batch is capped at 25 people.",
+      "conformance": [
+        "crm_tags::tests::answers_are_held_to_vocabulary_confidence_and_shown_ids",
+        "crm_tags::tests::romantic_follows_the_two_of_three_rule",
+        "crm_tags::tests::run_writes_only_with_apply_and_never_touches_owner_fields"
+      ],
+      "provider_conformance": "verified"
+    },
+    {
       "callsite": "crates/augmentagent-channel-core/src/phone_agent.rs::attach_tools",
       "permission_profile": "owner-phone-mcp",
       "output_contract": "Preserve the originating query contract; phone speech and durable transcript delivery use separate receipts.",

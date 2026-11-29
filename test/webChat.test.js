@@ -39,6 +39,7 @@ const TURN = (n) => `0193a000-0000-7000-8000-${String(n).padStart(12, "0")}`;
   thread.run("t1", "Status fixtures", now, now, now, 0);
   thread.run("t-empty", "Fresh thread", now, now, now, 0);
   thread.run("t-arc", "Archived thread", now, now, now, 1);
+  thread.run("t-notice", "Handoff notice", now, now, now, 0);
   const msg = w.prepare("INSERT INTO web_chat_messages(thread_id,turn_id,role,text,created_at) VALUES ('t1',?,?,?,?)");
   const turn = w.prepare(
     "INSERT INTO web_turns(turn_id,thread_id,text_sha256,status,error_code,error,created_at,updated_at) VALUES (?,'t1','x',?,?,?,?,?)",
@@ -56,6 +57,14 @@ const TURN = (n) => `0193a000-0000-7000-8000-${String(n).padStart(12, "0")}`;
     msg.run(TURN(n), "owner", owner, now + n);
     if (jarvis) msg.run(TURN(n), "jarvis", jarvis, now + n);
   }
+  // #2876: a browser handoff notice is a done turn with only a jarvis message.
+  w.prepare("INSERT INTO web_turns(turn_id,thread_id,text_sha256,status,created_at,updated_at) VALUES (?,'t-notice','x','done',?,?)")
+    .run("notice:0193a000-0000-7000-8000-000000000099", now, now);
+  w.prepare("INSERT INTO web_chat_messages(thread_id,turn_id,role,text,created_at) VALUES ('t-notice',?,'jarvis',?,?)").run(
+    "notice:0193a000-0000-7000-8000-000000000099",
+    "**Jarvis needs you** on `https://accounts.example.com`\n\n`Verify your ID [x](https://evil.example)`\n\n[Take over in browser](https://handoff.example/h1?t=a%28b%29c)\n\nA one-time link for this tab only.",
+    now,
+  );
   w.close();
 }
 
@@ -151,6 +160,16 @@ test("the log renders every turn status with its pill, actions and errors", asyn
   assert.ok(html.indexOf("What is on today?") < html.indexOf("Summarize my inbox"));
 });
 
+test("a handoff notice renders as a Jarvis message with a Take over in browser link (#2876)", async (t) => {
+  const call = await startApp(t);
+  const { status, html } = await call("GET", "/web/threads/t-notice/log");
+  assert.equal(status, 200);
+  assert.ok(!html.includes("j-msg-owner"), "a notice has no owner bubble");
+  assert.ok(!/j-pill/.test(html), "a notice is a done turn: no pill");
+  assert.match(html, /<a href="https:\/\/handoff\.example\/h1\?t=a%28b%29c"[^>]*target="_blank">Take over in browser<\/a>/);
+  assert.ok(!html.includes('href="https://evil.example"'), "the reason's markdown stays inert in its code span");
+});
+
 test("an empty thread shows a prompt, and unknown threads 404 into the toast", async (t) => {
   const call = await startApp(t);
   assert.match((await call("GET", "/web/threads/t-empty/log")).html, /Ask Jarvis anything/);
@@ -196,6 +215,18 @@ test("submit, cancel and reset call the daemon and return the log", async (t) =>
   assert.equal(requests[2].op, "thread.reset_session");
 });
 
+// #2860: the rename box and the tab title stayed stale after an auto-title or
+// rename. The out-of-band header carries the current title for web.js.
+test("out-of-band headers carry the current title for the rename box and tab", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t-empty/log");
+  assert.match(html, /<header id="thread-header" class="j-head" data-title="Fresh thread" hx-swap-oob="true">/);
+  const page = await call("GET", "/?thread=t-empty");
+  assert.match(page.html, /<header id="thread-header" class="j-head" data-title="Fresh thread">/);
+  const none = await call("GET", "/");
+  assert.match(none.html, /<header id="thread-header" class="j-head">/);
+});
+
 test("composer errors render inline with the code for the turn_id retention rule", async (t) => {
   await fakeDaemon(t, () => ({ ok: false, code: "thread_busy", error: "busy" }));
   const call = await startApp(t);
@@ -216,7 +247,7 @@ test("composer errors render inline with the code for the turn_id retention rule
 test("a log refresh also refreshes the thread header out of band", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/web/threads/t-empty/log");
-  assert.match(html, /<header id="thread-header" class="j-head" hx-swap-oob="true">/);
+  assert.match(html, /<header id="thread-header" class="j-head"[^>]* hx-swap-oob="true">/);
   assert.match(html, /<h1 id="thread-title">[^<]+<\/h1>/);
 });
 
@@ -224,4 +255,18 @@ test("the full page renders exactly one thread header", async (t) => {
   const call = await startApp(t);
   const { html } = await call("GET", "/?thread=t-empty");
   assert.equal((html.match(/id="thread-header"/g) || []).length, 1);
+});
+
+// #2857: message times were formatted on the server, in its time zone. They
+// carry an ISO instant so the browser can show the viewer's local time.
+test("message times carry an ISO datetime with a server-rendered fallback", async (t) => {
+  const call = await startApp(t);
+  const { html } = await call("GET", "/web/threads/t1/log");
+  const times = [...html.matchAll(/<time class="j-msg-time" datetime="([^"]+)">([^<]+)<\/time>/g)];
+  assert.ok(times.length >= 6, `expected message times, got ${times.length}`);
+  for (const [, iso, text] of times) {
+    assert.match(iso, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+    assert.match(text, /^\d{1,2}:\d\d\s?[AP]M$/);
+  }
+  assert.doesNotMatch(html, /<time class="j-msg-time">/);
 });

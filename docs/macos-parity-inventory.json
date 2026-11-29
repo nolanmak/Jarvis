@@ -595,6 +595,20 @@
     "evidence": null
   },
   {
+    "id": "cli:crm",
+    "source": "crates/augmentagent-cli/src/main.rs",
+    "linux_baseline": "augmentagent crm mcp serves the wiki CRM over stdio MCP (search_people, get_person, list_drifting, set_tags, add_note, log_interaction); romantic is stripped unless --owner; augmentagent crm tags runs the tag classifier jobs over the same pages; offline contract tests run on Linux.",
+    "macos_target": "The same stdio MCP server reads and writes the local wiki/people pages on macOS with identical write rules and owner gating.",
+    "prerequisites": [
+      "Rust CLI",
+      "A wiki directory (--wiki-dir or AUGMENTAGENT_WIKI_DIR)"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2798",
+    "test_plan": "Run cargo test -p augmentagent-wiki --test crm_contacts --test crm_mcp on Linux and macOS, then pipe an initialize + tools/list request into augmentagent --wiki-dir <synthetic wiki> crm mcp on each host.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:deft",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux exposes augmentagent deft; record its command-specific effects and authorization.",
@@ -2347,6 +2361,20 @@
     "evidence": null
   },
   {
+    "id": "route:dashboard:GET:/api/auth/mode",
+    "source": "src/dashboard.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/auth/mode with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/auth/mode with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/2806",
+    "test_plan": "Exercise GET /api/auth/mode in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:dashboard:GET:/api/repos",
     "source": "src/dashboard.ts",
     "linux_baseline": "Linux dashboard serves GET /api/repos with its current auth and response contract.",
@@ -3575,6 +3603,34 @@
     "evidence": null
   },
   {
+    "id": "unit:augmentagent-crm-tags.service",
+    "source": "systemd/augmentagent-crm-tags.service",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.service systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.service with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.service in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-crm-tags.timer",
+    "source": "systemd/augmentagent-crm-tags.timer",
+    "linux_baseline": "Linux has the augmentagent-crm-tags.timer systemd job with its current start/schedule and recovery behavior.",
+    "macos_target": "Mac has a managed launchd equivalent of augmentagent-crm-tags.timer with matching user-visible behavior.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1258",
+    "test_plan": "Install the equivalent of augmentagent-crm-tags.timer in a disposable Mac home; check trigger, status, logs, restart and recovery against Linux.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "unit:augmentagent-tone-refresh.service",
     "source": "systemd/augmentagent-tone-refresh.service",
     "linux_baseline": "Linux has the augmentagent-tone-refresh.service systemd job with its current start/schedule and recovery behavior.",
@@ -4202,6 +4258,34 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise POST /people/:slug in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/turns/:id/replay",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/turns/:id/replay/:rec/frames/:file",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/replay/:rec/frames/:file with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },
