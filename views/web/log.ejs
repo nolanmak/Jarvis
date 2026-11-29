@@ -8,6 +8,7 @@
 <% } %>
 <% const labels = { queued: 'Queued', running: 'Working', failed: 'Failed', cancelled: 'Cancelled' };
    const pills = { queued: 'j-pill-queued', running: 'j-pill-running', failed: 'j-pill-failed', cancelled: 'j-pill-cancelled' }; %>
+<% const reminderNotes = { acknowledged: 'Acknowledged: done for now.', dismissed: 'Dismissed: I will remind you next cycle.', expired: 'This reminder was already handled.' }; %>
 <% rows.forEach((r) => { %>
   <% if (r.owner) { %>
   <div class="j-msg j-msg-owner" data-turn="<%= r.turnId %>">
@@ -20,6 +21,14 @@
     <span class="j-mark j-avatar" aria-hidden="true">J</span>
     <div class="j-msg-body">
       <div class="j-prose"><%- r.answerHtml %></div>
+      <% if (r.reminder === 'open') { %>
+      <div class="j-turn-line">
+        <button type="button" class="j-chip" hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/loop" hx-vals="<%= JSON.stringify({ thread_id: thread.id, verb: 'ack' }) %>" hx-target="#log" hx-swap="outerHTML">Acknowledge</button>
+        <button type="button" class="j-chip" hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/loop" hx-vals="<%= JSON.stringify({ thread_id: thread.id, verb: 'dismiss' }) %>" hx-target="#log" hx-swap="outerHTML">Dismiss</button>
+      </div>
+      <% } else if (r.reminder) { %>
+      <p class="j-msg-time"><%= reminderNotes[r.reminder] %></p>
+      <% } %>
       <time class="j-msg-time"><%= clockTime(r.answerAt) %></time>
     </div>
   </div>

@@ -37,6 +37,8 @@ export interface ApprovalOutcome {
 export interface ThreadResult { thread: WebThread }
 export interface TurnResult { turn_id: string; status: TurnStatus }
 export interface ActionResult { outcome: ApprovalOutcome }
+export type LoopVerb = "ack" | "dismiss";
+export interface LoopResult { turn_id: string; outcome: "acknowledged" | "dismissed" | "already_handled" }
 
 /** Test and tuning hooks; production callers pass nothing. */
 export interface RequestOptions {
@@ -203,4 +205,10 @@ export async function actionResolve(
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
+}
+
+/** #2817 — Acknowledge or Dismiss a loop reminder posted in a thread. */
+export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opts?: RequestOptions): Promise<LoopResult> {
+  const res = await request("loop.resolve", args, RESPONSE_TIMEOUT_MS, opts);
+  return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
 }

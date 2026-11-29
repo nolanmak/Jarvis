@@ -119,8 +119,8 @@ test("loop posts render as Jarvis messages and open reminders offer Acknowledge 
   assert.equal((html.match(/class="j-msg j-msg-jarvis"/g) || []).length, 3);
   assert.ok(!/j-msg-owner/.test(html), "loop posts have no owner bubble");
   assert.equal((html.match(/hx-post="\/web\/turns\/loop-b\/loop"/g) || []).length, 2, "Acknowledge and Dismiss");
-  assert.match(html, /"verb":"ack"/);
-  assert.match(html, /"verb":"dismiss"/);
+  assert.match(html, /&#34;verb&#34;:&#34;ack&#34;/);
+  assert.match(html, /&#34;verb&#34;:&#34;dismiss&#34;/);
   assert.ok(!/\/web\/turns\/loop-c\/loop/.test(html), "a resolved reminder has no buttons");
   assert.match(html, /Acknowledged/);
   assert.ok(!/\/web\/turns\/loop-a\/loop/.test(html), "a plain result has no buttons");
