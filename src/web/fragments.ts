@@ -7,9 +7,11 @@ import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
+import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
   createThread,
@@ -108,8 +110,31 @@ export function cardSubject(a: { platform?: string; subject?: string | null }): 
 }
 
 function approvalsLocals(freshId?: string) {
-  const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel, cardSubject, freshId };
+  const { actions, scheduled } = listApprovals();
+  const now = Date.now();
+  const zone = ownerZone();
+  return {
+    actions,
+    scheduled,
+    shortTime,
+    now,
+    renderPlainText,
+    stripDraftAnnotations,
+    platformLabel,
+    cardRecipients,
+    cardSubject,
+    freshId,
+    // #2816 — the Schedule picker and send times, in the owner's zone.
+    schedulePresets: WEB_SCHEDULE_PRESETS,
+    zoneLabel: zoneAbbreviation(zone, now),
+    sendTime: (ms: number) => formatSendTime(ms, zone),
+    sendsIn: (ms: number) => sendsIn(ms, now),
+  };
+}
+
+/** Non-blank form text, else undefined. */
+function formText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
@@ -226,9 +251,11 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.post("/web/approvals/:id", handle(async (req, res) => {
     // An empty revise note box rides along with every verb; drop it.
-    const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note : undefined;
+    const note = formText(req.body?.note);
+    // #2816 — a preset chip posts `when`; the custom box posts `when_text`.
+    const when = formText(req.body?.when) ?? formText(req.body?.when_text);
     const actionId = String(req.params.id);
-    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note });
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when });
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
     // A revised card stays in the list with new text: mark it so it is
     // highlighted and scrolled into view instead of looking unchanged.
