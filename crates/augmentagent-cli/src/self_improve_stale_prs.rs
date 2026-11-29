@@ -103,7 +103,6 @@ pub(super) enum Base {
 pub(super) enum Step {
     Close(String),
     Retarget,
-    MarkReady,
     UpdateBranch,
     ResolveConflicts,
     FixChecks,
@@ -300,9 +299,6 @@ pub(super) fn next_step(pr: &Pr, ahead: u64, base: &Base, tracked: &Tracked) -> 
     if tracked.rounds >= MAX_ROUNDS {
         return Step::GiveUp(format!("{MAX_ROUNDS} builder rounds did not get it to a mergeable state"));
     }
-    if pr.draft {
-        return Step::MarkReady;
-    }
     if pr.conflicting || pr.merge_state == "DIRTY" {
         return Step::ResolveConflicts;
     }
@@ -317,6 +313,36 @@ pub(super) fn next_step(pr: &Pr, ahead: u64, base: &Base, tracked: &Tracked) -> 
         },
         other => Step::Wait(format!("GitHub has not computed mergeability yet ({other})")),
     }
+}
+
+/// The state of a PR's required checks, from `gh pr checks --required --json bucket`.
+pub(super) fn required_state(raw: &str) -> Checks {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(raw).unwrap_or_default();
+    let has = |bucket: &str| rows.iter().any(|row| row["bucket"].as_str() == Some(bucket));
+    if has("fail") {
+        Checks::Red
+    } else if has("cancel") {
+        Checks::Cancelled
+    } else if rows.is_empty() || has("pending") {
+        Checks::Pending
+    } else {
+        Checks::Green
+    }
+}
+
+/// How a held draft would stand if it were ready. GitHub reports a draft's
+/// merge state only as `DRAFT`, so it is rebuilt from what the sweep can see.
+pub(super) fn held_view(pr: &Pr, behind: u64, required: Checks) -> Pr {
+    let merge_state = if pr.conflicting {
+        "DIRTY"
+    } else if behind > 0 {
+        "BEHIND"
+    } else if required == Checks::Green {
+        "CLEAN"
+    } else {
+        "BLOCKED"
+    };
+    Pr { draft: false, merge_state: merge_state.into(), checks: required, ..pr.clone() }
 }
 
 /// The workflow runs behind a PR's cancelled checks, from `gh pr checks --json bucket,link`.
@@ -417,9 +443,30 @@ impl Sweep<'_> {
         }
     }
 
-    async fn ahead_of_main(&self, oid: &str) -> Result<u64> {
+    /// How many commits `oid` has that `main` lacks, and the reverse.
+    async fn against_main(&self, oid: &str) -> Result<(u64, u64)> {
         let endpoint = format!("repos/{}/compare/{MAIN}...{oid}", self.repository);
-        self.gh(&["api", &endpoint, "--jq", ".ahead_by"]).await?.trim().parse().context("compare returned no ahead_by")
+        let raw = self.gh(&["api", &endpoint, "--jq", "\"\\(.ahead_by) \\(.behind_by)\""]).await?;
+        let mut counts = raw.split_whitespace().map(str::parse::<u64>);
+        match (counts.next(), counts.next()) {
+            (Some(Ok(ahead)), Some(Ok(behind))) => Ok((ahead, behind)),
+            _ => anyhow::bail!("compare returned no ahead_by and behind_by"),
+        }
+    }
+
+    async fn ahead_of_main(&self, oid: &str) -> Result<u64> {
+        Ok(self.against_main(oid).await?.0)
+    }
+
+    /// `gh pr checks` output. It exits non-zero while any check is pending or
+    /// failed, which is exactly when the sweep needs to read it.
+    async fn pr_checks(&self, pr: &Pr, extra: &[&str]) -> Result<String> {
+        let number = pr.number.to_string();
+        let mut args = vec!["pr", "checks", number.as_str()];
+        args.extend_from_slice(extra);
+        let (_, out, err) = run(&self.gh, &args, self.root).await?;
+        anyhow::ensure!(!out.trim().is_empty(), "gh pr checks returned nothing: {}", truncate(&err, 300));
+        Ok(out)
     }
 
     async fn base_of(&self, pr: &Pr, all: &[Pr]) -> Base {
@@ -517,8 +564,7 @@ impl Sweep<'_> {
 
     /// The failed-step logs of the PR's failing checks, newest bytes kept.
     async fn failing_logs(&self, pr: &Pr) -> Result<String> {
-        let raw = self.gh(&["pr", "checks", &pr.number.to_string(), "--json", "name,bucket,link"]).await
-            .or_else(|_| Ok::<_, anyhow::Error>("[]".into()))?;
+        let raw = self.pr_checks(pr, &["--json", "name,bucket,link"]).await?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
         let mut runs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in rows.iter().filter(|row| row["bucket"].as_str() == Some("fail")) {
@@ -612,11 +658,25 @@ impl Sweep<'_> {
 
     /// Advance one PR by one step.
     async fn advance(&mut self, pr: &Pr, all: &[Pr], state: &mut State, report: &mut Report) -> Result<()> {
-        let ahead = self.ahead_of_main(&pr.head).await?;
+        let (ahead, behind) = self.against_main(&pr.head).await?;
         let base = self.base_of(pr, all).await;
         let tracked = state.prs.get(&pr.number).cloned().unwrap_or_default();
+        // The sweep holds a PR as a draft while it works on it, so nothing
+        // else merges it before the reviewer approves.
+        let held = pr.draft;
+        let view;
+        let pr = if held {
+            let required = match self.pr_checks(pr, &["--required", "--json", "bucket"]).await {
+                Ok(raw) => required_state(&raw),
+                Err(_) => Checks::Pending,
+            };
+            view = held_view(pr, behind, required);
+            &view
+        } else {
+            pr
+        };
         let step = next_step(pr, ahead, &base, &tracked);
-        info!(pr = pr.number, ?step, rounds = tracked.rounds, "stale PR sweep");
+        info!(pr = pr.number, ?step, held, rounds = tracked.rounds, "stale PR sweep");
         if self.dry_run {
             report.waiting.push(pr.number);
             return Ok(());
@@ -646,16 +706,12 @@ impl Sweep<'_> {
                 self.comment(pr, &format!("retargeted from `{}` (already on `main`) to `main`.", pr.base)).await;
                 report.advanced.push(pr.number);
             }
-            Step::MarkReady => {
-                self.gh(&["pr", "ready", &number]).await?;
-                report.advanced.push(pr.number);
-            }
             Step::UpdateBranch => {
                 self.gh(&["pr", "update-branch", &number]).await?;
                 report.advanced.push(pr.number);
             }
             Step::RerunChecks => {
-                let raw = self.gh(&["pr", "checks", &number, "--json", "bucket,link"]).await?;
+                let raw = self.pr_checks(pr, &["--json", "bucket,link"]).await?;
                 for run_id in cancelled_runs(&raw) {
                     // The whole run, not `--failed`: that flag leaves cancelled jobs cancelled.
                     self.gh(&["run", "rerun", &run_id]).await?;
@@ -685,7 +741,16 @@ impl Sweep<'_> {
                 }
                 match self.approval(pr, state).await? {
                     Some(reason) => {
-                        self.gh(&["pr", "merge", &number, "--merge", "--match-head-commit", &pr.head]).await?;
+                        if held {
+                            self.gh(&["pr", "ready", &number]).await?;
+                        }
+                        if let Err(error) = self.gh(&["pr", "merge", &number, "--merge", "--match-head-commit", &pr.head]).await {
+                            // GitHub may need a moment after the PR turns ready.
+                            // It is approved, so the next run merges it.
+                            info!(pr = pr.number, "stale PR sweep: approved; merge not accepted yet: {error:#}");
+                            report.advanced.push(pr.number);
+                            return Ok(());
+                        }
                         self.comment(pr, &format!("merged after sitting {} days. Required checks were green and the \
                             reviewer approved: {reason}", pr.idle_days)).await;
                         state.prs.remove(&pr.number);
@@ -708,8 +773,8 @@ impl Sweep<'_> {
                 report.waiting.push(pr.number);
             }
             Step::GiveUp(reason) => {
-                self.comment(pr, &format!("stopping work on this PR: {reason}. It stays open and labelled \
-                    `{MANUAL_ENGINEERING_LABEL}` for a person to finish or close.")).await;
+                self.comment(pr, &format!("stopping work on this PR: {reason}. It stays open as a draft, labelled \
+                    `{MANUAL_ENGINEERING_LABEL}`, for a person to finish or close.")).await;
                 state.prs.entry(pr.number).or_default().gave_up = true;
                 report.gave_up.push(pr.number);
             }
@@ -749,9 +814,13 @@ impl Sweep<'_> {
             // Keeps the issue lanes off a PR this sweep is working.
             self.gh(&["pr", "edit", &pr.number.to_string(), "--add-label", MANUAL_ENGINEERING_LABEL]).await?;
         }
-        self.comment(pr, &format!("picked up after sitting {} days. The sweep brings it up to date with `main`, \
-            fixes conflicts and failing checks, and merges it once the required checks are green and a reviewer \
-            approves.", pr.idle_days)).await;
+        if !pr.draft {
+            // Held as a draft so nothing else merges it before the reviewer approves.
+            self.gh(&["pr", "ready", &pr.number.to_string(), "--undo"]).await?;
+        }
+        self.comment(pr, &format!("picked up after sitting {} days. The sweep holds it as a draft while it brings \
+            it up to date with `main` and fixes conflicts and failing checks. Once the required checks are green \
+            and a reviewer approves, it marks the PR ready and merges it.", pr.idle_days)).await;
         state.prs.entry(pr.number).or_default();
         Ok(true)
     }
@@ -968,7 +1037,18 @@ mod tests {
         assert!(matches!(next_step(&one(red.clone()), 3, &Base::Main, &fresh), Step::Wait(_)));
         red["statusCheckRollup"][0] = serde_json::json!({"__typename": "CheckRun", "name": "check", "status": "COMPLETED", "conclusion": "CANCELLED"});
         assert_eq!(next_step(&one(red), 3, &Base::Main, &fresh), Step::RerunChecks);
-        assert_eq!(next_step(&one(with(row(1, OLD), "isDraft", true.into())), 3, &Base::Main, &fresh), Step::MarkReady);
+        // A held draft is judged as it would stand if it were ready.
+        let draft = one(with(with(row(1, OLD), "isDraft", true.into()), "mergeStateStatus", "DRAFT".into()));
+        assert_eq!(next_step(&held_view(&draft, 0, Checks::Green), 3, &Base::Main, &fresh), Step::Review);
+        assert_eq!(next_step(&held_view(&draft, 2, Checks::Green), 3, &Base::Main, &fresh), Step::UpdateBranch);
+        assert_eq!(next_step(&held_view(&draft, 0, Checks::Red), 3, &Base::Main, &fresh), Step::FixChecks);
+        assert_eq!(next_step(&held_view(&draft, 0, Checks::Cancelled), 3, &Base::Main, &fresh), Step::RerunChecks);
+        assert!(matches!(next_step(&held_view(&draft, 0, Checks::Pending), 3, &Base::Main, &fresh), Step::Wait(_)));
+        assert_eq!(required_state(r#"[{"bucket":"pass"},{"bucket":"skipping"}]"#), Checks::Green);
+        assert_eq!(required_state(r#"[{"bucket":"pass"},{"bucket":"pending"}]"#), Checks::Pending);
+        assert_eq!(required_state(r#"[{"bucket":"pending"},{"bucket":"fail"}]"#), Checks::Red);
+        assert_eq!(required_state(r#"[{"bucket":"cancel"}]"#), Checks::Cancelled);
+        assert_eq!(required_state("[]"), Checks::Pending);
         let conflicting = one(with(row(1, OLD), "mergeable", "CONFLICTING".into()));
         assert_eq!(next_step(&conflicting, 3, &Base::Main, &fresh), Step::ResolveConflicts);
         let spent = Tracked { rounds: MAX_ROUNDS, ..Tracked::default() };
@@ -1000,8 +1080,9 @@ mod tests {
         augmentagent_test_support::write_executable(&gh, &format!(
             "#!/bin/sh\nD='{d}'\necho \"$*\" >> \"$D/gh.log\"\ncase \"$1 $2\" in\n\
              'pr list') cat \"$D/open.json\";;\n\
-             'api repos/o/r/compare/main...landed') echo 0;;\n\
-             api\\ *) echo 4;;\n\
+             'api repos/o/r/compare/main...landed') echo '0 0';;\n\
+             api\\ *) echo '4 0';;\n\
+             'pr checks') echo '[{{\"bucket\":\"pass\"}}]';;\n\
              'pr diff') echo '+fn changed() {{}}';;\n\
              'pr close'|'pr edit'|'pr comment'|'pr merge'|'pr ready'|'pr update-branch') ;;\n\
              *) exit 1;;\nesac\n", d = dir.display())).unwrap();
@@ -1029,6 +1110,7 @@ mod tests {
         assert_eq!((report.merged, report.closed), (vec![1], vec![2]));
         let calls = log(dir.path());
         assert!(calls.contains("pr edit 1 --add-label autoship-manual"), "{calls}");
+        assert!(calls.contains("pr ready 1 --undo"), "held as a draft while it is worked: {calls}");
         assert!(calls.contains("pr merge 1 --merge --match-head-commit head1"), "{calls}");
         assert!(calls.contains("pr close 2 --comment"), "{calls}");
         for untouched in ["pr edit 3", "pr merge 3", "pr edit 4", "pr merge 4"] {
@@ -1132,21 +1214,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_base_that_landed_is_retargeted_and_a_draft_is_readied() {
+    async fn a_landed_base_is_retargeted_and_a_held_draft_is_readied_only_to_merge() {
         let dir = tempfile::tempdir().unwrap();
         let mut stacked = with(row(1, OLD), "baseRefName", "feat/gone".into());
         stacked["baseRefOid"] = "landed".into();
         let gh = fake_gh(dir.path(), serde_json::json!([stacked, with(row(2, OLD), "isDraft", true.into())]));
         let agent = agent("VERDICT: APPROVE | ok");
         let report = pass(dir.path(), &gh, &agent).await;
-        assert_eq!(report.advanced, vec![1, 2]);
+        assert_eq!((report.advanced, report.merged), (vec![1], vec![2]));
         let calls = log(dir.path());
-        assert!(calls.contains("pr edit 1 --base main") && calls.contains("pr ready 2"), "{calls}");
-        assert!(agent.calls.lock().unwrap().is_empty(), "no model call for mechanical steps");
-        // Still tracked, so the next run keeps working them without a new scan.
-        let state = State::load(&dir.path().join("state.json"));
-        assert_eq!(state.prs.len(), 2);
-        assert!(state.last_scan_ms.is_some());
+        assert!(calls.contains("pr edit 1 --base main"), "{calls}");
+        // A ready PR is held as a draft while it is worked.
+        assert!(calls.contains("pr ready 1 --undo"), "{calls}");
+        // The draft's required checks are green and it is current, so it is
+        // reviewed as a draft and only then marked ready and merged.
+        let ready = calls.find("pr ready 2").expect("the approved draft is marked ready");
+        let merge = calls.find("pr merge 2 --merge --match-head-commit head2").expect("and merged");
+        assert!(calls.find("pr diff 2").is_some_and(|review| review < ready) && ready < merge, "{calls}");
+        assert!(!calls.contains("pr ready 2 --undo"), "{calls}");
+        assert_eq!(agent.calls.lock().unwrap().as_slice(), ["review:Pull request #2: t"]);
+        // The retargeted PR is still tracked, so the next run keeps working it.
+        assert_eq!(State::load(&dir.path().join("state.json")).prs.len(), 1);
     }
 
     #[tokio::test]

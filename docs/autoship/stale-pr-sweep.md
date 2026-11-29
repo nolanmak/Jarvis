@@ -19,7 +19,10 @@ earlier, worked any further: no label, comment, push, close or merge. If such
 a source issue cannot be read, the PR is left for a later run.
 
 A picked-up PR is labelled `autoship-manual`, which keeps the issue lanes off
-it, and gets a comment saying the sweep has it. From then on the sweep works
+it, is converted to a draft if it was ready, and gets a comment saying the sweep
+has it. The draft is the hold: other merge automation skips drafts, so nothing
+merges the PR before the reviewer approves. The sweep marks it ready only at the
+moment it merges. From then on the sweep works
 that PR on every run until it is merged, closed or given up.
 
 ## What one run does to a PR
@@ -31,13 +34,12 @@ Each run takes the single next step for each PR it is working:
 | No commit that `main` lacks | Close with a comment. The branch is kept. |
 | Base branch already on `main` | Retarget to `main`. |
 | Stacked on an open PR | Wait for the parent. Not picked up until then. |
-| Draft | Mark ready for review. |
 | Behind `main` | Update the branch. |
 | Conflicts with `main` | Merge `main`; the builder resolves the conflicts; push. |
 | Required checks failing | The builder fixes them from the failed CI logs; push. |
 | Required checks running | Wait. |
 | Required checks cancelled | Re-run the cancelled runs. |
-| Required checks green | A reviewer reads the diff. On approve, merge. On reject, the builder fixes the finding next run. |
+| Required checks green | A reviewer reads the diff. On approve, mark ready and merge. On reject, the builder fixes the finding next run. |
 
 A finding survives a head that moved without a builder touching the change,
 such as a merge of `main`, and is dropped by the next builder round, whatever
