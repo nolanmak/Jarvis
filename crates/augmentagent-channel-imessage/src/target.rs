@@ -47,7 +47,7 @@ impl std::fmt::Display for TargetError {
             Self::ServiceUnsupported(s) => {
                 write!(
                     f,
-                    "{s} conversations are not supported; only iMessage can be sent"
+                    "{s} conversations are not supported; only iMessage or SMS can be sent"
                 )
             }
         }
@@ -80,7 +80,7 @@ pub fn resolve_target(
         .iter()
         .find(|c| c.identifier == identifier)
         .ok_or(TargetError::UnknownConversation)?;
-    if conv.service != "iMessage" {
+    if conv.service != "iMessage" && conv.service != "SMS" {
         return Err(TargetError::ServiceUnsupported(conv.service.clone()));
     }
     let (target, kind) = if conv.is_group() {
@@ -190,14 +190,19 @@ mod tests {
     }
 
     #[test]
-    fn sms_and_rcs_are_refused() {
-        for svc in ["SMS", "RCS"] {
-            let convs = [conv(PHONE, svc, &[PHONE])];
-            assert_eq!(
-                resolve_target(&format!("imessage:{PHONE}"), &convs),
-                Err(TargetError::ServiceUnsupported(svc.into()))
-            );
-        }
+    fn one_to_one_sms_is_accepted_but_rcs_is_refused() {
+        let sms = [conv(PHONE, "SMS", &[PHONE])];
+        assert_eq!(
+            resolve_target(&format!("imessage:{PHONE}"), &sms)
+                .unwrap()
+                .service,
+            "SMS"
+        );
+        let rcs = [conv(PHONE, "RCS", &[PHONE])];
+        assert_eq!(
+            resolve_target(&format!("imessage:{PHONE}"), &rcs),
+            Err(TargetError::ServiceUnsupported("RCS".into()))
+        );
     }
 
     #[test]

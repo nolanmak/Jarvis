@@ -230,13 +230,18 @@ over SSH to a Linux agent. The agent host holds no credentials for the Mac.
 ```dotenv
 AUGMENTAGENT_IMESSAGE_REPO_DIR=/absolute/path/to/private/imessage-bundle
 AUGMENTAGENT_IMESSAGE_SEND_ENABLED=1
+# SMS relay is separately opt-in; it is off by default.
+AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED=1
 # Optional: poll the bundle more often than every 30 minutes.
 AUGMENTAGENT_IMESSAGE_POLL_SECS=120
 ```
 
 `AUGMENTAGENT_IMESSAGE_SEND_ENABLED` is the kill-switch. While it is unset or
 `0`, Approve refuses and the outbox hands nothing to the Mac. Restart the
-daemon after changing it.
+daemon after changing it. Existing one-to-one SMS conversations can create approval
+cards, but their approved rows remain queued until
+`AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED=1` is also set. RCS remains
+unsupported; compose is limited to one-to-one conversations.
 
 Conversations are opt-in in both directions. Use the conversation identifier
 from the bundle index: a phone number or Apple ID email for a 1:1 chat.
@@ -330,7 +335,7 @@ the card, then the send interval once you approve.
 
 ### Limits
 
-- iMessage conversations, text only. SMS and RCS conversations are
+- iMessage and existing one-to-one SMS conversations, text only. RCS conversations are
   refused. Group chats need a `chat_guid` in the bundle index (written by
   this exporter, not by older jobs) and their own `allow-outbound` entry;
   a group without a `chat_guid` still gets a card, but Approve is refused.
