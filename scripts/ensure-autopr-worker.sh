@@ -187,6 +187,23 @@ if dry not in ('true','false'):raise RuntimeError('invalid worker dry-run settin
 high=setting('MemoryHigh','AUGMENTAGENT_UNIT_MEMORY_HIGH','8G')
 maximum=setting('MemoryMax','AUGMENTAGENT_UNIT_MEMORY_MAX','10G')
 tasks=setting('TasksMax','AUGMENTAGENT_UNIT_TASKS_MAX','2048')
+# The daemon and the worker share the slice. Cap the worker a fixed reserve
+# below the slice so its builds are throttled first and the daemon (Discord,
+# channels) always keeps headroom (2026-11-30: a full slice froze the daemon).
+def to_bytes(value):
+ if value=='infinity':return None
+ number,suffix=re.fullmatch(r'([0-9]+)([KMGTPE]?)',value).groups()
+ return int(number)*1024**('KMGTPE'.index(suffix)+1 if suffix else 0)
+reserve_text=os.environ.get('AUGMENTAGENT_DAEMON_MEMORY_RESERVE') or '3G'
+if not re.fullmatch(r'[0-9]+[KMGTPE]?',reserve_text):raise RuntimeError('invalid daemon memory reserve')
+reserve=to_bytes(reserve_text)
+def worker_limit(value):
+ total=to_bytes(value)
+ # Too small a budget to split: keep the old shared behaviour.
+ if total is None or total<=2*reserve:return value
+ return str(total-reserve)
+worker_high=worker_limit(high)
+worker_max=worker_limit(maximum)
 # Keep the existing aggregate CPU ceiling across both services. systemctl
 # exposes a human duration per second, e.g. 4s means 400 percent.
 quota=show('CPUQuotaPerSecUSec') or 'infinity'
@@ -207,7 +224,7 @@ values={'REPO_ROOT':escaped(str(repo)), 'WORKING_DIR':str(repo).replace('%','%%'
  'LOG_DIR':str(log_dir).replace('%','%%'),
  'SERVICE_PATH':escaped(os.environ.get('PATH','/usr/bin:/bin')), 'DRY_RUN':dry,
  'EXTRA_ENV':'\n'.join(extra),
- 'MEMORY_HIGH':high,'MEMORY_MAX':maximum,'TASKS_MAX':tasks,
+ 'MEMORY_HIGH':worker_high,'MEMORY_MAX':worker_max,'TASKS_MAX':tasks,
  'DELEGATION':delegation,'CPU_QUOTA':cpu,
  'NOFILE':setting('LimitNOFILE','AUGMENTAGENT_UNIT_NOFILE','4096')}
 template=(repo/'scripts/systemd/augmentagent-autopr.service').read_text()
@@ -223,6 +240,9 @@ MemorySwapMax=0
 TasksMax={tasks}
 {cpu}
 ''')
+for name in ('augmentagent-liveness.service','augmentagent-liveness.timer'):
+ unit=(repo/'scripts/systemd'/name).read_text().replace('@REPO_ROOT@',escaped(str(repo)))
+ write(unit_dir/name,'# Managed by ensure-autopr-worker.sh\n'+unit)
 write(unit_dir/'augmentagent.service.d/autoship-worker.conf',f'''# Managed by ensure-autopr-worker.sh
 [Unit]
 Wants=augmentagent-autopr.service
@@ -242,6 +262,7 @@ try:
   replace(path,data);written.append(path)
  subprocess.run(['systemctl','--user','daemon-reload'],check=True)
  subprocess.run(['systemctl','--user','enable','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
+ subprocess.run(['systemctl','--user','enable','augmentagent-liveness.timer'],check=True,stdout=subprocess.DEVNULL)
 except BaseException:
  for path in reversed(written):
   if path.read_bytes()!=plan[path]:raise RuntimeError('preserving concurrently changed unit '+str(path))
