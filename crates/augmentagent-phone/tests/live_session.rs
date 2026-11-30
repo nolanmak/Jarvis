@@ -1,4 +1,4 @@
-use augmentagent_phone::live_session::{LiveError, LiveInput, LiveSession, LiveState};
+use augmentagent_phone::live_session::{LiveError, LiveInput, LiveRejection, LiveSession, LiveState};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -259,8 +259,14 @@ fn probed_nonfatal_rejection_preserves_session_and_only_correlated_commands_can_
                 "a definitively rejected reference must not destroy a usable session"
             );
             assert_eq!(s.state(), LiveState::Active);
-            if mode=="uncorrelated" {assert!(matches!(result.unwrap(),LiveInput::Ignored));}
-            else {assert!(matches!(result.unwrap(),LiveInput::CommentaryRejected{..}));}
+            let LiveInput::Rejected(rejection) = result.unwrap() else {
+                panic!("a documented rejection must stay observable as rejection evidence")
+            };
+            assert_eq!(
+                rejection.repair_target().is_some(),
+                mode == "recoverable",
+                "only a correlated delegated command may be rerouted"
+            );
             assert!(s.audio(&[255; 160]).is_ok());
         } else {
             let e = result.err().expect("unproven recovery remains terminal");
@@ -268,4 +274,74 @@ fn probed_nonfatal_rejection_preserves_session_and_only_correlated_commands_can_
             assert!(!e.to_string().contains("private"));
         }
     }
+}
+
+fn rejection(client_event_id: &Value) -> String {
+    json!({"type":"error","error":{"type":"invalid_request_error","code":null,
+    "param":"delegation_id","client_event_id":client_event_id,
+    "message":"Unknown client or Decision delegation."}})
+    .to_string()
+}
+fn retained(rejection: &LiveRejection) -> String {
+    format!(
+        "{} {} {:?} {:?} {:?} {:?}",
+        rejection.category,
+        rejection.command,
+        rejection.delegated,
+        rejection.client_event_id,
+        rejection.command_bytes,
+        rejection.command_age_ms
+    )
+}
+#[test]
+fn rejection_evidence_is_allowlisted_and_a_replayed_rejection_cannot_repair_twice() {
+    let mut s = active();
+    s.receive(&json!({"type":"session.delegation.created","event_id":"delegated","offset_ms":1,
+        "delegation":{"id":"del-synthetic","type":"delegation","target":"client"}}).to_string())
+    .unwrap();
+    let content = "Synthetic deadline is Tuesday at 5 PM.";
+    let sent = s.commentary("del-synthetic", content).unwrap();
+    let LiveInput::Rejected(first) = s.receive(&rejection(&sent["event_id"])).unwrap() else {
+        panic!("the documented rejection must surface content-free evidence")
+    };
+    assert_eq!(first.category, "delegation_reference");
+    assert_eq!(first.command, "commentary");
+    assert!(first.delegated);
+    assert_eq!(first.command_bytes, Some(content.len()));
+    assert!(first.command_age_ms.is_some_and(|ms| ms < 5_000));
+    assert_eq!(first.repair_target(), sent["event_id"].as_str());
+    let evidence = retained(&first);
+    assert!(!evidence.contains("Unknown client") && !evidence.contains(content));
+    assert!(!evidence.contains("delegation_id") && !evidence.contains("invalid_request_error"));
+    // A replayed rejection must not create a second retained observation or
+    // hand the same pending result to a second repair.
+    assert!(matches!(
+        s.receive(&rejection(&sent["event_id"])).unwrap(),
+        LiveInput::Ignored
+    ));
+    assert_eq!(s.state(), LiveState::Active);
+    assert!(s.audio(&[255; 160]).is_ok());
+}
+#[test]
+fn a_rejected_nondelegated_command_is_recorded_without_any_resend() {
+    let mut s = active();
+    let sent = s.audio(&[255; 160]).unwrap();
+    let LiveInput::Rejected(rejected) = s.receive(&rejection(&sent["event_id"])).unwrap() else {
+        panic!("a correlated audio rejection must stay nonfatal evidence")
+    };
+    assert_eq!(rejected.command, "audio");
+    assert!(!rejected.delegated);
+    assert_eq!(rejected.command_bytes, Some(160));
+    assert_eq!(rejected.client_event_id.as_deref(), sent["event_id"].as_str());
+    assert_eq!(
+        rejected.repair_target(),
+        None,
+        "only a delegated result reference may be rerouted"
+    );
+    assert!(matches!(
+        s.receive(&rejection(&sent["event_id"])).unwrap(),
+        LiveInput::Ignored
+    ));
+    assert_eq!(s.state(), LiveState::Active);
+    assert!(s.audio(&[255; 160]).is_ok());
 }
