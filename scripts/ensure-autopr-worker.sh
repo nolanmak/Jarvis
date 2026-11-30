@@ -1,10 +1,100 @@
 #!/usr/bin/env bash
-# Provision independently of daemon restart. Starting the worker is ordered
-# after the daemon so a legacy embedded loop is not duplicated at migration.
+# Provision the auto-ship worker (`augmentagent auto-pr-worker`) independently
+# of daemon restart. It is auto-ship's only execution path (#2275): systemd
+# runs it as augmentagent-autopr.service on Linux and launchd runs it as the
+# com.nolanmak.augmentagent.autopr LaunchAgent on macOS. The daemon never
+# hosts the loop, whatever AUGMENTAGENT_AUTOPR_EXTERNAL says.
 set -euo pipefail
-[ "$(uname -s)" = Linux ] || exit 0
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export REPO_ROOT
+
+# macOS mirror of scripts/systemd/augmentagent-autopr.service: same command,
+# working directory, environment (the daemon job's, plus the repo .env the
+# binary loads itself), logs and restart policy. KeepAlive restarts on any
+# non-zero exit, including 75 (load the updated executable), and leaves a
+# disabled worker's clean exit 0 stopped. ThrottleInterval mirrors RestartSec.
+ensure_macos() {
+  local label="com.nolanmak.augmentagent.autopr"
+  local agents="$HOME/Library/LaunchAgents"
+  local plist="$agents/$label.plist"
+  local log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/augmentagent"
+  # shellcheck source=lib/launchd-install.sh
+  source "$REPO_ROOT/scripts/lib/launchd-install.sh"
+  mkdir -p "$agents" "$log_dir"
+  python3 "$REPO_ROOT/scripts/secure-release-executables.py" "$REPO_ROOT/target/release"
+  local candidate status=0
+  candidate="$(launchd_candidate "$plist")"
+  python3 - "$plist" "$agents/com.nolanmak.augmentagent.plist" "$candidate" "$log_dir" "$label" <<'PY' || status=$?
+import os, plistlib, sys
+plist, daemon, candidate, log_dir, label = sys.argv[1:]
+repo, home = os.environ['REPO_ROOT'], os.environ['HOME']
+marker = b'<!-- Managed by ensure-autopr-worker.sh -->'
+try:
+    with open(daemon, 'rb') as f: job = plistlib.load(f)
+except FileNotFoundError:
+    job = {}
+arguments = job.get('ProgramArguments', [])
+dry = os.environ.get('AUGMENTAGENT_AUTOSTART_DRY_RUN')
+if dry is None:
+    dry = next((arguments[i + 1] for i, a in enumerate(arguments[:-1]) if a == '--dry-run'), 'true')
+if dry not in ('true', 'false'):
+    sys.exit('invalid worker dry-run setting')
+if os.environ.get('AUGMENTAGENT_NATIVE_VM_POLICY'):
+    print('native VM policy selection is Linux-only; not applied to the macOS worker', file=sys.stderr)
+environment = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'RUST_LOG': 'info', 'HOME': home}
+environment.update({k: str(v) for k, v in job.get('EnvironmentVariables', {}).items()})
+environment.pop('AUGMENTAGENT_AUTOPR_EXTERNAL', None)
+data = plistlib.dumps({
+    'Label': label,
+    'WorkingDirectory': repo,
+    'ProgramArguments': [repo + '/scripts/run-rs.sh', 'auto-pr-worker', '--dry-run', dry],
+    'EnvironmentVariables': environment,
+    'RunAtLoad': True,
+    'KeepAlive': {'SuccessfulExit': False, 'Crashed': True},
+    'ThrottleInterval': 3,
+    'StandardOutPath': log_dir + '/stdout.log',
+    'StandardErrorPath': log_dir + '/stderr.log',
+})
+declaration, rest = data.split(b'\n', 1)
+data = declaration + b'\n' + marker + b'\n' + rest
+if os.path.lexists(plist):
+    with open(plist, 'rb') as f: previous = f.read()
+    if marker not in previous:
+        sys.exit('preserving unmanaged launchd job ' + plist)
+    if previous == data:
+        sys.exit(10)
+with open(candidate, 'wb') as f: f.write(data)
+PY
+  case "$status" in
+    0) ;;
+    10)
+      rm -f "$candidate"
+      # Unchanged and loaded: leave the running worker alone. It reloads a
+      # new executable itself at its next clean boundary (exit 75).
+      if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then return 0; fi
+      cp -p "$plist" "$candidate" ;;
+    *) rm -f "$candidate"; return 1 ;;
+  esac
+  launchd_install "$label" "$plist" "$candidate" false
+}
+
+case "$(uname -s)" in
+  Linux) ;;
+  Darwin) ensure_macos; exit ;;
+  *) exit 0 ;;
+esac
+# #2468 — once a pinned build is installed, the worker runs it through
+# scripts/run-autoship-pinned.sh and watches the pinned stamp instead of
+# built-commit, so main deploys do not reload it. Unpinned: run-rs.sh.
+AUTOSHIP_PINNED_BINARY=""; AUTOSHIP_PINNED_STAMP=""
+if [ -f "$REPO_ROOT/scripts/lib/autoship-pin.sh" ]; then
+  # shellcheck source=lib/autoship-pin.sh
+  . "$REPO_ROOT/scripts/lib/autoship-pin.sh"
+  if autoship_pin_enabled && autoship_pin_ready; then
+    AUTOSHIP_PINNED_BINARY="$(autoship_pin_binary)"; AUTOSHIP_PINNED_STAMP="$(autoship_pin_stamp)"
+  fi
+fi
+export AUTOSHIP_PINNED_BINARY AUTOSHIP_PINNED_STAMP
 python3 - <<'PY'
 import os, pathlib, re, shlex, subprocess, tempfile, json, stat
 repo=pathlib.Path(os.environ['REPO_ROOT'])
@@ -83,6 +173,11 @@ if selected:
  value=selected.replace('\\','\\\\').replace('"','\\"')
  selection_text='# Managed by ensure-autopr-worker.sh\nAUGMENTAGENT_NATIVE_VM_POLICY="'+value+'"\n'
 shared_environment=environment_file(str(selection),True,literal=True)
+pinned=os.environ.get('AUTOSHIP_PINNED_BINARY','')
+launcher='run-autoship-pinned.sh' if pinned else 'run-rs.sh'
+if pinned:
+ extra.append('Environment="AUGMENTAGENT_AUTOSHIP_PINNED_BINARY='+escaped(pinned)+'"')
+ extra.append('Environment="AUGMENTAGENT_AUTOSHIP_DEPLOY_STAMP='+escaped(os.environ['AUTOSHIP_PINNED_STAMP'])+'"')
 extra.append(shared_environment)
 dry=os.environ.get('AUGMENTAGENT_AUTOSTART_DRY_RUN')
 if dry is None:
@@ -92,6 +187,23 @@ if dry not in ('true','false'):raise RuntimeError('invalid worker dry-run settin
 high=setting('MemoryHigh','AUGMENTAGENT_UNIT_MEMORY_HIGH','8G')
 maximum=setting('MemoryMax','AUGMENTAGENT_UNIT_MEMORY_MAX','10G')
 tasks=setting('TasksMax','AUGMENTAGENT_UNIT_TASKS_MAX','2048')
+# The daemon and the worker share the slice. Cap the worker a fixed reserve
+# below the slice so its builds are throttled first and the daemon (Discord,
+# channels) always keeps headroom (2026-11-30: a full slice froze the daemon).
+def to_bytes(value):
+ if value=='infinity':return None
+ number,suffix=re.fullmatch(r'([0-9]+)([KMGTPE]?)',value).groups()
+ return int(number)*1024**('KMGTPE'.index(suffix)+1 if suffix else 0)
+reserve_text=os.environ.get('AUGMENTAGENT_DAEMON_MEMORY_RESERVE') or '3G'
+if not re.fullmatch(r'[0-9]+[KMGTPE]?',reserve_text):raise RuntimeError('invalid daemon memory reserve')
+reserve=to_bytes(reserve_text)
+def worker_limit(value):
+ total=to_bytes(value)
+ # Too small a budget to split: keep the old shared behaviour.
+ if total is None or total<=2*reserve:return value
+ return str(total-reserve)
+worker_high=worker_limit(high)
+worker_max=worker_limit(maximum)
 # Keep the existing aggregate CPU ceiling across both services. systemctl
 # exposes a human duration per second, e.g. 4s means 400 percent.
 quota=show('CPUQuotaPerSecUSec') or 'infinity'
@@ -108,11 +220,11 @@ if show('Delegate')=='yes':
  delegation='Delegate=cpu memory pids\nDelegateSubgroup=daemon'
 # Path-valued directives consume a whole path, not a shell-style quoted
 # word. ExecStart and Environment use the quoted-word parser instead.
-values={'REPO_ROOT':escaped(str(repo)), 'WORKING_DIR':str(repo).replace('%','%%'),
+values={'REPO_ROOT':escaped(str(repo)), 'WORKING_DIR':str(repo).replace('%','%%'),'LAUNCHER':launcher,
  'LOG_DIR':str(log_dir).replace('%','%%'),
  'SERVICE_PATH':escaped(os.environ.get('PATH','/usr/bin:/bin')), 'DRY_RUN':dry,
  'EXTRA_ENV':'\n'.join(extra),
- 'MEMORY_HIGH':high,'MEMORY_MAX':maximum,'TASKS_MAX':tasks,
+ 'MEMORY_HIGH':worker_high,'MEMORY_MAX':worker_max,'TASKS_MAX':tasks,
  'DELEGATION':delegation,'CPU_QUOTA':cpu,
  'NOFILE':setting('LimitNOFILE','AUGMENTAGENT_UNIT_NOFILE','4096')}
 template=(repo/'scripts/systemd/augmentagent-autopr.service').read_text()
@@ -128,11 +240,13 @@ MemorySwapMax=0
 TasksMax={tasks}
 {cpu}
 ''')
+for name in ('augmentagent-liveness.service','augmentagent-liveness.timer'):
+ unit=(repo/'scripts/systemd'/name).read_text().replace('@REPO_ROOT@',escaped(str(repo)))
+ write(unit_dir/name,'# Managed by ensure-autopr-worker.sh\n'+unit)
 write(unit_dir/'augmentagent.service.d/autoship-worker.conf',f'''# Managed by ensure-autopr-worker.sh
 [Unit]
 Wants=augmentagent-autopr.service
 [Service]
-Environment=AUGMENTAGENT_AUTOPR_EXTERNAL=1
 {shared_environment}
 Slice=augmentagent-runtime.slice
 ''')
@@ -148,6 +262,7 @@ try:
   replace(path,data);written.append(path)
  subprocess.run(['systemctl','--user','daemon-reload'],check=True)
  subprocess.run(['systemctl','--user','enable','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
+ subprocess.run(['systemctl','--user','enable','augmentagent-liveness.timer'],check=True,stdout=subprocess.DEVNULL)
 except BaseException:
  for path in reversed(written):
   if path.read_bytes()!=plan[path]:raise RuntimeError('preserving concurrently changed unit '+str(path))

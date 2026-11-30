@@ -6,6 +6,11 @@ use augmentagent_store::{
 };
 use sha2::{Digest, Sha256};
 
+/// The refusal when a decision is already recorded or another click's
+/// operation is still in flight. Nothing ran; the web maps it to
+/// `already_in_progress` (#2816).
+pub const IN_FLIGHT_GUARD_MESSAGE: &str = "This interaction was already recorded, or this action has an in-progress/unconfirmed operation. Check approval history and the provider before retrying; nothing was repeated.";
+
 pub fn context(store: &Store) -> anyhow::Result<String> {
     let records = store.approval_history(None, 20, None)?;
     if records.is_empty() {
@@ -129,7 +134,7 @@ impl ReplyApprover {
         };
         let seq=match self.store.begin_approval(id,&ctx,verb,&revision,&kind,&summary) {
             Ok(Some(seq))=>seq,
-            Ok(None)=>return ApprovalActionOutcome::Failed{message:"This interaction was already recorded, or this action has an in-progress/unconfirmed operation. Check approval history and the provider before retrying; nothing was repeated.".into()},
+            Ok(None)=>return ApprovalActionOutcome::Failed{message:IN_FLIGHT_GUARD_MESSAGE.into()},
             Err(_)=>return ApprovalActionOutcome::Failed{message:"Approval history could not be saved; nothing executed.".into()},
         };
         // An own-response RSVP is idempotent: a failure is safe to retry, so
@@ -142,12 +147,14 @@ impl ReplyApprover {
             ApprovalActionOutcome::CalendarCreated {
                 event_id,
                 html_link,
+                join_url,
                 ..
             } => (
                 "completed",
                 format!(
-                    "event_id={event_id}; link={}",
-                    html_link.as_deref().unwrap_or("")
+                    "event_id={event_id}; link={}; meet={}",
+                    html_link.as_deref().unwrap_or(""),
+                    join_url.as_deref().unwrap_or("")
                 ),
             ),
             ApprovalActionOutcome::CalendarResponded { response, .. } => {

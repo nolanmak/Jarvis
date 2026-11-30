@@ -35,6 +35,37 @@ pub struct Email {
     pub kind: String,
 }
 
+/// #1721 — whether a stored chat row's conversation is a group or a 1:1, as
+/// the source adapter positively stated it. A row an adapter could not
+/// classify carries no value, and the teammate-coverage rule (#1700) then
+/// refuses to retire a card rather than inferring group membership from how
+/// many senders happen to appear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationKind {
+    Group,
+    OneToOne,
+}
+
+impl ConversationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConversationKind::Group => "group",
+            ConversationKind::OneToOne => "one_to_one",
+        }
+    }
+
+    /// `None` for anything this build does not recognise, so a value written
+    /// by a newer build reads as unclassified rather than as a group.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "group" => Some(ConversationKind::Group),
+            "one_to_one" => Some(ConversationKind::OneToOne),
+            _ => None,
+        }
+    }
+}
+
 fn default_platform() -> String {
     "gmail".into()
 }

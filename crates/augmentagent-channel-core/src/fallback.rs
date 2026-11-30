@@ -48,6 +48,7 @@ use chrono::Utc;
 use tracing::{info, warn};
 
 use crate::cooldown::CooldownLatch;
+use crate::gateway_breaker::{GatewayBreaker, RouteDecision, RoutedOutcome};
 use crate::providers::{allowed_for, bin_resolves, chain_from_env, classify, ProviderKind};
 use crate::reasoner::{ClaudeCliReasoner, Reasoner, ReasonerError, ReasonerOpts};
 
@@ -115,6 +116,9 @@ fn unrecognised_strike_window() -> chrono::Duration {
 fn max_ratelimit_latch(kind: ProviderKind) -> chrono::Duration {
     match kind {
         ProviderKind::Claude => chrono::Duration::hours(6),
+        // Nothing else can answer a yolo turn, so a long latch would leave
+        // the thread dead; the vendor's limits reset well within the hour.
+        ProviderKind::Yolo => chrono::Duration::hours(1),
         _ => chrono::Duration::days(8),
     }
 }
@@ -122,6 +126,25 @@ fn max_ratelimit_latch(kind: ProviderKind) -> chrono::Duration {
 struct Entry {
     kind: ProviderKind,
     reasoner: Arc<dyn Reasoner>,
+}
+
+/// The gateway breaker that belongs with `latch`: one cooldown file holds
+/// both the provider cooldowns and the gateway's state (#2400).
+fn breaker_for(latch: &CooldownLatch) -> GatewayBreaker {
+    GatewayBreaker::at(latch.path().to_path_buf())
+}
+
+/// What the breaker makes of one routed call. A failure is classified from
+/// its typed provider detail where there is one, so the status the gateway
+/// reported survives the anyhow chain.
+fn routed_outcome(res: &anyhow::Result<String>) -> RoutedOutcome {
+    match res {
+        Ok(_) => RoutedOutcome::Success,
+        Err(err) => RoutedOutcome::classify_failure(
+            true,
+            &ReasonerError::find_in(err).map_or_else(|| format!("{err:#}"), |re| re.to_string()),
+        ),
+    }
 }
 
 #[derive(Default)]
@@ -147,6 +170,10 @@ pub struct FallbackReasoner {
     gateway_only: Vec<ProviderKind>,
     workflow_native_only: bool,
     latch: CooldownLatch,
+    /// #2401 — the shared model-gateway breaker, on the same file as
+    /// `latch`, so every reasoner in this process and the next one after a
+    /// restart read one gateway state.
+    breaker: GatewayBreaker,
     /// #803 — resource accounting for this instance: `(provider, calls
     /// attempted, calls that returned Ok)`, in chain order of first use. The
     /// auto-PR loop builds one reasoner per attempt, so this IS the attempt's
@@ -210,6 +237,8 @@ pub fn native_ineligible_reason(kind: ProviderKind) -> Option<String> {
             None
         }
         ProviderKind::Qwen | ProviderKind::Glm => Some("Runpod profile requires a configured model gateway".into()),
+        // Never a chain member or an independent reviewer.
+        ProviderKind::Yolo => Some("yolo runs only in yolo threads".into()),
     }
 }
 
@@ -264,11 +293,55 @@ fn unchecked_entry(kind: ProviderKind) -> Entry {
         ProviderKind::Codex => Arc::new(crate::codex::CodexCliReasoner::openai()),
         ProviderKind::Qwen | ProviderKind::Glm => Arc::new(crate::codex::CodexCliReasoner::runpod(kind)),
         ProviderKind::Gemini => Arc::new(crate::gemini::GeminiCliReasoner::new()),
+        ProviderKind::Yolo => Arc::new(crate::codex::CodexCliReasoner::yolo()),
         // Thin chat-completions client (#663 plan B — codex ≥0.148 removed
         // wire_api=chat and Cerebras has no Responses API).
         ProviderKind::Cerebras => Arc::new(crate::cerebras::CerebrasHttpReasoner::new()),
     };
     Entry { kind, reasoner }
+}
+
+/// Register the adapters the configured chain does not name; returns the
+/// kinds that are gateway-only (excluded from direct-mode dispatch).
+///
+/// Gateway adapters are pre-registered while a router is configured, even in
+/// direct mode, so the dashboard can enable routing without a restart.
+/// Without a router, native subscription adapters stay dormant for explicit
+/// selection.
+fn register_dormant(
+    entries: &mut Vec<Entry>,
+    router_configured: bool,
+    workflow: bool,
+    native: &dyn Fn(ProviderKind) -> Option<Entry>,
+    gateway: &dyn Fn(ProviderKind) -> Option<Entry>,
+) -> Vec<ProviderKind> {
+    let mut gateway_only = Vec::new();
+    for kind in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Qwen, ProviderKind::Glm] {
+        if entries.iter().any(|e| e.kind == kind) {
+            continue;
+        }
+        // #2539 — a natively ready Codex is a real direct-mode fallback, not
+        // a dormant adapter: otherwise a Claude cooldown leaves the chain
+        // empty and the turn hard-fails. Workflows keep their strict chain.
+        if !workflow && kind == ProviderKind::Codex {
+            if let Some(entry) = native(kind) {
+                entries.push(entry);
+                continue;
+            }
+        }
+        let dormant = if router_configured {
+            gateway(kind)
+        } else if matches!(kind, ProviderKind::Claude | ProviderKind::Codex) {
+            native(kind)
+        } else {
+            None
+        };
+        if let Some(entry) = dormant {
+            gateway_only.push(kind);
+            entries.push(entry);
+        }
+    }
+    gateway_only
 }
 
 /// Build the production reasoner from `AUGMENTAGENT_REASONER_CHAIN`.
@@ -282,26 +355,8 @@ fn build_reasoner_inner(workflow:bool)->Arc<FallbackReasoner> {
     let entry_for=if workflow {workflow_entry_for} else {entry_for};
     let gateway_entry_for=if workflow {workflow_gateway_entry_for} else {gateway_entry_for};
     let mut entries: Vec<Entry> = chain_from_env().into_iter().filter_map(entry_for).collect();
-    let mut gateway_only = Vec::new();
-    // Pre-register gateway adapters while configured, even in direct mode,
-    // so the dashboard can enable routing without restarting the daemon.
-    if crate::model_router::load().ok().flatten().is_some() {
-        for kind in [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Qwen, ProviderKind::Glm] {
-            if !entries.iter().any(|e| e.kind == kind) {
-                if let Some(entry) = gateway_entry_for(kind) { gateway_only.push(kind); entries.push(entry); }
-            }
-        }
-    } else {
-        // Keep native subscription adapters dormant for explicit selection.
-        for kind in [ProviderKind::Claude, ProviderKind::Codex] {
-            if !entries.iter().any(|entry| entry.kind == kind) {
-                if let Some(entry) = entry_for(kind) {
-                    gateway_only.push(kind);
-                    entries.push(entry);
-                }
-            }
-        }
-    }
+    let router_configured = crate::model_router::load().ok().flatten().is_some();
+    let gateway_only = register_dormant(&mut entries, router_configured, workflow, &entry_for, &gateway_entry_for);
     if entries.is_empty() && !workflow {
         // Unreachable via chain_from_env (it always yields claude), but keep
         // the invariant explicit: the composite always has a primary.
@@ -314,12 +369,20 @@ fn build_reasoner_inner(workflow:bool)->Arc<FallbackReasoner> {
         let names: Vec<_> = entries.iter().map(|e| e.kind.name()).collect();
         info!("reasoner chain active: {}", names.join(" → "));
     }
+    // Registered unconditionally, with or without a model gateway, and not
+    // for workflows. Readiness is checked per turn; dispatch keeps this entry
+    // out of every call whose selected profile is not Yolo.
+    if !workflow {
+        entries.push(unchecked_entry(ProviderKind::Yolo));
+    }
+    let latch = CooldownLatch::system();
     Arc::new(FallbackReasoner {
         entries,
         profile_enabled: crate::model_selection::runtime_profile_enabled,
         builder_pin: None,
         gateway_only,
-        latch: CooldownLatch::system(),
+        breaker: breaker_for(&latch),
+        latch,
         usage: std::sync::Mutex::new(Vec::new()),
         mutation_providers: std::sync::Mutex::new(Vec::new()),
         workflow_native_only: workflow,
@@ -360,12 +423,14 @@ fn build_pinned_inner(kind:ProviderKind,workflow:bool)->Option<Arc<FallbackReaso
         let config = crate::model_router::load().ok().flatten()?;
         (config.enabled() && config.allows(kind)).then(|| gateway_entry_for(kind)).flatten()
     }).map(|entry| {
+        let latch = CooldownLatch::system();
         Arc::new(FallbackReasoner {
             entries: vec![entry],
             profile_enabled: crate::model_selection::runtime_profile_enabled,
         builder_pin: None,
             gateway_only,
-            latch: CooldownLatch::system(),
+            breaker: breaker_for(&latch),
+            latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
             workflow_native_only: workflow,
@@ -400,6 +465,7 @@ impl FallbackReasoner {
     /// Claude-only composite — behaviorally identical to the pre-#655
     /// `ClaudeCliReasoner` construction it replaces.
     pub fn claude_only() -> Self {
+        let latch = CooldownLatch::system();
         FallbackReasoner {
             gateway_only: Vec::new(),
             profile_enabled: crate::model_selection::runtime_profile_enabled,
@@ -408,7 +474,8 @@ impl FallbackReasoner {
                 kind: ProviderKind::Claude,
                 reasoner: Arc::new(ClaudeCliReasoner::new()),
             }],
-            latch: CooldownLatch::system(),
+            breaker: breaker_for(&latch),
+            latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
             workflow_native_only: false,
@@ -431,6 +498,7 @@ impl FallbackReasoner {
                 .into_iter()
                 .map(|(kind, reasoner)| Entry { kind, reasoner })
                 .collect(),
+            breaker: breaker_for(&latch),
             latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
@@ -489,6 +557,14 @@ impl FallbackReasoner {
             providers.push((entry.kind, until));
         }
         providers
+    }
+
+    /// #2812 — whether `kind` could serve an owner turn right now: in the
+    /// chain, admitted for full agentic work and not latched.
+    pub fn provider_ready(&self, kind: ProviderKind) -> bool {
+        self.lane_provider_availability(crate::providers::CapabilityClass::FullAgentic)
+            .iter()
+            .any(|(provider, until)| *provider == kind && until.is_none())
     }
 
     pub fn provider_names(&self) -> Vec<&'static str> {
@@ -638,14 +714,33 @@ impl FallbackReasoner {
         anyhow::ensure!(!self.workflow_native_only || required,"workflow-native reasoner requires protected workflow policy");
         // Respect a caller-pinned routing snapshot (including native phone turns).
         // Unscoped dispatch still reloads configuration for the next request.
-        let config = crate::model_router::current().map_err(|_| ReasonerError::Local {
-            message: "Invalid model router configuration; refusing dispatch".into(),
-        })?;
         // Bind the selected profile and router mode together for this logical
         // call. Unscoped callers can change the selection file after this
         // read; dispatch_snapshot must not pick up their newer model.
         let selected = self.selected_profile()?;
-        let config = crate::model_router::select_profile_for_workflow(config, selected, required)?;
+        // A yolo turn never consults the model gateway: a missing, enabled or
+        // invalid router file must not change or fail it.
+        let config = if selected == Some(ProviderKind::Yolo) {
+            None
+        } else {
+            let config = crate::model_router::current().map_err(|_| ReasonerError::Local {
+                message: "Invalid model router configuration; refusing dispatch".into(),
+            })?;
+            crate::model_router::select_profile_for_workflow(config, selected, required)?
+        };
+        // #2401 — the breaker decides BEFORE the route is bound, so no
+        // adapter reading this snapshot can open a gateway connection while
+        // the gateway is resting. An open breaker drops the route for this
+        // call: the chain then runs exactly as it does with no gateway
+        // configured, direct providers first and gateway-only entries out,
+        // because the same request may well succeed on a provider's own
+        // login. A due probe keeps the route — it IS the probe.
+        let config = match config.as_ref().filter(|router| router.enabled())
+            .map(|_| self.breaker.decide(Utc::now()))
+        {
+            Some(RouteDecision::Direct { .. }) => None,
+            _ => config,
+        };
         #[cfg(test)]
         let _ = AFTER_ROUTE_SELECTION.try_with(|hook| hook());
         let outcome = crate::model_selection::SELECTED_PROFILE.scope(selected,
@@ -659,8 +754,8 @@ impl FallbackReasoner {
         &self, opts: &ReasonerOpts, user_message: &str, transcript: bool,
         revision_authors: Option<&[ProviderKind]>,
     ) -> anyhow::Result<String> {
-        let routing = crate::model_router::current()?;
         let selected = crate::model_selection::current()?;
+        let routing = if selected == Some(ProviderKind::Yolo) { None } else { crate::model_router::current()? };
         if let Some(profile) = selected {
             if !(self.profile_enabled)(profile) {
                 return Err(ReasonerError::Local {
@@ -710,6 +805,8 @@ impl FallbackReasoner {
         if let Some(profile) = selected {
             dispatch_entries.retain(|entry| entry.kind == profile);
         }
+        // No other turn ever reaches Yolo, in any routing mode.
+        dispatch_entries.retain(|entry| entry.kind != ProviderKind::Yolo || selected == Some(ProviderKind::Yolo));
         let primary = dispatch_entries.iter().find(|e| routing.as_ref().is_none_or(|r| r.allows(e.kind))).map(|e| e.kind);
         // The PRIMARY's provider-side error is what callers must see when
         // the whole chain fails (#655 review): a trailing Local fault from a
@@ -718,6 +815,7 @@ impl FallbackReasoner {
         let mut first_provider_err: Option<anyhow::Error> = None;
         let mut last_err: Option<anyhow::Error> = None;
         let mut skipped_latched = 0usize;
+        let mut soonest_reset: Option<chrono::DateTime<Utc>> = None;
         let mut diagnostics = Vec::new();
 
         for entry in dispatch_entries {
@@ -733,6 +831,15 @@ impl FallbackReasoner {
             // Account cooldowns belong to the model gateway. Native-login cooldowns must
             // neither block a fresh account pool nor be cleared by its success.
             let routed = routing.as_ref().is_some_and(|r| r.enabled());
+            // #2401 — re-read before every gateway connection: an earlier
+            // entry of this same call may have opened the breaker, and a due
+            // probe is one request, not one per entry.
+            if routed {
+                if let RouteDecision::Direct { until } = self.breaker.decide(Utc::now()) {
+                    diagnostics.push(format!("{name}: skipped (model gateway resting until {until})"));
+                    continue;
+                }
+            }
             if opts.audit_logger.as_ref().is_some_and(|logger| logger.run_resources_required())
                 && (self.workflow_native_only || entry.reasoner.defers_model_admission())
                 && !workflow_route_auth(entry.kind, routed) {
@@ -749,6 +856,7 @@ impl FallbackReasoner {
             }
             if let Some(until) = if routed { None } else { self.latch.latched_until(name) } {
                 skipped_latched += 1;
+                soonest_reset = Some(soonest_reset.map_or(until, |s| s.min(until)));
                 diagnostics.push(format!("{name}: skipped (cooldown)"));
                 tracing::debug!(provider = name, %until, "provider latched; skipping");
                 continue;
@@ -787,6 +895,11 @@ impl FallbackReasoner {
             } else {
                 entry.reasoner.call(opts, &resumed_message).await
             };
+            // Only a call that went through the gateway says anything about
+            // it; the breaker logs the open and close transitions itself.
+            if routed {
+                self.breaker.record(routed_outcome(&res), Utc::now());
+            }
             if opts.audit_logger.as_ref().is_some_and(|logger|logger.resource_capacity_seen()) {
                 return Err(ReasonerError::ResourceCapacity {provider:name.into(),message:"shared run capacity requires reconciliation before retry".into()}.into());
             }
@@ -939,7 +1052,13 @@ impl FallbackReasoner {
         // Keep the original typed error available to retry/cooldown callers.
         // The display context contains only classifications, never prompts,
         // settings, stderr, tool arguments, or credentials.
-        Err(error.context(format!("reasoner chain exhausted for {class:?}: {}", diagnostics.join("; "))))
+        let reset = soonest_reset
+            .map(|at| format!(", soonest cooldown reset {}", at.format("%Y-%m-%d %H:%M UTC")))
+            .unwrap_or_default();
+        Err(error.context(format!(
+            "reasoner chain exhausted for {class:?}: {}; every backend is unavailable{reset}",
+            diagnostics.join("; ")
+        )))
     }
 }
 
@@ -1103,6 +1222,86 @@ mod tests {
             assert_eq!(codex.count(), 0);
             assert_eq!(chain.calls(), 0);
         }
+    }
+
+    // ---- #2213: Yolo is dispatched only when it is the selected profile ----
+
+    fn router_snapshots() -> Vec<Option<crate::model_router::RouterConfig>> {
+        let mut enabled = crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap();
+        enabled.mode = "auto".into();
+        vec![None, Some(enabled)]
+    }
+
+    #[tokio::test]
+    async fn yolo_is_never_a_fallback_for_another_provider() {
+        for snapshot in router_snapshots() {
+            let dir = tempfile::tempdir().unwrap();
+            let claude = Scripted::err(|| ReasonerError::Timeout { provider: "claude".into(), secs: 1 }.into());
+            let yolo = Scripted::ok("yolo answered");
+            let codex = Scripted::ok("codex answered");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()),
+                (ProviderKind::Yolo, yolo.clone()),
+                (ProviderKind::Codex, codex.clone()),
+            ], latch_in(&dir));
+            let routed = snapshot.is_some();
+            let answer = crate::model_selection::SELECTED_PROFILE.scope(None,
+                crate::model_router::SNAPSHOT.scope(snapshot,
+                    chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+            assert_eq!(answer.unwrap(), "codex answered", "routed={routed}");
+            assert_eq!(claude.count(), 1, "routed={routed}");
+            assert_eq!(yolo.count(), 0, "a failed Claude turn must never be answered by Yolo (routed={routed})");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_yolo_turn_runs_only_yolo_and_ignores_the_model_gateway() {
+        for snapshot in router_snapshots() {
+            let dir = tempfile::tempdir().unwrap();
+            let claude = Scripted::ok("claude answered");
+            let yolo = Scripted::ok("yolo answered");
+            let chain = FallbackReasoner::for_tests(vec![
+                (ProviderKind::Claude, claude.clone()),
+                (ProviderKind::Yolo, yolo.clone()),
+            ], latch_in(&dir));
+            let routed = snapshot.is_some();
+            // The gateway's mode does not list yolo; a yolo turn is not routed.
+            let answer = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Yolo),
+                crate::model_router::SNAPSHOT.scope(snapshot,
+                    chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+            assert_eq!(answer.unwrap(), "yolo answered", "routed={routed}");
+            assert_eq!((claude.count(), yolo.count()), (0, 1), "routed={routed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_paused_yolo_turn_is_never_answered_by_another_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = Scripted::ok("claude answered");
+        let yolo = Scripted::err(|| ReasonerError::Timeout { provider: "yolo".into(), secs: 1 }.into());
+        let mut chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Yolo, yolo.clone()),
+            (ProviderKind::Claude, claude.clone()),
+        ], latch_in(&dir));
+        let failed = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Yolo),
+            crate::model_router::without_router(
+                chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+        assert!(failed.is_err());
+        assert_eq!((yolo.count(), claude.count()), (1, 0));
+        chain.profile_enabled = |kind| kind != ProviderKind::Yolo;
+        let paused = crate::model_selection::SELECTED_PROFILE.scope(Some(ProviderKind::Yolo),
+            crate::model_router::without_router(
+                chain.dispatch_snapshot(&text_only_opts(), "question", false, None))).await;
+        assert!(paused.unwrap_err().to_string().contains("paused by the operator"));
+        assert_eq!((yolo.count(), claude.count()), (1, 0));
+    }
+
+    #[test]
+    fn yolo_is_never_a_chain_member_reviewer_or_long_latched() {
+        assert!(native_ineligible_reason(ProviderKind::Yolo).is_some());
+        assert!(workflow_native_ineligible_reason(ProviderKind::Yolo).is_some());
+        assert!(gateway_ineligible_reason(ProviderKind::Yolo).is_some());
+        assert_eq!(max_ratelimit_latch(ProviderKind::Yolo), chrono::Duration::hours(1));
     }
 
     // ---- #828: single-provider pinning for the independent review ----
@@ -1787,6 +1986,185 @@ mod tests {
         assert_eq!(claude.count(), 2);
         assert_eq!(codex.count(), 2);
         assert!(chain.latch.latched_until("claude").is_some(), "routing must preserve the native login cooldown");
+    }
+
+    // ---- #2401: the shared gateway breaker gates routed dispatch ----
+
+    /// A gateway-backed double: the typed `401` the gateway answers with
+    /// while `unauthorized` is set, the gateway's own answer once it clears.
+    fn gateway_double(unauthorized: Arc<std::sync::atomic::AtomicBool>) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            result: Box::new(move || {
+                if unauthorized.load(Ordering::SeqCst) {
+                    Err(ReasonerError::Unavailable {
+                        provider: "claude".into(),
+                        message: "API Error: 401 Unauthorized".into(),
+                    }
+                    .into())
+                } else {
+                    Ok("gateway answer".into())
+                }
+            }),
+            calls: AtomicUsize::new(0),
+            transcript_calls: AtomicUsize::new(0),
+        })
+    }
+
+    /// One gateway-only entry and one direct entry, on `dir`'s cooldown file
+    /// so every instance built from it shares the breaker's state.
+    fn breaker_chain(
+        dir: &tempfile::TempDir,
+        gateway: Arc<Scripted>,
+        direct: Arc<Scripted>,
+    ) -> FallbackReasoner {
+        let mut chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, gateway as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, direct as Arc<dyn Reasoner>),
+        ], latch_in(dir));
+        chain.gateway_only = vec![ProviderKind::Claude];
+        chain
+    }
+
+    /// Age every persisted cooldown out, so the breaker's next decision is a
+    /// due probe. Key-agnostic: the breaker's reserved key is its own.
+    fn expire_cooldowns(path: &std::path::Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let past = serde_json::json!(Utc::now() - chrono::Duration::hours(1));
+        for (_, entry) in state.as_object_mut().expect("cooldown file holds an object") {
+            entry["until"] = past.clone();
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn routed_claude() -> crate::model_router::RouterConfig {
+        let mut config = crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap();
+        config.mode = "claude".into();
+        config
+    }
+
+    async fn routed_call(chain: &FallbackReasoner, message: &str) -> anyhow::Result<String> {
+        crate::model_selection::SELECTED_PROFILE.scope(None,
+            crate::model_router::SNAPSHOT.scope(Some(routed_claude()),
+                chain.call(&text_only_opts(), message))).await
+    }
+
+    #[tokio::test]
+    async fn routed_dispatch_obeys_the_persisted_gateway_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cooldowns = latch_in(&dir).path().to_path_buf();
+        let unauthorized = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gateway = gateway_double(unauthorized.clone());
+        let direct = Scripted::ok("direct answer");
+        let chain = breaker_chain(&dir, gateway.clone(), direct.clone());
+        let breaker = GatewayBreaker::at(cooldowns.clone());
+
+        // The routed 401 opens the breaker before the next dispatch.
+        assert!(routed_call(&chain, "first routed turn").await.is_err());
+        assert_eq!((gateway.count(), direct.count()), (1, 0));
+        assert!(matches!(breaker.decide(Utc::now()), RouteDecision::Direct { .. }),
+            "a routed 401 must open the persisted breaker");
+
+        // While it is open, routed work goes direct and never connects.
+        assert_eq!(routed_call(&chain, "second routed turn").await.unwrap(), "direct answer");
+        assert_eq!((gateway.count(), direct.count()), (1, 1));
+
+        // A reasoner constructed later on the same file honors that state.
+        let restarted_gateway = gateway_double(unauthorized.clone());
+        let restarted_direct = Scripted::ok("direct answer");
+        let restarted = breaker_chain(&dir, restarted_gateway.clone(), restarted_direct.clone());
+        assert_eq!(routed_call(&restarted, "turn after a restart").await.unwrap(), "direct answer");
+        assert_eq!((restarted_gateway.count(), restarted_direct.count()), (0, 1),
+            "a fresh reasoner must honor the persisted breaker before it connects");
+
+        // The cooldown elapsed: one probe, and its success closes the breaker.
+        expire_cooldowns(&cooldowns);
+        assert_eq!(breaker.decide(Utc::now()), RouteDecision::Probe);
+        unauthorized.store(false, Ordering::SeqCst);
+        assert_eq!(routed_call(&chain, "probe turn").await.unwrap(), "gateway answer");
+        assert_eq!((gateway.count(), direct.count()), (2, 1));
+        assert_eq!(breaker.decide(Utc::now()), RouteDecision::Gateway,
+            "a successful probe closes the breaker");
+        assert_eq!(routed_call(&chain, "routed turn after recovery").await.unwrap(), "gateway answer");
+        assert_eq!((gateway.count(), direct.count()), (3, 1));
+    }
+
+    /// One due probe is one gateway request: the breaker that an entry's
+    /// failure opens stops the rest of that same routed call.
+    #[tokio::test]
+    async fn an_open_breaker_stops_the_remaining_routed_entries_of_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = gateway_double(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let second = gateway_double(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, first.clone() as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, second.clone() as Arc<dyn Reasoner>),
+        ], latch_in(&dir));
+        let mut config = routed_claude();
+        config.mode = "auto".into();
+        let result = crate::model_selection::SELECTED_PROFILE.scope(None,
+            crate::model_router::SNAPSHOT.scope(Some(config),
+                chain.call(&text_only_opts(), "routed turn"))).await;
+        assert!(result.is_err());
+        assert_eq!((first.count(), second.count()), (1, 0),
+            "the 401 the first entry hit must close the gateway for the rest of the call");
+    }
+
+    /// #2539 — a Discord FullAgentic turn with Claude in cooldown must be
+    /// served by a natively ready Codex the chain did not name, in direct
+    /// mode, whether or not a (disabled) router is configured. Gateway-only
+    /// Runpod adapters stay out of direct dispatch.
+    #[tokio::test]
+    async fn cooldown_primary_falls_back_to_ready_codex_on_full_agentic_turn() {
+        for router_configured in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let latch = latch_in(&dir);
+            latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic quota");
+            let claude = Scripted::ok("must not spawn");
+            let codex = Scripted::ok("codex answer");
+            let qwen = Scripted::ok("gateway-only must not run in direct mode");
+            let mut entries = vec![Entry { kind: ProviderKind::Claude, reasoner: claude.clone() }];
+            let (native_codex, gateway_qwen) = (codex.clone(), qwen.clone());
+            let native = move |kind: ProviderKind| (kind == ProviderKind::Codex)
+                .then(|| Entry { kind, reasoner: native_codex.clone() as Arc<dyn Reasoner> });
+            let gateway = move |kind: ProviderKind| (kind == ProviderKind::Qwen)
+                .then(|| Entry { kind, reasoner: gateway_qwen.clone() as Arc<dyn Reasoner> });
+            let gateway_only = register_dormant(&mut entries, router_configured, false, &native, &gateway);
+            let mut chain = FallbackReasoner::for_tests(vec![], latch);
+            chain.entries = entries;
+            chain.gateway_only = gateway_only;
+            let opts = crate::reasoner::ask_opts(dir.path().into(), dir.path().into());
+            assert_eq!(classify(&opts), crate::providers::CapabilityClass::FullAgentic);
+            let answer = crate::model_router::without_router(chain.call(&opts, "synthetic turn")).await;
+            assert_eq!(answer.unwrap(), "codex answer", "router_configured={router_configured}");
+            assert_eq!(claude.count(), 0, "a latched primary is skipped without a spawn");
+            assert_eq!(codex.count(), 1);
+            assert_eq!(qwen.count(), 0);
+        }
+    }
+
+    /// #2539 — only when every backend is unavailable does the turn fail, and
+    /// then it says so and names the soonest cooldown reset.
+    #[tokio::test]
+    async fn all_backends_latched_names_soonest_cooldown_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = latch_in(&dir);
+        let soonest = Utc::now() + chrono::Duration::minutes(2);
+        latch.latch("claude", Utc::now() + chrono::Duration::minutes(5), "synthetic quota");
+        latch.latch("codex", soonest, "synthetic quota");
+        let claude = Scripted::ok("must not spawn");
+        let codex = Scripted::ok("must not spawn");
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, claude.clone()), (ProviderKind::Codex, codex.clone()),
+        ], latch);
+        let opts = crate::reasoner::ask_opts(dir.path().into(), dir.path().into());
+        let display = format!("{:#}", chain.call(&opts, "synthetic turn").await.unwrap_err());
+        assert!(display.contains("reasoner chain exhausted for FullAgentic"), "{display}");
+        assert!(display.contains("every backend is unavailable"), "{display}");
+        let reset = chain.latch.latched_until("codex").unwrap();
+        assert!(reset <= soonest);
+        assert!(display.contains(&format!("soonest cooldown reset {}", reset.format("%Y-%m-%d %H:%M UTC"))), "{display}");
+        assert_eq!(claude.count() + codex.count(), 0);
     }
 
     #[tokio::test]

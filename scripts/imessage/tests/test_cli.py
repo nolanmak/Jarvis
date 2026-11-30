@@ -76,6 +76,24 @@ class CliTests(unittest.TestCase):
             self.assertEqual(mirror.call_count, 2)
             self.assertEqual(before, {p: p.read_bytes() for p in before})
 
+    def _s3_config(self, tools):
+        """The s3 settings `run` hands the exporter with only `tools` on PATH."""
+        with patch.object(cli.shutil, "which",
+                          lambda name: f"/usr/bin/{name}" if name in tools else None), \
+                patch.object(cli, "sync",
+                             return_value={"messages": 0, "conversations": 0}) as exporter:
+            self.assertEqual(cli.main(self.args + ["--s3-bucket", "private-bucket"]), 0)
+        return exporter.call_args.kwargs["s3"]
+
+    def test_conversion_cache_is_configured_even_without_sips(self):
+        with_sips = self._s3_config({"aws", "sips"})
+        self.assertIs(with_sips["converter"], cli.heic_to_jpeg)
+        # Nothing is converted without `sips`, but the cache is still swept so
+        # a JPEG queued by an earlier run is removed once it uploads.
+        without_sips = self._s3_config({"aws"})
+        self.assertNotIn("converter", without_sips)
+        self.assertEqual(without_sips["convert_dir"], with_sips["convert_dir"])
+
     def test_transport_only_sends_bundle_files(self):
         with patch.object(cli.subprocess, "run") as run:
             cli.mirror(self.out, "host:/private/bundle/")
@@ -102,6 +120,25 @@ class CliTests(unittest.TestCase):
         with patch.object(cli, "sync", side_effect=sqlite3.DatabaseError("authorization denied")), contextlib.redirect_stderr(stderr):
             self.assertEqual(cli.main(self.args), 1)
         self.assertIn("Full Disk Access", stderr.getvalue())
+
+    def test_upload_cause_is_the_same_for_every_file_of_one_failure(self):
+        # #1431 — the AWS CLI names the file it could not read, so two denials
+        # must reduce to one cause or the drain cannot collapse them.
+        denial = b"upload failed: ../Attachments/one.heic to s3://b/a/one.heic PermissionError"
+        first = cli.upload_cause(1, denial, "../Attachments/one.heic", "a/one.heic")
+        second = cli.upload_cause(
+            1,
+            denial.replace(b"one.heic", b"two.heic"),
+            "../Attachments/two.heic",
+            "a/two.heic")
+        self.assertEqual(first, second)
+        self.assertIn("PermissionError", first)
+        self.assertIn("exit 1", first)
+
+    def test_upload_cause_keeps_a_genuinely_different_error_apart(self):
+        self.assertNotEqual(
+            cli.upload_cause(1, b"PermissionError", "/a.heic", "a.heic"),
+            cli.upload_cause(1, b"NoSuchBucket", "/a.heic", "a.heic"))
 
     def test_plist_roundtrip_preserves_paths_and_arguments(self):
         args = ["--out", "/private/path with spaces & chars", "--no-contacts"]
