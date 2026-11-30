@@ -529,7 +529,7 @@ mod fast {
     };
     use augmentagent_store::{
         delivery::{NewOutboundSend, OutboundOperation},
-        phone::PhoneCall,
+        phone::{PhoneCall, ReserveCall},
     };
     use std::time::{Duration, Instant};
     use tokio::sync::Notify;
@@ -654,7 +654,14 @@ mod fast {
         pub origin: PhoneOrigin,
         pub call: PhoneCall,
     }
-    pub async fn connected() -> Connected {
+    /// Store, service and bound owner for one call, before it is reserved.
+    struct Pending {
+        dir: tempfile::TempDir,
+        store: Arc<Store>,
+        service: Arc<PhoneService>,
+        origin: PhoneOrigin,
+    }
+    async fn pending() -> Pending {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
         let account =
@@ -683,18 +690,7 @@ mod fast {
             )
             .unwrap(),
         ));
-        let grant = service.authorize(&owner, &chat).unwrap();
-        let receipt = service
-            .tool(&grant, "call_owner", serde_json::json!({"request_id":"start"}))
-            .await
-            .unwrap();
-        let id = receipt["id"].as_str().unwrap();
-        store
-            .phone_provider_event(id, "CA-test", CallState::AwaitingAcceptance, 100)
-            .unwrap();
-        store.phone_accept(id, "CA-test", 100).unwrap();
-        let call = store.phone_provider_call(id).unwrap();
-        Connected {
+        Pending {
             dir,
             store,
             service,
@@ -702,8 +698,64 @@ mod fast {
                 owner,
                 conversation: chat,
             },
+        }
+    }
+    fn accept(p: Pending, id: &str) -> Connected {
+        p.store
+            .phone_provider_event(id, "CA-test", CallState::AwaitingAcceptance, 100)
+            .unwrap();
+        p.store.phone_accept(id, "CA-test", 100).unwrap();
+        let call = p.store.phone_provider_call(id).unwrap();
+        Connected {
+            dir: p.dir,
+            store: p.store,
+            service: p.service,
+            origin: p.origin,
             call,
         }
+    }
+    pub async fn connected() -> Connected {
+        let p = pending().await;
+        let grant = p
+            .service
+            .authorize(&p.origin.owner, &p.origin.conversation)
+            .unwrap();
+        let receipt = p
+            .service
+            .tool(&grant, "call_owner", serde_json::json!({"request_id":"start"}))
+            .await
+            .unwrap();
+        let id = receipt["id"].as_str().unwrap().to_owned();
+        accept(p, &id)
+    }
+    /// The same accepted call on the Live voice backend, which the service
+    /// selects before the dial whenever Live is configured (#2171).
+    pub async fn connected_live() -> Connected {
+        let p = pending().await;
+        let call = p
+            .store
+            .phone_reserve_call(ReserveCall {
+                owner: "owner",
+                request_id: "start",
+                conversation: &p.origin.conversation.storage_key(),
+                now_ms: 100,
+            })
+            .unwrap()
+            .call;
+        p.store
+            .phone_set_voice_backend(&call.id, "openai_live")
+            .unwrap();
+        let revision = p
+            .store
+            .surface_owner_binding(p.origin.owner.account())
+            .unwrap()
+            .unwrap()
+            .revision;
+        p.store
+            .phone_register_origin(&call.id, &p.origin, revision)
+            .unwrap();
+        p.store.phone_bind_provider(&call.id, "CA-test").unwrap();
+        accept(p, &call.id)
     }
     pub fn speech_for(call_id: &str, text: &str) -> (String, SpeechSender, tokio::sync::mpsc::Receiver<SpeechEvent>) {
         let mut session = RelaySession::new(call_id, "AC-test", "CA-test");
@@ -1845,4 +1897,363 @@ mod live_results {
         assert_eq!(reasoner.0.lock().unwrap().len(),3);
     }
 
+}
+
+// ---------- #2171 routine attention findings outside the native mutex ----------
+
+mod routine_attention {
+    use super::fast::{connected_live, sends, wait_for, Connected, OutboxIo};
+    use super::*;
+    use augmentagent_channel_core::{
+        phone_attention::AttentionProvider,
+        surface_turn::{conversation_queue, run_surface_turn, SurfaceTurnRequest},
+    };
+    use augmentagent_phone::ingress::ConversationAgent;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    const FINDING: &str = "The synthetic permit deadline is Thursday at 4 PM.";
+
+    /// Authorized read-only sources, ready at virtual two seconds. `revoke`
+    /// drops the owner's authority while the read is still in flight.
+    #[derive(Default)]
+    struct Sources {
+        reads: AtomicUsize,
+        revoke: Mutex<Option<(Arc<Store>, SurfaceOwnerRef)>>,
+    }
+    #[async_trait]
+    impl AttentionProvider for Sources {
+        async fn check(&self, origin: &PhoneOrigin) -> anyhow::Result<Option<String>> {
+            assert_eq!(origin.conversation.conversation_id(), "dm");
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Some((store, owner)) = self.revoke.lock().unwrap().take() {
+                store.unbind_surface_owner(owner.account()).unwrap();
+            }
+            Ok(Some(FINDING.into()))
+        }
+    }
+
+    /// One delegated request, shaped like the Live transcript the relay
+    /// persists as the dispatch description.
+    fn delegated(text: &str) -> String {
+        format!(
+            "Interpret the caller's new request in this phone transcript.\n{}",
+            serde_json::json!([{"role": "user", "new_request": true, "text": text}])
+        )
+    }
+
+    struct Live {
+        f: Connected,
+        source: Arc<Sources>,
+        native: Arc<RecordingNativeProvider>,
+        agent: PhoneAgent,
+    }
+    /// A connected call on the Live voice backend with a bound live session
+    /// and the read-only attention adapter installed.
+    async fn live(f: Connected) -> Live {
+        assert_eq!(
+            f.store.phone_voice_backend(&f.call.id).unwrap(),
+            "openai_live"
+        );
+        f.store.phone_claim_relay(&f.call.id, "CA-test").unwrap();
+        f.store
+            .phone_bind_live_session(&f.call.id, "live-session")
+            .unwrap();
+        let source = Arc::new(Sources::default());
+        let native = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+        let agent = PhoneAgent::new(
+            f.store.clone(),
+            f.service.clone(),
+            Arc::new(Agent {
+                provider: native.clone(),
+            }),
+            Arc::new(OutboxIo {
+                store: f.store.clone(),
+            }),
+            "/fixture".into(),
+            Arc::new(|_| Ok(Some(ProviderKind::Claude))),
+        )
+        .with_attention_provider(source.clone());
+        Live {
+            f,
+            source,
+            native,
+            agent,
+        }
+    }
+    impl Live {
+        /// One delegated request from the live session, as the relay queues it.
+        fn delegate(&self, delegation: &str, text: &str) -> String {
+            self.f
+                .store
+                .phone_enqueue_live_dispatch(
+                    &self.f.call.id,
+                    "live-session",
+                    delegation,
+                    &delegated(text),
+                )
+                .unwrap()
+        }
+        fn mirrors(&self, task: &str) -> Vec<String> {
+            sends(&self.f.store, &self.f.origin, task)
+        }
+        fn results(&self) -> Vec<String> {
+            self.f
+                .store
+                .phone_live_results(&self.f.call.id, "live-session")
+                .unwrap()
+                .into_iter()
+                .map(|r| r.result)
+                .collect()
+        }
+    }
+    /// Fast-path receipts still waiting for a native turn to pick them up.
+    fn pending_receipts(store: &Store) -> i64 {
+        store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM phone_attention_context WHERE consumed_turn_id IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap()
+    }
+
+    /// A general native turn holding the shared conversation mutex until
+    /// released: the incident's blocked ninety-four-second final answer.
+    fn blocked_native_turn(
+        f: &Connected,
+        provider: Arc<RecordingNativeProvider>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (store, chat) = (f.store.clone(), f.origin.conversation.clone());
+        tokio::spawn(async move {
+            let turn = SurfaceTurnRef::new(chat, "slack:quarterly-plan").unwrap();
+            run_surface_turn(
+                &store,
+                SurfaceTurnRequest {
+                    turn: &turn,
+                    history: "",
+                    current: "Draft the quarterly plan",
+                    cwd: "/fixture",
+                },
+                || Ok(Some(ProviderKind::Claude)),
+                None,
+                |prompt| async move {
+                    let opts = augmentagent_channel_core::reasoner::triage_opts(None);
+                    provider.call(&opts, &prompt).await
+                },
+            )
+            .await
+            .unwrap();
+        })
+    }
+    /// One ordinary native turn on the originating conversation.
+    async fn native_turn(
+        store: &Store,
+        f: &Connected,
+        turn_id: &str,
+        provider: Arc<RecordingNativeProvider>,
+    ) {
+        let turn = SurfaceTurnRef::new(f.origin.conversation.clone(), turn_id).unwrap();
+        run_surface_turn(
+            store,
+            SurfaceTurnRequest {
+                turn: &turn,
+                history: "",
+                current: "Which day was that again?",
+                cwd: "/fixture",
+            },
+            || Ok(None),
+            None,
+            |prompt| async move {
+                let opts = augmentagent_channel_core::reasoner::triage_opts(None);
+                provider.call(&opts, &prompt).await
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authorized_routine_finding_is_spoken_and_mirrored_while_a_native_turn_is_blocked() {
+        let l = live(connected_live().await).await;
+        let held = Arc::new(
+            RecordingNativeProvider::new(ProviderKind::Claude).holding_on("quarterly plan"),
+        );
+        let queue = conversation_queue(&l.f.store, &l.f.origin.conversation);
+        let blocked = blocked_native_turn(&l.f, held.clone());
+        held.started.notified().await;
+        assert!(queue.is_locked(), "the general native turn holds the mutex");
+        let task = l.delegate("del-routine", "Anything important I'm missing right now?");
+        let started = tokio::time::Instant::now();
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        wait_for(|| !l.mirrors(&task).is_empty()).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        assert_eq!(l.mirrors(&task), [format!("Phone task — Jarvis: {FINDING}")]);
+        let spoken = l.results();
+        assert_eq!(spoken.len(), 1);
+        assert!(
+            spoken[0].contains("Thursday at 4 PM"),
+            "the caller hears the finding itself"
+        );
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(pending_receipts(&l.f.store), 1);
+        assert!(
+            l.native.calls().is_empty(),
+            "the routine read needs no native reasoning"
+        );
+        assert!(
+            held.calls().is_empty(),
+            "the blocked native answer is still outstanding"
+        );
+        assert!(queue.is_locked());
+        assert_eq!(
+            queue.entries(),
+            1,
+            "the fast path never entered the conversation queue"
+        );
+        tokio::time::advance(Duration::from_secs(94)).await;
+        held.release.notify_one();
+        blocked.await.unwrap();
+    }
+
+    // A call the caller already left has no out-of-band justification: the
+    // owner's sources stay closed and the request keeps the native route.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_is_no_longer_live_cannot_reach_the_owner_sources() {
+        let l = live(connected_live().await).await;
+        let task = l.delegate("del-routine", "What needs my attention right now?");
+        l.f.store.phone_request_stop("owner", &l.f.call.id).unwrap();
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        wait_for(|| !l.mirrors(&task).is_empty()).await;
+        assert_eq!(
+            l.source.reads.load(Ordering::SeqCst),
+            0,
+            "no source read without a caller on the line"
+        );
+        assert!(l.results().iter().all(|r| !r.contains("Thursday")));
+        assert_eq!(pending_receipts(&l.f.store), 0);
+        assert_eq!(l.native.calls().len(), 1, "the existing native route answers");
+        assert!(
+            l.mirrors(&task)[0].starts_with("Phone task — Jarvis: session="),
+            "{:?}",
+            l.mirrors(&task)
+        );
+    }
+
+    // Authority lost while the sources are being read stops the result from
+    // being persisted, mirrored or spoken.
+    #[tokio::test(start_paused = true)]
+    async fn authority_revoked_during_the_read_blocks_persistence_and_delivery() {
+        let l = live(connected_live().await).await;
+        *l.source.revoke.lock().unwrap() = Some((l.f.store.clone(), l.f.origin.owner.clone()));
+        let task = l.delegate("del-routine", "What am I missing?");
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        wait_for(|| l.source.reads.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(l.mirrors(&task).is_empty(), "no result reaches chat");
+        assert!(l.results().is_empty(), "nothing is queued for the caller");
+        assert_eq!(pending_receipts(&l.f.store), 0);
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 1, "no replayed read");
+        assert!(l.native.calls().is_empty());
+    }
+
+    // Revoked before the read: the task is cancelled without source access.
+    #[tokio::test(start_paused = true)]
+    async fn revoked_authority_cancels_the_routine_task_before_any_source_access() {
+        let l = live(connected_live().await).await;
+        let task = l.delegate("del-routine", "Anything important?");
+        l.f.store
+            .unbind_surface_owner(l.f.origin.owner.account())
+            .unwrap();
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        wait_for(|| l.f.store.phone_pending_dispatches().unwrap().is_empty()).await;
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 0);
+        assert!(l.mirrors(&task).is_empty());
+        assert_eq!(pending_receipts(&l.f.store), 0);
+        assert!(l.native.calls().is_empty());
+    }
+
+    // Ambiguous, research and mixed read/write requests are not routine reads
+    // and keep the existing native route.
+    #[tokio::test(start_paused = true)]
+    async fn ambiguous_research_and_mixed_write_requests_keep_the_native_route() {
+        let l = live(connected_live().await).await;
+        for (delegation, text) in [
+            ("del-mixed", "Anything important? Also email the team."),
+            ("del-research", "Research the synthetic project deadlines."),
+            ("del-scoped", "What needs my attention next month?"),
+        ] {
+            let task = l.delegate(delegation, text);
+            l.agent.resume_task(&l.f.call, &task).await.unwrap();
+            wait_for(|| !l.mirrors(&task).is_empty()).await;
+            assert!(l.mirrors(&task)[0].starts_with("Phone task — Jarvis: session="), "{text}");
+        }
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(l.native.calls().len(), 3);
+        assert_eq!(pending_receipts(&l.f.store), 0);
+    }
+
+    // The same delegation redelivered or resumed converges on one read, one
+    // chat receipt, one spoken result and one pending native-turn receipt.
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_routine_requests_read_and_deliver_exactly_once() {
+        let l = live(connected_live().await).await;
+        let task = l.delegate("del-routine", "What needs my attention right now?");
+        for _ in 0..3 {
+            assert_eq!(
+                l.delegate("del-routine", "What needs my attention right now?"),
+                task,
+                "one delegation keeps one task identity"
+            );
+            l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        }
+        wait_for(|| !l.mirrors(&task).is_empty()).await;
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(l.mirrors(&task).len(), 1);
+        assert_eq!(l.results().len(), 1);
+        assert_eq!(pending_receipts(&l.f.store), 1);
+        assert!(l.native.calls().is_empty());
+    }
+
+    // The receipt outlives the process and attaches to the next already
+    // requested native turn once, without opening a native turn of its own.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_requested_native_turn_receives_the_receipt_once_after_restart() {
+        let l = live(connected_live().await).await;
+        let held = Arc::new(
+            RecordingNativeProvider::new(ProviderKind::Claude).holding_on("quarterly plan"),
+        );
+        let blocked = blocked_native_turn(&l.f, held.clone());
+        held.started.notified().await;
+        let task = l.delegate("del-routine", "What needs my attention right now?");
+        l.agent.resume_task(&l.f.call, &task).await.unwrap();
+        wait_for(|| !l.mirrors(&task).is_empty()).await;
+        assert_eq!(pending_receipts(&l.f.store), 1);
+        held.release.notify_one();
+        blocked.await.unwrap();
+        let reopened = Arc::new(Store::open(l.f.dir.path().join("db")).unwrap());
+        let next = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+        for turn in ["slack:text-1", "slack:text-2"] {
+            native_turn(&reopened, &l.f, turn, next.clone()).await;
+        }
+        let prompts: Vec<String> = next.calls().into_iter().map(|c| c.prompt).collect();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[0].contains("already supplied to the owner")
+                && prompts[0].contains("Thursday at 4 PM"),
+            "{}",
+            prompts[0]
+        );
+        assert!(!prompts[1].contains("Thursday at 4 PM"), "{}", prompts[1]);
+        assert_eq!(pending_receipts(&reopened), 0);
+        assert_eq!(l.source.reads.load(Ordering::SeqCst), 1);
+    }
 }

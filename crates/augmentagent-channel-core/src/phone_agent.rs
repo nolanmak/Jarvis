@@ -427,7 +427,11 @@ impl FastBridge {
         }
         let attention_request=crate::phone_attention::routine_request(&job.description);
         let result = if job.state=="queued" && self.attention.is_some() && attention_request.is_some()
-            && self.store.phone_voice_backend(&call.id)?=="openai_live" {
+            && self.store.phone_voice_backend(&call.id)?=="openai_live"
+            // A caller still on the line is what justifies reading owner data
+            // outside the native boundary: recheck the call, not only its
+            // origin authority, which dispatched work deliberately outlives.
+            && self.service.authorize_call(&call.id).is_ok() {
             // Validate the same selected native route/authority before using
             // any owner data. This read never queues another reasoning turn.
             native_selection(&self.store,&self.selection,&origin.conversation)?;
