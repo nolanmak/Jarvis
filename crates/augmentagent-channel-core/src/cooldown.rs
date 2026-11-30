@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
 /// One latched provider: don't spawn it again until `until`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CooldownEntry {
     pub until: DateTime<Utc>,
     /// Human-readable cause, e.g. the quota refusal text. Diagnostic only.
@@ -35,6 +35,11 @@ pub struct CooldownEntry {
     /// strikes has an `until` in the past. Older binaries ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strikes: Option<Strikes>,
+    /// #2400 — breaker bookkeeping for the reserved key the
+    /// [`gateway_breaker`](crate::gateway_breaker) writes. Provider entries
+    /// never carry one, and older binaries ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker: Option<BreakerState>,
 }
 
 /// A run of consecutive unrecognised failures for one provider.
@@ -42,6 +47,21 @@ pub struct CooldownEntry {
 pub struct Strikes {
     pub count: u32,
     pub last: DateTime<Utc>,
+}
+
+/// #2400 — the persisted part of a breaker's state machine. Both fields
+/// default, so a legacy or partially-written entry reads as a closed breaker
+/// with no failure run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BreakerState {
+    /// Consecutive qualifying failures since the last success.
+    #[serde(default)]
+    pub failures: u32,
+    /// Length of the cooldown that [`CooldownEntry::until`] ends, in seconds.
+    /// Zero while the breaker is closed; a positive value means open, and
+    /// doubles on every failed probe.
+    #[serde(default)]
+    pub cooldown_secs: i64,
 }
 
 /// File-backed latch. Cheap to construct; holds no open handles.
@@ -164,7 +184,7 @@ impl CooldownLatch {
             .take(160)
             .collect();
         // A latch starts a new run: earlier strikes are spent.
-        map.insert(provider.to_string(), CooldownEntry { until, reason, strikes: None });
+        map.insert(provider.to_string(), CooldownEntry { until, reason, strikes: None, breaker: None });
         self.write_all(&map);
     }
 
@@ -180,6 +200,7 @@ impl CooldownLatch {
             until: now,
             reason: "unrecognised failures (not latched)".into(),
             strikes: None,
+            breaker: None,
         });
         let count = match entry.strikes {
             Some(run) if now - run.last <= window => run.count.saturating_add(1),
@@ -198,6 +219,34 @@ impl CooldownLatch {
         if map.remove(provider).is_some() {
             self.write_all(&map);
         }
+    }
+
+    /// #2400 — the raw entry for `key`, expired or not. `latched_until` hides
+    /// an expired entry; a keyed state machine (the gateway breaker) needs it,
+    /// because an elapsed cooldown is precisely what makes its next probe due.
+    pub fn entry(&self, key: &str) -> Option<CooldownEntry> {
+        self.read_all().remove(key)
+    }
+
+    /// #2400 — read-modify-write one key through the same atomic write every
+    /// other mutation uses, leaving the other entries untouched. Returning
+    /// `None` removes the entry; an unchanged entry writes nothing.
+    pub fn update_entry(
+        &self,
+        key: &str,
+        update: impl FnOnce(Option<CooldownEntry>) -> Option<CooldownEntry>,
+    ) {
+        let mut map = self.read_all();
+        let before = map.get(key).cloned();
+        let after = update(before.clone());
+        if before == after {
+            return;
+        }
+        match after {
+            Some(entry) => map.insert(key.to_string(), entry),
+            None => map.remove(key),
+        };
+        self.write_all(&map);
     }
 
     /// All currently-active latches (for status surfaces).
@@ -271,6 +320,38 @@ mod tests {
         struct Legacy { #[allow(dead_code)] until: DateTime<Utc>, #[allow(dead_code)] reason: String }
         let legacy: BTreeMap<String, Legacy> = serde_json::from_str(&raw).unwrap();
         assert!(legacy.contains_key("codex"));
+    }
+
+    #[test]
+    fn keyed_entry_helpers_read_expired_entries_and_leave_others_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cd.json"));
+        let until = Utc::now() + chrono::Duration::minutes(5);
+        latch.latch("claude", until, "quota");
+        assert!(latch.entry("gateway").is_none());
+
+        let state = BreakerState { failures: 2, cooldown_secs: 600 };
+        latch.update_entry("gateway", |existing| {
+            assert!(existing.is_none());
+            Some(CooldownEntry {
+                until: Utc::now() - chrono::Duration::minutes(1),
+                reason: "expired cooldown".into(),
+                strikes: None,
+                breaker: Some(state),
+            })
+        });
+        assert!(latch.latched_until("gateway").is_none(), "latched_until hides an expired entry");
+        assert_eq!(latch.entry("gateway").and_then(|e| e.breaker), Some(state),
+            "entry() returns it, breaker metadata and all");
+        assert_eq!(latch.latched_until("claude"), Some(until), "other entries survive the write");
+
+        latch.update_entry("gateway", |_| None);
+        assert!(latch.entry("gateway").is_none());
+        assert_eq!(latch.latched_until("claude"), Some(until));
+
+        std::fs::remove_file(latch.path()).unwrap();
+        latch.update_entry("gateway", |existing| existing);
+        assert!(!latch.path().exists(), "an unchanged entry writes nothing");
     }
 
     #[test]

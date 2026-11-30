@@ -29,6 +29,7 @@ pub mod draft_evidence;
 pub mod draft_workflow;
 pub mod engagement;
 pub mod fallback;
+pub mod gateway_breaker;
 pub mod gemini;
 pub mod governor;
 pub mod handoff;
