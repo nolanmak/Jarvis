@@ -4318,6 +4318,34 @@
     "evidence": null
   },
   {
+    "id": "unit:augmentagent-liveness.service",
+    "source": "scripts/systemd/augmentagent-liveness.service",
+    "linux_baseline": "Linux restarts the serving daemon when its unit has been active past the limit but its log has been silent for 15 minutes.",
+    "macos_target": "Equivalent launchd-scheduled check that restarts the LaunchAgent daemon when it is loaded but silent; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Daemon log file"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py on Linux. Implement and verify a launchd equivalent before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-liveness.timer",
+    "source": "scripts/systemd/augmentagent-liveness.timer",
+    "linux_baseline": "Linux runs the daemon liveness check every 5 minutes, starting 10 minutes after boot.",
+    "macos_target": "Equivalent launchd-scheduled check that restarts the LaunchAgent daemon when it is loaded but silent; the systemd unit itself is Linux-only.",
+    "prerequisites": [
+      "User service manager",
+      "Daemon log file"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py on Linux. Implement and verify a launchd equivalent before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
     "id": "cli:trust",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Owner-only trusted-contacts config (#1833): add/sync from wiki identities on a TTY, explicit-flag add, list, remove, confirm, and per-contact and global pause/resume over store state.",
