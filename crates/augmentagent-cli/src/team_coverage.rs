@@ -875,6 +875,9 @@ mod tests {
         assert_eq!(reply.from, format!("Ana <{ANA_JID}>"), "the identity map resolves the lid");
         assert_eq!(tick(&store, &wa_cfg()), 1);
         assert_eq!(status(&store, &card), ("superseded".into(), Some("superseded: covered by teammate Ana".into())));
+        let decisions = store.team_coverage_decisions(0).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].covering_message_id, reply.message_id);
     }
 
     #[test]
