@@ -165,13 +165,19 @@ pub fn message_time_ms(raw: &str) -> i64 {
 }
 
 /// A conversation id that is 1:1 by construction: Slack `D…` channels,
-/// positive Telegram chat ids, and iMessage threads keyed by a person's
-/// phone or email (groups are keyed by a chat id). The rule never runs on these.
+/// positive Telegram chat ids, iMessage threads keyed by a person's phone or
+/// email (groups are keyed by a chat id), and every WhatsApp thread outside the
+/// archive's group namespace. The rule never runs on these.
 fn one_to_one_by_id(platform: &str, thread: &str) -> bool {
     match platform {
         "slack" => thread.starts_with('D'),
         "telegram" => thread.parse::<i64>().is_ok_and(|id| id > 0),
-        "whatsapp" => !thread.ends_with("@g.us"),
+        // Only the archive raises a WhatsApp group card with every member's
+        // messages stored; the live bridge drops groups, so a thread outside
+        // `whatsapp-history:` is 1:1 as far as this rule is concerned.
+        "whatsapp" => !thread
+            .strip_prefix(augmentagent_channel_whatsapp_history::THREAD_PREFIX)
+            .is_some_and(|jid| jid.ends_with("@g.us")),
         // Same handle shape the iMessage allowlist treats as a person.
         "imessage" => thread.strip_prefix("imessage:").is_none_or(|id| {
             id.strip_prefix('+').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
@@ -818,6 +824,19 @@ mod tests {
             assert_eq!(tick(&store, &wa_cfg()), 0);
             assert_eq!(status(&store, &card).0, "pending");
         }
+    }
+
+    #[test]
+    fn whatsapp_group_jid_outside_the_archive_never_retires() {
+        let (_d, store) = temp_store();
+        // A bare group JID is the live bridge's thread shape, and that channel
+        // drops groups: only the archive namespace stores every member.
+        let thread = "120363001234567890@g.us";
+        store.upsert_email(&chat_email("whatsapp", thread, "l-in", WA_DANA, "2026-01-01T00:00:00-05:00", "deck?")).unwrap();
+        let card = card_for(&store, "l-in", thread, WA_DANA);
+        store.upsert_email(&chat_email("whatsapp", thread, "l-ana", WA_ANA, "2026-01-02T00:00:00-05:00", "sent it")).unwrap();
+        assert_eq!(tick(&store, &wa_cfg()), 0);
+        assert_eq!(status(&store, &card).0, "pending");
     }
 
     #[test]
