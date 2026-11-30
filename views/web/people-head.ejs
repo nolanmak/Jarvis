@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0e14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
+  <title><%= title %> · Jarvis</title>
+  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
+  <link rel="icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/tailwind.css">
+  <script src="/people.js" defer></script>
+</head>
+<body class="j-body j-people">
+  <header class="j-head">
+    <a href="/" class="j-brand" style="flex:none"><span class="j-mark" aria-hidden="true">J</span><span class="hidden sm:inline">Jarvis</span></a>
+    <nav class="flex flex-1 items-center gap-1 overflow-x-auto" aria-label="People views">
+      <% [['table', 'People', '/people'], ['board', 'Board', '/people?view=kanban'], ['stats', 'Stats', '/people/stats']].forEach(([id, label, href]) => { %>
+      <a href="<%= href %>" class="rounded-lg px-3 py-2 text-sm font-medium <%= active === id ? 'bg-j-elev text-j-fg' : 'text-j-muted hover:bg-j-elev' %>"<%- active === id ? ' aria-current="page"' : '' %>><%= label %></a>
+      <% }) %>
+    </nav>
+    <a href="/api/people/export?format=csv" class="rounded-lg px-3 py-2 text-sm text-j-muted hover:bg-j-elev" title="Download a CSV (owner-only tags are left out)">Export</a>
+  </header>
+  <main class="j-scroll">
