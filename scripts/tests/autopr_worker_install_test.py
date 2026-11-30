@@ -18,7 +18,7 @@ class InstallTests(unittest.TestCase):
             base = Path(temporary)
             repo = base / 'repo fixture'
             (repo / 'scripts/systemd').mkdir(parents=True)
-            for name in ('ensure-autopr-worker.sh','secure-release-executables.py', 'systemd/augmentagent-autopr.service'):
+            for name in ('ensure-autopr-worker.sh','secure-release-executables.py', 'systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer'):
                 shutil.copy(ROOT / 'scripts' / name, repo / 'scripts' / name)
             runner=repo/'scripts/run-rs.sh'
             runner.write_text('#!/bin/sh\nexit 0\n');runner.chmod(0o700)
@@ -75,7 +75,16 @@ if 'show' in sys.argv:
             self.assertIn('Slice=augmentagent-runtime.slice',worker)
             self.assertIn('DelegateSubgroup=daemon',worker)
             self.assertIn('Delegate=cpu memory pids',worker)
-            self.assertIn('MemoryMax=10737418240',worker)
+            # The slice keeps the whole budget; the worker sits 3G below it so the
+            # daemon keeps headroom when builds fill the slice (2026-11-30 freeze).
+            self.assertIn('MemoryMax=7516192768',worker)
+            self.assertIn('MemoryHigh=5368709120',worker)
+            self.assertIn('MemoryHigh=8589934592',(units/'augmentagent-runtime.slice').read_text())
+            liveness=(units/'augmentagent-liveness.service').read_text()
+            self.assertIn('scripts/augmentagent-liveness.sh',liveness)
+            self.assertNotIn('@REPO_ROOT@',liveness)
+            self.assertIn('OnUnitActiveSec=5min',(units/'augmentagent-liveness.timer').read_text())
+            self.assertIn('enable augmentagent-liveness.timer',(base/'calls').read_text())
             self.assertIn('CPUQuota=400%',worker)
             self.assertIn('CPUQuota=400%',(units/'augmentagent-runtime.slice').read_text())
             dropin = units/'augmentagent.service.d/autoship-worker.conf'
@@ -178,7 +187,7 @@ if 'show' in sys.argv:
         with tempfile.TemporaryDirectory() as temporary:
             base=Path(temporary);repo=base/'repo'
             (repo/'scripts/systemd').mkdir(parents=True);(repo/'scripts/lib').mkdir()
-            for name in ('ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service','lib/autoship-pin.sh'):
+            for name in ('ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autoship-pin.sh'):
                 shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
             release=repo/'target/release';release.mkdir(parents=True)
             for name in ('augmentagent','augmentagent-mcp-memory'):
@@ -235,7 +244,7 @@ class MacInstallTests(unittest.TestCase):
         self.repo=repo=base/'repo & <fixture>'
         (repo/'scripts/lib').mkdir(parents=True)
         for name in ('ensure-autopr-worker.sh','secure-release-executables.py','uninstall-autostart.sh',
-                     'lib/launchd-install.sh','systemd/augmentagent-autopr.service'):
+                     'lib/launchd-install.sh','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer'):
             (repo/'scripts'/name).parent.mkdir(parents=True,exist_ok=True)
             shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
         runner=repo/'scripts/run-rs.sh';runner.write_text('#!/bin/sh\nexit 0\n');runner.chmod(0o755)

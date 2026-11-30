@@ -20,6 +20,7 @@ pub mod codex;
 pub mod codex_tools;
 mod native_tool_readiness;
 pub mod cooldown;
+pub mod crm_tags;
 pub mod decision;
 // #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
 pub mod dm_alert;
@@ -28,6 +29,7 @@ pub mod draft_evidence;
 pub mod draft_workflow;
 pub mod engagement;
 pub mod fallback;
+pub mod gateway_breaker;
 pub mod gemini;
 pub mod governor;
 pub mod handoff;

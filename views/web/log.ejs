@@ -12,7 +12,7 @@
   <% if (r.owner) { %>
   <div class="j-msg j-msg-owner" data-turn="<%= r.turnId %>">
     <div class="j-bubble"><%= r.owner.text %></div>
-    <time class="j-msg-time"><%= clockTime(r.owner.created_at) %></time>
+    <time class="j-msg-time" datetime="<%= new Date(r.owner.created_at).toISOString() %>"><%= clockTime(r.owner.created_at) %></time>
   </div>
   <% } %>
   <% if (r.answerHtml !== null) { %>
@@ -20,7 +20,7 @@
     <span class="j-mark j-avatar" aria-hidden="true">J</span>
     <div class="j-msg-body">
       <div class="j-prose"><%- r.answerHtml %></div>
-      <time class="j-msg-time"><%= clockTime(r.answerAt) %></time>
+      <time class="j-msg-time" datetime="<%= new Date(r.answerAt).toISOString() %>"><%= clockTime(r.answerAt) %></time>
     </div>
   </div>
   <% } %>
@@ -48,6 +48,11 @@
       <% if (r.turn.status === 'failed' && r.turn.error) { %><p class="j-turn-error"><%= r.turn.error %></p><% } %>
     </div>
   </div>
+  <% } %>
+  <% if (!r.cancellable) {
+       const endedAt = r.answerAt ?? (r.turn && r.turn.finished_at);
+       const settled = endedAt && Date.now() - endedAt > 120000 ? '?settled=1' : ''; %>
+  <div id="replay-<%= r.turnId %>" class="j-replay-slot" hx-preserve hx-get="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay<%= settled %>" hx-trigger="intersect once" hx-swap="outerHTML"></div>
   <% } %>
 <% }) %>
 </div>

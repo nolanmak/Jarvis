@@ -32,13 +32,22 @@ DEFAULT_DEADLINE_S = 60
 # Text and target are argv items, never part of the script source. A handle
 # addresses a 1:1 chat; a group can only be addressed by the chat guid copied
 # from chat.db. Never build a guid from a handle: macOS 26 uses `any;-;`.
-SCRIPTS = {
-    "handle": """on run argv
+_HANDLE_SCRIPT = """on run argv
 tell application "Messages"
-set svc to 1st account whose service type = iMessage
+set svc to 1st account whose service type = {service}
 send (item 1 of argv) to participant (item 2 of argv) of svc
 end tell
-end run""",
+end run"""
+
+# #2283: a handle is sent through the account of the thread's own service,
+# the one the owner saw on the approval card. SMS and RCS go out through the
+# paired iPhone (Text Message Forwarding). Any other service is refused
+# before Messages is called. Items from an agent that predates the field
+# carry no service and mean iMessage.
+HANDLE_SCRIPTS = {svc: _HANDLE_SCRIPT.format(service=svc) for svc in ("iMessage", "SMS", "RCS")}
+
+SCRIPTS = {
+    "handle": HANDLE_SCRIPTS["iMessage"],
     "chat_guid": """on run argv
 tell application "Messages"
 send (item 1 of argv) to chat id (item 2 of argv)
@@ -70,6 +79,9 @@ def _check_path(path, what):
 class AgentCli:
     """Runs `augmentagent imessage …` on the agent host."""
 
+    # The CLI command group; the WhatsApp sender reuses this transport.
+    GROUP = "imessage"
+
     def __init__(self, agent_dir, binary="target/release/augmentagent", remote=None,
                  runner=subprocess.run, timeout=60):
         _check_path(agent_dir, "agent directory")
@@ -87,10 +99,10 @@ class AgentCli:
         if self.remote is None:
             binary = self.binary if self.binary.startswith("/") else \
                 f"{self.agent_dir}/{self.binary}"
-            return [binary, "imessage", *args], self.agent_dir
+            return [binary, self.GROUP, *args], self.agent_dir
         binary = self.binary if self.binary.startswith("/") else f"./{self.binary}"
         remote_cmd = f"cd {shlex.quote(self.agent_dir)} && " + " ".join(
-            shlex.quote(a) for a in [binary, "imessage", *args])
+            shlex.quote(a) for a in [binary, self.GROUP, *args])
         control = str(Path.home() / ".ssh" / "aa-imessage-%C")
         return [
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
@@ -271,7 +283,8 @@ class Sender:
         body = item.get("body") or ""
         entry = {"id": item["id"], "target": item.get("target", ""), "target_kind": kind,
                  "body": body, "watermark": self._watermark(), "state": "dispatching"}
-        if kind not in SCRIPTS or not entry["target"] or not body.strip():
+        script = _script_for(kind, item.get("service"))
+        if script is None or not entry["target"] or not body.strip():
             self._report(entry, _outcome("failed", reason="invalid outbox item"))
             return
         # Owner alerts have a short dispatch lease. This bounds the interval
@@ -283,7 +296,7 @@ class Sender:
         self._write_journal(entry)
         # Message text can start with a hyphen. End option parsing before
         # either data argument so osascript cannot treat text as CLI flags.
-        cmd = [OSASCRIPT, "-e", SCRIPTS[kind], "--", body, entry["target"]]
+        cmd = [OSASCRIPT, "-e", script, "--", body, entry["target"]]
         try:
             done = self.runner(cmd, capture_output=True, text=True, timeout=self.send_timeout_s)
         except subprocess.TimeoutExpired:
@@ -338,6 +351,13 @@ class Sender:
                                 reason=f"no matching message in chat.db within {deadline_s}s")
             self.sleep(self.poll_s)
             waited += self.poll_s
+
+
+def _script_for(kind, service):
+    """The AppleScript for an outbox item, or None when it cannot be sent."""
+    if kind == "handle":
+        return HANDLE_SCRIPTS.get(service or "iMessage")
+    return SCRIPTS.get(kind)
 
 
 def _text(text, blob):
