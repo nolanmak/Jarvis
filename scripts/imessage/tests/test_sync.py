@@ -47,7 +47,7 @@ def make_fixture_db(path):
             ROWID INTEGER PRIMARY KEY, guid TEXT, text TEXT,
             attributedBody BLOB, date INTEGER, is_from_me INTEGER,
             handle_id INTEGER, cache_has_attachments INTEGER DEFAULT 0,
-            associated_message_type INTEGER DEFAULT 0
+            associated_message_type INTEGER DEFAULT 0, service TEXT
         );
         CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
         CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
@@ -78,13 +78,14 @@ def make_fixture_db(path):
 def add_message(con, rowid, chat_id, text, date_ns, is_from_me, handle_id=1, **kw):
     con.execute(
         "INSERT INTO message (ROWID, guid, text, attributedBody, date, is_from_me,"
-        " handle_id, cache_has_attachments, associated_message_type)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
+        " handle_id, cache_has_attachments, associated_message_type, service)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             rowid, f"guid-{rowid}", text, kw.get("attributed_body"),
             date_ns, is_from_me, handle_id,
             kw.get("cache_has_attachments", 0),
             kw.get("associated_message_type", 0),
+            kw.get("service", "iMessage"),
         ),
     )
     con.execute("INSERT INTO chat_message_join VALUES (?,?)", (chat_id, rowid))
@@ -198,6 +199,98 @@ class TestContacts(unittest.TestCase):
     def test_unknown_handle_is_none(self):
         self.assertIsNone(resolve_name(self.contacts, "+19998887777"))
         self.assertIsNone(resolve_name(None, "+15551234567"))
+
+
+DAY = 86400
+T0 = 1782475200
+
+
+class TestServiceFromLatestMessage(unittest.TestCase):
+    """#2283: a conversation's service follows its latest normal message,
+    not the service the chat row started on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db_path = str(self.root / "chat.db")
+        self.out = self.root / "repo"
+        self.state = self.out / ".sync_state.json"
+        self.con = make_fixture_db(self.db_path)
+        for hid, ident in ((10, "+15555550142"), (11, "+15555550143"),
+                           (12, "+15555550144")):
+            self.con.execute("INSERT INTO handle VALUES (?, ?)", (hid, ident))
+        self.con.execute(
+            "INSERT INTO chat VALUES (10, 'any;-;+15555550142', '+15555550142', NULL, 'SMS')")
+        self.con.execute(
+            "INSERT INTO chat VALUES (11, 'any;-;+15555550143', '+15555550143', NULL, 'SMS')")
+        self.con.execute(
+            "INSERT INTO chat VALUES (12, 'any;-;+15555550144', '+15555550144', NULL, 'iMessage')")
+        for chat_id in (10, 11, 12):
+            self.con.execute("INSERT INTO chat_handle_join VALUES (?, ?)",
+                             (chat_id, chat_id))
+        self.con.commit()
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+
+    def _index(self):
+        return json.loads((self.out / "conversations" / "index.json").read_text())
+
+    def _mixed_thread(self):
+        add_message(self.con, 100, 10, "a", ns(T0), 0, handle_id=10, service="SMS")
+        add_message(self.con, 101, 10, "b", ns(T0 + DAY), 0, handle_id=10)
+        add_message(self.con, 102, 10, "c", ns(T0 + 2 * DAY), 1, handle_id=10)
+
+    def test_service_follows_latest_message_not_chat_service_name(self):
+        self._mixed_thread()
+        sync(self.db_path, self.out, self.state)
+        entry = self._index()["+15555550142"]
+        self.assertEqual(entry["service"], "iMessage")
+        self.assertTrue(entry["description"].endswith(" over iMessage"))
+        md = (self.out / "conversations" / entry["dir"] / "messages.md").read_text()
+        self.assertIn("\nservice: iMessage\n", md)
+        self.assertEqual(md.count("---\n"), 2)
+
+    def test_sms_only_chat_stays_sms(self):
+        add_message(self.con, 110, 11, "a", ns(T0), 0, handle_id=11, service="SMS")
+        add_message(self.con, 111, 11, "b", ns(T0 + DAY), 1, handle_id=11, service="SMS")
+        sync(self.db_path, self.out, self.state)
+        self.assertEqual(self._index()["+15555550143"]["service"], "SMS")
+
+    def test_service_downgrades_when_latest_message_is_sms(self):
+        add_message(self.con, 120, 12, "a", ns(T0), 0, handle_id=12)
+        add_message(self.con, 121, 12, "b", ns(T0 + DAY), 0, handle_id=12, service="SMS")
+        sync(self.db_path, self.out, self.state)
+        self.assertEqual(self._index()["+15555550144"]["service"], "SMS")
+
+    def test_existing_entry_service_refreshes_without_new_messages(self):
+        self._mixed_thread()
+        sync(self.db_path, self.out, self.state)
+        index = self._index()
+        index["+15555550142"]["service"] = "SMS"
+        (self.out / "conversations" / "index.json").write_text(json.dumps(index))
+        state = json.loads(self.state.read_text())
+        self.assertGreaterEqual(state["last_rowid"], 102)
+        result = sync(self.db_path, self.out, self.state)
+        self.assertEqual(result["messages"], 0)
+        self.assertEqual(self._index()["+15555550142"]["service"], "iMessage")
+
+    def test_service_falls_back_to_chat_service_name_when_message_service_null(self):
+        add_message(self.con, 110, 11, "a", ns(T0), 0, handle_id=11, service=None)
+        sync(self.db_path, self.out, self.state)
+        self.assertEqual(self._index()["+15555550143"]["service"], "SMS")
+
+    def test_tapback_does_not_decide_the_service(self):
+        add_message(self.con, 110, 11, "a", ns(T0), 0, handle_id=11, service="SMS")
+        add_message(self.con, 111, 11, "", ns(T0 + DAY), 0, handle_id=11,
+                    service="iMessage", associated_message_type=2000)
+        sync(self.db_path, self.out, self.state)
+        index = self._index()
+        index["+15555550143"]["service"] = "iMessage"
+        (self.out / "conversations" / "index.json").write_text(json.dumps(index))
+        sync(self.db_path, self.out, self.state)
+        self.assertEqual(self._index()["+15555550143"]["service"], "SMS")
 
 
 class TestSync(unittest.TestCase):

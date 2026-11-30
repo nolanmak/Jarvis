@@ -1007,6 +1007,35 @@ mod tests {
     }
 
     #[test]
+    fn compose_creates_card_for_formerly_sms_thread_now_imessage() {
+        // #2283: the exporter now refreshes `service` from the thread's latest
+        // message, so a thread that started as SMS reads "iMessage" here.
+        const FORMER_SMS: &str = "+15555550142"; // pii-ok synthetic
+        let f = fixture();
+        let path = f
+            .config
+            .bundle_dir
+            .as_ref()
+            .unwrap()
+            .join("conversations/index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        index[FORMER_SMS] = serde_json::json!({
+            "identifier": FORMER_SMS, "dir": "f", "title": "Former SMS",
+            "participants": [FORMER_SMS], "service": "iMessage",
+            "chat_guid": format!("any;-;{FORMER_SMS}"),
+        });
+        std::fs::write(&path, serde_json::to_string(&index).unwrap()).unwrap();
+        f.store.allow_imessage_outbound(FORMER_SMS).unwrap();
+        let out = compose(&f.store, &f.config, FORMER_SMS, "see you soon", false);
+        let ComposeOutcome::Card { recipient, .. } = out else {
+            panic!("expected Card, got {out:?}");
+        };
+        assert_eq!(recipient.handle, FORMER_SMS);
+        assert_eq!(pending_count(&f.store), 1);
+    }
+
+    #[test]
     fn a_name_resolves_through_the_wiki_imessage_identity() {
         let f = fixture();
         f.store.allow_imessage_outbound(PHONE).unwrap();
