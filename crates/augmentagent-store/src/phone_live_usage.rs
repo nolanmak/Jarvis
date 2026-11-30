@@ -57,6 +57,7 @@ const ERRORS: &[&str] = &[
     "startup_timeout",
     "close_timeout",
     "connection_lost",
+    "unclassified",
 ];
 impl Store {
     /// Release only a stopped, expired reservation that never finished Live
