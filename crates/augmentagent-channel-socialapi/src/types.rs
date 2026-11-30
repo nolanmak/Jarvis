@@ -14,6 +14,7 @@
 //!   * inside `data`, only `id` is load-bearing — everything else defaults so
 //!     one missing field can't zero out a whole poll.
 
+use augmentagent_store::ConversationKind;
 use serde::{Deserialize, Serialize};
 
 /// Deserialize a value that may be JSON `null` into its `Default`. The live
@@ -232,12 +233,18 @@ pub struct Conversation {
     pub account_id: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub platform: String,
-    /// Other party's platform-native id.
+    /// One other party's platform-native id. A group thread has several, so
+    /// this names no particular sender (#1721).
     #[serde(default, deserialize_with = "null_to_default")]
     pub participant_id: String,
-    /// Other party's handle / display name.
+    /// One other party's handle / display name, as `participant_id`.
     #[serde(default, deserialize_with = "null_to_default")]
     pub participant_name: String,
+    /// The provider's group flag. `None` when it said nothing — the recorded
+    /// live shape has no such field, and such a conversation stays
+    /// unclassified rather than being read as a 1:1 by omission (#1721).
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub is_group: Option<bool>,
     /// Preview text of the newest message (either party's).
     #[serde(default, deserialize_with = "null_to_default")]
     pub last_message: String,
@@ -248,6 +255,22 @@ pub struct Conversation {
     pub status: String,
     #[serde(default, deserialize_with = "null_to_default")]
     pub unread_count: i64,
+}
+
+impl Conversation {
+    /// Whether this is a group or a 1:1, as the provider stated it, and
+    /// `None` when it stated nothing (#1721). Never inferred from who
+    /// happened to send a message: the coverage rule (#1700) would then read
+    /// a busy 1:1 as a group.
+    pub fn conversation_kind(&self) -> Option<ConversationKind> {
+        self.is_group.map(|is_group| {
+            if is_group {
+                ConversationKind::Group
+            } else {
+                ConversationKind::OneToOne
+            }
+        })
+    }
 }
 
 /// A single message from `GET /inbox/conversations/{id}/messages`
@@ -388,6 +411,22 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(c.participant_name, "maehavingfun");
+    }
+
+    /// #1721 — group/1:1 comes only from the flag the provider states. The
+    /// recorded 1:1 shape above states nothing, and an unstated conversation
+    /// must read as unclassified, not as a 1:1 by omission.
+    #[test]
+    fn conversation_kind_comes_from_the_stated_flag_only() {
+        for (raw, want) in [
+            (serde_json::json!({"is_group": true}), Some(ConversationKind::Group)),
+            (serde_json::json!({"is_group": false}), Some(ConversationKind::OneToOne)),
+            (serde_json::json!({"is_group": null}), None),
+            (serde_json::json!({"participant_id": "p1", "participant_name": "jane"}), None),
+        ] {
+            let conv: Conversation = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(conv.conversation_kind(), want, "{raw}");
+        }
     }
 
     #[test]

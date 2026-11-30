@@ -59,6 +59,16 @@ pub fn send_enabled() -> bool {
     parse_flag(std::env::var(ENV_SEND_ENABLED).ok().as_deref())
 }
 
+/// #2283 — opt-in for SMS and RCS conversations. The Mac relays them
+/// through the paired iPhone, which needs Text Message Forwarding turned on
+/// for that Mac. Off unless set; SMS/RCS threads are then refused with a
+/// message naming this setting.
+pub const ENV_SMS_ENABLED: &str = "AUGMENTAGENT_IMESSAGE_SMS_ENABLED";
+
+pub fn sms_enabled() -> bool {
+    parse_flag(std::env::var(ENV_SMS_ENABLED).ok().as_deref())
+}
+
 /// How often the daemon polls the bundle and drafts reply cards (#1306).
 pub const ENV_POLL_SECS: &str = "AUGMENTAGENT_IMESSAGE_POLL_SECS";
 pub const DEFAULT_POLL_SECS: u64 = 30 * 60;

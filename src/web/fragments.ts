@@ -6,9 +6,24 @@
 import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
+import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
-import { createThread, listThreads, updateThread, webReadDb } from "./routes";
+import { clockTime, logRows } from "./logView";
+import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
+import {
+  cancelTurn,
+  createThread,
+  listApprovals,
+  listThreads,
+  resolveApproval,
+  resetSession,
+  submitTurn,
+  threadLog,
+  updateThread,
+  webReadDb,
+} from "./routes";
 
 /** Legacy pages, kept at their URLs and reached from "More" and the palette. */
 export const LEGACY_PAGES: readonly PaletteAction[] = [
@@ -22,6 +37,8 @@ export const LEGACY_PAGES: readonly PaletteAction[] = [
   { id: "audit", label: "Activity", href: "/audit" },
   { id: "resume", label: "Resume", href: "/resume" },
   { id: "settings", label: "Settings", href: "/settings" },
+  { id: "people", label: "People", href: "/people" },
+  { id: "people-stats", label: "Relationship stats", href: "/people/stats" },
 ];
 
 const PALETTE_ACTIONS: readonly PaletteAction[] = [
@@ -65,6 +82,61 @@ export function shortTime(ms: number, now: number = Date.now()): string {
   return d.getFullYear() === new Date(now).getFullYear() ? day : `${day}, ${d.getFullYear()}`;
 }
 
+const PLATFORMS: Readonly<Record<string, string>> = {
+  gmail: "Gmail", email: "Email", discord: "Discord", slack: "Slack", imessage: "iMessage", sms: "SMS",
+  whatsapp: "WhatsApp", telegram: "Telegram", linkedin: "LinkedIn", instagram: "Instagram", twitter: "X",
+  reddit: "Reddit", gcal: "Calendar", calendar: "Calendar", calendly: "Calendly", luma: "Luma",
+  partiful: "Partiful", meetup: "Meetup", notion: "Notion", linear: "Linear", github: "GitHub",
+};
+
+/** Product name for an action's platform id; unknown ids are capitalized, never shown raw. */
+export function platformLabel(p?: string): string {
+  const id = p || "gmail";
+  return PLATFORMS[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
+}
+// Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
+const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
+
+/** The bold line on an approval card. Email shows its subject. Chat cards
+ * show their conversation label ("iMessage: Charlotte"); a compose card's
+ * subject is its first draft, which would sit above the revised text and
+ * make a revision look like it did nothing, so it is not shown. */
+export function cardSubject(a: { platform?: string; subject?: string | null }): string | null {
+  const subject = (a.subject ?? "").trim();
+  if (!subject) return null;
+  const platform = a.platform || "gmail";
+  if (platform === "gmail" || platform === "email" || platform === "outlook") return subject;
+  return /^[A-Za-z][\w .-]{0,30}: /.test(subject) && subject.length <= 120 ? subject : null;
+}
+
+function approvalsLocals(freshId?: string) {
+  const { actions, scheduled } = listApprovals();
+  const now = Date.now();
+  const zone = ownerZone();
+  return {
+    actions,
+    scheduled,
+    shortTime,
+    now,
+    renderPlainText,
+    stripDraftAnnotations,
+    platformLabel,
+    cardRecipients,
+    cardSubject,
+    freshId,
+    // #2816 — the Schedule picker and send times, in the owner's zone.
+    schedulePresets: WEB_SCHEDULE_PRESETS,
+    zoneLabel: zoneAbbreviation(zone, now),
+    sendTime: (ms: number) => formatSendTime(ms, zone),
+    sendsIn: (ms: number) => sendsIn(ms, now),
+  };
+}
+
+/** Non-blank form text, else undefined. */
+function formText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
 function formBool(value: unknown): boolean | undefined {
   if (value === undefined) return undefined;
@@ -78,11 +150,19 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
   return { threads, archived, active, shortTime, now: Date.now() };
 }
 
-function renderError(res: Response, err: unknown): void {
+function logLocals(db: ReadDb, threadId: string) {
+  const thread = db.getThread(threadId);
+  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+}
+
+/**
+ * Errors land in the toast (or the composer) so a failed refetch never
+ * replaces its container. X-Jarvis-Error carries the code for web.js (D12).
+ */
+function renderError(res: Response, err: unknown, target = "#j-toast"): void {
   const e = err instanceof DaemonError ? err : new DaemonError("internal");
   if (!(err instanceof DaemonError)) console.error("[web] fragment failed:", err);
-  // Errors land in the toast so a failed refetch never replaces its container.
-  res.status(e.status).set({ "HX-Retarget": "#j-toast", "HX-Reswap": "innerHTML" });
+  res.status(e.status).set({ "HX-Retarget": target, "HX-Reswap": "innerHTML", "X-Jarvis-Error": e.code });
   res.render("web/error", { message: humanError(e) });
 }
 
@@ -109,6 +189,8 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const pane = query(req, "pane") === "approvals" ? "approvals" : requested ? "chat" : "threads";
     res.render("web/app", {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
+      ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
+      ...approvalsLocals(),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -137,6 +219,49 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     pinned: formBool(req.body?.pinned),
     archived: formBool(req.body?.archived),
   })));
+
+  router.get("/web/threads/:id/log", handle((req, res) => {
+    res.render("web/log", logLocals(db(), String(req.params.id)));
+  }));
+
+  router.post("/web/threads/:id/turns", async (req, res) => {
+    const threadId = String(req.params.id);
+    try {
+      await submitTurn(threadId, req.body);
+    } catch (err) {
+      renderError(res, err, "#composer-error");
+      return;
+    }
+    handle((_req, r) => r.render("web/log", logLocals(db(), threadId)))(req, res);
+  });
+
+  router.post("/web/turns/:id/cancel", handle(async (req, res) => {
+    await cancelTurn(String(req.params.id));
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
+  router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
+    const { thread } = await resetSession(String(req.params.id));
+    res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.get("/web/approvals", handle((_req, res) => {
+    res.render("web/approvals", { ...approvalsLocals(), oob: true });
+  }));
+
+  router.post("/web/approvals/:id", handle(async (req, res) => {
+    // An empty revise note box rides along with every verb; drop it.
+    const note = formText(req.body?.note);
+    // #2816 — a preset chip posts `when`; the custom box posts `when_text`.
+    const when = formText(req.body?.when) ?? formText(req.body?.when_text);
+    const actionId = String(req.params.id);
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when });
+    const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
+    // A revised card stays in the list with new text: mark it so it is
+    // highlighted and scrolled into view instead of looking unchanged.
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link } });
+  }));
 
   router.get("/web/palette", handle((req, res) => {
     const threads = db().listThreads(false).map((t: WebThread) => ({ id: t.id, title: t.title, updatedAt: t.updated_at }));

@@ -1,51 +1,93 @@
 # Stale PR sweep
 
-Every two days the autoship worker looks at each open pull request that has had
-no activity for two days and decides whether it should be merged, built out or
-closed. Before this, a PR stacked on a branch that had already merged, or one
-labelled `autoship-manual`, was never picked up again.
+The stale PR sweep finishes pull requests nobody is working. It is its own
+command, `augmentagent stale-pr-sweep`, on its own timer, every 2 minutes. It does not
+use the issue lanes: no workflow lease, no adoption, no issue scheduling. A
+busy auto-ship worker cannot delay it, and it cannot delay the worker.
 
 ## Which PRs
 
-Same-repository PRs by a trusted author whose `updatedAt` is at least
-`AUTOSHIP_STALE_PR_DAYS` old, oldest number first, at most 10 per pass. Forks
-and untrusted authors are ignored, as for adoption.
+Every `AUTOSHIP_STALE_PR_DAYS` days (default 2) the sweep scans for open PRs
+that are in this repository, written by a trusted author and idle for that
+long. It picks up at most 4 at a time, oldest number first. It never touches
+forks, untrusted authors, or the issue lane's own `agent-fix/issue-*` branches.
 
-## Outcomes
+The CI agent's PRs are never swept. A PR that carries the `ci-agent` label or
+sits on a `ci-agent/` head branch is not eligible, and a PR that closes an
+issue labelled `ci-agent` is neither picked up nor, if it was picked up
+earlier, worked any further: no label, comment, push, close or merge. If such
+a source issue cannot be read, the PR is left for a later run.
 
-| Outcome | When | What the sweep does |
-| --- | --- | --- |
-| Close | The head has no commit that `main` lacks | Closes with a comment. No model call. |
-| Close | The reviewer says CLOSE and the PR is conflicting or has a failing check | Closes with the reviewer's reason. |
-| Merge / continue build | The reviewer says MERGE or CONTINUE | Hands the PR to the adopted-PR pipeline. |
-| Leave | Stacked on an open parent, base not landed, or already routed | Logs the reason. No write. |
+A picked-up PR is labelled `autoship-manual`, which keeps the issue lanes off
+it, is converted to a draft if it was ready, and gets a comment saying the sweep
+has it. The draft is the hold: other merge automation skips drafts, so nothing
+merges the PR before the reviewer approves. The sweep marks it ready only at the
+moment it merges. From then on the sweep works
+that PR on every run until it is merged, closed or given up.
 
-A mergeable PR with no failing check is never closed on the reviewer's opinion.
-The branch of a closed PR is kept, so reopening restores it.
+## What one run does to a PR
 
-The sweep does not merge. Handing a PR over means removing what kept it out of
-automatic routing:
+Each run takes the single next step for each PR it is working:
 
-- a base branch whose commits are all on `main` is retargeted to `main`;
-- the PR's own `autoship-manual` label is removed.
+| PR state | Step |
+| --- | --- |
+| No commit that `main` lacks | Close with a comment. The branch is kept. |
+| Base branch already on `main` | Retarget to `main`. |
+| Stacked on an open PR | Wait for the parent. Not picked up until then. |
+| Behind `main` | Update the branch. |
+| Conflicts with `main` | Merge `main`; the builder resolves the conflicts; push. |
+| Required checks failing | The builder fixes them from the failed CI logs; push. |
+| Required checks running | Wait. |
+| Required checks cancelled | Re-run the cancelled runs. |
+| Required checks green | A reviewer reads the diff. On approve, mark ready and merge. On reject, the builder fixes the finding next run. |
 
-The adopted-PR pipeline then re-verifies the PR on current `main`, repairs it,
-reviews it and merges it on LGTM, under the same approval rule as every other
-autoship merge. A source issue that carries `autoship-manual` still holds its
-PR; the sweep never edits issue labels.
+A finding survives a head that moved without a builder touching the change,
+such as a merge of `main`, and is dropped by the next builder round, whatever
+that round was for. One round is spent on a finding, and then the reviewer reads
+what came out of it: a defect that survived the round is raised again.
 
-## Settings
+When a PR that is conflicting or failing is first picked up, a triage reviewer
+decides whether it is worth finishing. Only that reviewer can close a PR that
+still has work on it, and only an unhealthy one.
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `AUTOSHIP_STALE_PR_DAYS` | `2` | Idle threshold and pass interval, in days. `0` disables the sweep. |
-| `AUTOSHIP_STALE_PR_RELEASE_MANUAL` | on | `0` keeps `autoship-manual` PRs manual: the sweep leaves them alone. |
+The builder edits files in a throwaway checkout and runs no commands. The sweep
+makes every commit, push and GitHub change itself, and GitHub's required checks
+are the test gate. A merge names the reviewed head, so a push after the review
+stops it.
 
-## Scheduling and spend
+## Why every 2 minutes, and why the review runs early
 
-The sweep shares the hourly scheduler with the nightly review. A pass is due
-when the interval has passed since the last completed pass, is skipped while
-the global model budget is exhausted, and makes one reviewer call per PR that
-still has commits to land. State is in `autoship-stale-pr-sweep.json` in the
-state directory. A pass in which every PR failed is not recorded as done and
-retries on a later tick, at most four times a day.
+A run with nothing to work costs one PR listing. Once a PR is being worked the
+short interval is what lets it merge: branch protection wants green required
+checks on a head that is current with `main`, and when `main` moves about as
+often as CI finishes, that window is short. An hourly run kept finding the PR
+behind again and restarting its checks.
+
+For the same reason the reviewer reads the diff while the checks are still
+running. The approval is tied to the change itself (a fingerprint of the diff),
+not to the head commit, so merging `main` into the branch does not need a new
+review, and the sweep can merge on the first run after the checks pass. The
+fingerprint drops the hunk positions that move when unrelated lines land
+around the change, but keeps the blob ids of a binary file, whose diff says
+only that it differs: without them any two binaries at one path would look
+like the same approved change.
+
+## Limits
+
+- 4 builder rounds per PR. After that the sweep comments with the reason and
+  stops working the PR; it stays open and labelled for a person.
+- 2 builder calls per run.
+- A merged PR triggers a fresh scan on the next run, so its stacked children
+  are picked up without waiting two days.
+
+## Running it
+
+| | |
+| --- | --- |
+| Timer | `augmentagent-stale-prs.timer`, every 2 minutes, installed by `scripts/install-stale-prs.sh` (the updater registers it) |
+| By hand | `./scripts/stale-pr-sweep.sh` |
+| See what it would do | `./scripts/stale-pr-sweep.sh --dry-run true` |
+| One PR, stale or not | `./scripts/stale-pr-sweep.sh --pr 123` |
+| Log | `stale-prs.log` in the state directory |
+| State | `stale-pr-sweep.json` in the state directory |
+| Disable | `AUTOSHIP_STALE_PR_DAYS=0` |
