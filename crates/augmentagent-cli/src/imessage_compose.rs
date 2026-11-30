@@ -28,19 +28,23 @@
 //!   nothing. The card's To lists the members; Approve queues a `chat_guid`
 //!   send, as a group reply card does (#1738).
 //! * The handle must have an exported `iMessage` conversation (SMS and RCS
-//!   are refused with the same words `approve_imessage` uses; a handle never
+//!   are refused with the same words `approve_imessage` uses unless
+//!   `AUGMENTAGENT_IMESSAGE_SMS_ENABLED` is on, #2283; a handle never
 //!   texted from this Apple ID gets "text them once from the Mac", #2320), and
 //!   the conversation must be on `allow-outbound`, keyed on the chat
 //!   identifier for groups too. Nothing is stored until every check passes.
 
 use std::path::{Path, PathBuf};
 
-use augmentagent_channel_imessage::{resolve_target, Bundle, Conversation, ImessageTarget};
+use augmentagent_channel_imessage::{resolve_target_for, Bundle, Conversation, ImessageTarget};
 use augmentagent_messages::{handles, people};
 use augmentagent_store::{Email, Store};
 
 /// `email.kind` of a composed message (shared wording with Slack, #1290).
 pub(crate) const COMPOSE_KIND: &str = "compose";
+/// Between the recipient and a non-iMessage service in a compose card's To
+/// field (#2283); the card layout reads the service back from it.
+pub(crate) const COMPOSE_SERVICE_SEPARATOR: &str = " · via ";
 /// `emails.messageId` prefix of a composed message.
 pub(crate) const COMPOSE_MESSAGE_PREFIX: &str = "imessage-compose:";
 
@@ -293,6 +297,7 @@ pub(crate) fn resolve_recipient(
     wiki_root: Option<&Path>,
     conversations: &[Conversation],
     query: &str,
+    phone_services: bool,
 ) -> Resolution {
     let q = query.trim();
     if q.is_empty() {
@@ -404,7 +409,12 @@ pub(crate) fn resolve_recipient(
                 .collect();
             let mut usable: Vec<String> = available
                 .iter()
-                .filter(|c| c.service == "iMessage")
+                .filter(|c| {
+                    c.service == "iMessage"
+                        || (phone_services
+                            && augmentagent_channel_imessage::PHONE_SERVICES
+                                .contains(&c.service.as_str()))
+                })
                 .map(|c| c.identifier.clone())
                 .collect();
             // Preserve the exact service refusal when the only exported chat is SMS/RCS.
@@ -484,6 +494,8 @@ pub(crate) struct ComposeConfig {
     pub bundle_dir: Option<PathBuf>,
     pub send_enabled: bool,
     pub wiki_root: Option<PathBuf>,
+    /// #2283 — SMS/RCS threads may be composed to.
+    pub phone_services: bool,
 }
 
 impl ComposeConfig {
@@ -492,6 +504,7 @@ impl ComposeConfig {
         Self {
             bundle_dir: send.bundle_dir,
             send_enabled: send.send_enabled,
+            phone_services: send.phone_services,
             // In an ask session the sub-CLI runs with cwd = wiki root and
             // `WIKI_ROOT` set (#127); `--wiki-dir` wins when given.
             wiki_root: wiki_root.or_else(|| {
@@ -534,7 +547,7 @@ pub(crate) fn compose(
         Ok(c) => c,
         Err(e) => return refuse(format!("reading the iMessage bundle: {e:#}")),
     };
-    let recipient = match resolve_recipient(config.wiki_root.as_deref(), &conversations, query) {
+    let recipient = match resolve_recipient(config.wiki_root.as_deref(), &conversations, query, config.phone_services) {
         Resolution::One(r) => r,
         Resolution::Ambiguous { query, candidates } => {
             return ComposeOutcome::Ambiguous { query, candidates }
@@ -548,7 +561,7 @@ pub(crate) fn compose(
     );
     // The same resolution Approve will run, so a compose that can never be
     // sent (SMS, RCS, a group, a handle not in the bundle) is refused now.
-    let target = match resolve_target(&thread_id, &conversations) {
+    let target = match resolve_target_for(&thread_id, &conversations, config.phone_services) {
         Ok(t) => t,
         // #2320 — a handle never texted from this Apple ID has no exported
         // conversation; Messages could create one but might fall back to SMS.
@@ -583,7 +596,18 @@ pub(crate) fn compose(
         return ComposeOutcome::Preview { recipient, target };
     }
     let message_id = format!("{COMPOSE_MESSAGE_PREFIX}{}", uuid::Uuid::new_v4());
-    let label = recipient.label();
+    // #2283 — an SMS/RCS send names its service in the card's To field, and
+    // the card title follows it, so the owner sees it before approving.
+    let label = if target.service == "iMessage" {
+        recipient.label()
+    } else {
+        format!(
+            "{}{}{}",
+            recipient.label(),
+            COMPOSE_SERVICE_SEPARATOR,
+            augmentagent_channel_imessage::service_label(&target.service)
+        )
+    };
     let email = Email {
         message_id: message_id.clone(),
         thread_id: Some(thread_id.clone()),
@@ -957,6 +981,7 @@ mod tests {
                 bundle_dir: Some(bundle),
                 send_enabled: true,
                 wiki_root: Some(wiki),
+                phone_services: false,
             },
             _dir: dir,
         }
@@ -1197,6 +1222,7 @@ mod tests {
         approver.imessage = crate::imessage_send::ImessageSendConfig {
             bundle_dir: f.config.bundle_dir.clone(),
             send_enabled: true,
+            ..Default::default()
         };
         // Denied between compose and Approve: refused, card stays pending.
         f.store.deny_imessage_outbound(PHONE).unwrap();
@@ -1218,6 +1244,57 @@ mod tests {
         assert_eq!(rows[0].body, "see you at 8");
     }
 
+    /// #2283 — with SMS/RCS enabled, an SMS thread composes a card that names
+    /// the service, and Approve queues exactly one outbox row carrying "SMS"
+    /// for the sender. Approve still refuses while the setting is off.
+    #[tokio::test]
+    async fn sms_compose_names_the_service_and_approve_queues_an_sms_row() {
+        let f = fixture();
+        f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
+        let on = ComposeConfig { phone_services: true, ..f.config.clone() };
+        let ComposeOutcome::Card { action_id, email, .. } =
+            compose(&f.store, &on, "Sam Lee", "on my way", false)
+        else {
+            panic!("expected Card")
+        };
+        assert_eq!(email.from, format!("Sam Lee <{SMS_PHONE}> · via SMS (Android)"));
+        assert_eq!(pending_count(&f.store), 1);
+        let mut approver = crate::test_support::approver_with_store(Arc::clone(&f.store));
+        approver.imessage = crate::imessage_send::ImessageSendConfig {
+            bundle_dir: f.config.bundle_dir.clone(),
+            send_enabled: true,
+            phone_services: false,
+        };
+        let out = approver.run_approve(&action_id).await;
+        let ApprovalActionOutcome::Failed { message } = out else {
+            panic!("expected Failed, got {out:?}");
+        };
+        assert!(message.contains("SMS conversations are not supported"), "{message}");
+        assert!(message.contains("AUGMENTAGENT_IMESSAGE_SMS_ENABLED"), "{message}");
+        assert!(f.store.list_imessage_outbox(10).unwrap().is_empty());
+        approver.imessage.phone_services = true;
+        let out = approver.run_approve(&action_id).await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        // At most once: a second Approve queues nothing more.
+        let _ = approver.run_approve(&action_id).await;
+        let rows = f.store.list_imessage_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, SMS_PHONE);
+        assert_eq!(rows[0].target_kind, ImessageTargetKind::Handle);
+        assert_eq!(rows[0].service, "SMS");
+        assert_eq!(rows[0].body, "on my way");
+    }
+
+    #[test]
+    fn sms_compose_is_refused_with_the_fix_while_phone_services_are_off() {
+        let f = fixture();
+        f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
+        let r = reason(compose(&f.store, &f.config, SMS_PHONE, "hi", false));
+        assert!(r.contains("SMS conversations are not supported"), "{r}");
+        assert!(r.contains("Text Message Forwarding"), "{r}");
+        assert_eq!(pending_count(&f.store), 0);
+    }
+
     #[tokio::test]
     async fn skip_on_a_compose_rejects_it() {
         let f = fixture();
@@ -1231,6 +1308,7 @@ mod tests {
         approver.imessage = crate::imessage_send::ImessageSendConfig {
             bundle_dir: f.config.bundle_dir.clone(),
             send_enabled: true,
+            ..Default::default()
         };
         let out = approver.run_skip(&action_id).await;
         assert!(matches!(out, ApprovalActionOutcome::Skipped), "{out:?}");
@@ -1308,6 +1386,7 @@ mod tests {
         approver.imessage = crate::imessage_send::ImessageSendConfig {
             bundle_dir: f.config.bundle_dir.clone(),
             send_enabled: true,
+            ..Default::default()
         };
         let out = approver.run_approve(&action_id).await;
         assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");

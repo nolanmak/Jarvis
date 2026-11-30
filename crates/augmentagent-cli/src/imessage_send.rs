@@ -24,6 +24,8 @@ pub(crate) const PLATFORM: &str = "imessage";
 pub(crate) struct ImessageSendConfig {
     pub bundle_dir: Option<PathBuf>,
     pub send_enabled: bool,
+    /// #2283 — SMS/RCS threads may be sent (`AUGMENTAGENT_IMESSAGE_SMS_ENABLED`).
+    pub phone_services: bool,
 }
 
 impl ImessageSendConfig {
@@ -31,6 +33,7 @@ impl ImessageSendConfig {
         Self {
             bundle_dir: augmentagent_channel_imessage::ImessageConfig::load().map(|c| c.repo_dir),
             send_enabled: augmentagent_channel_imessage::send_enabled(),
+            phone_services: augmentagent_channel_imessage::sms_enabled(),
         }
     }
 }
@@ -88,7 +91,11 @@ impl ReplyApprover {
             .conversations()
             .map_err(|e| format!("reading the iMessage bundle: {e:#}"))?;
         let thread_id = action.email.thread_id.as_deref().unwrap_or_default();
-        let target = augmentagent_channel_imessage::resolve_target(thread_id, &conversations)
+        let target = augmentagent_channel_imessage::resolve_target_for(
+            thread_id,
+            &conversations,
+            self.imessage.phone_services,
+        )
             .map_err(|e| format!("cannot send: {e}"))?;
         // Keyed on the chat identifier for groups too, so owner defaults and
         // denials apply the same way (#1738); the guid is only the target.
@@ -692,6 +699,7 @@ mod tests {
         approver.imessage = ImessageSendConfig {
             bundle_dir: Some(bundle),
             send_enabled,
+            ..Default::default()
         };
         Fixture {
             store,

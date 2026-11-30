@@ -164,8 +164,9 @@ fn incoming_requires_pin_and_reuses_chat_and_both_voice_backends() {
         let data = fields(SID);
         let xml = incoming(&f, &data);
         assert!(xml.contains("<Gather") && xml.contains("numDigits=\"4\""));
-        assert!(!xml.contains("4831"));
         let call = f.store.phone_inbound_by_sid(SID).unwrap();
+        // The action URL embeds the random call id, which may contain the digits.
+        assert!(!xml.replace(&call.id, "").contains("4831"));
         assert_eq!(call.state, CallState::AwaitingAcceptance);
         assert!(f.service.authorize_call(&call.id).is_err());
         assert_eq!(incoming(&f, &data), xml); // delivery retry preserves reservation

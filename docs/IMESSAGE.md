@@ -331,10 +331,28 @@ the card, then the send interval once you approve.
 ### Limits
 
 - iMessage conversations, text only. SMS and RCS conversations are
-  refused. Group chats need a `chat_guid` in the bundle index (written by
+  refused unless SMS/RCS sending is on (see below). Group chats need a `chat_guid` in the bundle index (written by
   this exporter, not by older jobs) and their own `allow-outbound` entry;
   a group without a `chat_guid` still gets a card, but Approve is refused.
   Compose is 1:1 only.
+
+### SMS and RCS conversations (#2283)
+
+Threads with people who do not use iMessage (Android phones) are SMS or RCS.
+The Mac sends them through the paired iPhone, so this needs:
+
+1. On the iPhone: Settings > Apps > Messages > Text Message Forwarding, with
+   the Mac that runs the sender turned on.
+2. On the agent: `AUGMENTAGENT_IMESSAGE_SMS_ENABLED=1`.
+
+While either is missing, SMS/RCS threads get no reply cards, and compose and
+Approve refuse them with a message naming both steps. With both in place
+they work like iMessage threads: the same allowlists, owner approval and
+at-most-once outbox. The card names the service ("SMS (Android): <name>" on
+a reply card, "New message · SMS (Android)" on a compose card) so you see it
+before approving, and the sender uses that service's account in Messages.
+Which service a thread uses follows its latest message, so a thread that
+moved to iMessage is sent as iMessage.
 
 ### Group chats (#1738)
 
