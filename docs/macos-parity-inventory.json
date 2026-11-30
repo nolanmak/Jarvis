@@ -4318,6 +4318,34 @@
     "evidence": null
   },
   {
+    "id": "unit:augmentagent-liveness.service",
+    "source": "scripts/systemd/augmentagent-liveness.service",
+    "linux_baseline": "Linux restarts the daemon when its unit has been active and its log silent for 15 minutes (augmentagent-liveness.sh).",
+    "macos_target": "Equivalent wedged-daemon restart under launchd; ensure-autopr-worker.sh installs none on macOS and augmentagent-liveness.sh needs systemctl.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py; implement and verify a launchd equivalent of augmentagent-liveness.service before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
+    "id": "unit:augmentagent-liveness.timer",
+    "source": "scripts/systemd/augmentagent-liveness.timer",
+    "linux_baseline": "Linux ensure-autopr-worker.sh installs and enables the timer that runs the daemon liveness check every 5 minutes.",
+    "macos_target": "Equivalent launchd schedule for the daemon liveness check; ensure-autopr-worker.sh installs none on macOS.",
+    "prerequisites": [
+      "supported service manager",
+      "feature-specific runtime and private state"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1253",
+    "test_plan": "Run scripts/tests/augmentagent_liveness_test.py and scripts/tests/autopr_worker_install_test.py; implement and verify a launchd equivalent of augmentagent-liveness.timer before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
     "id": "cli:trust",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Owner-only trusted-contacts config (#1833): add/sync from wiki identities on a TTY, explicit-flag add, list, remove, confirm, and per-contact and global pause/resume over store state.",
