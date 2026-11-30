@@ -36,7 +36,7 @@ fn parse(text:&str)->Result<Request> {
         ensure!(words[2]=="--provider","unknown autoship option");
         Some(match words[3] {"codex"=>Provider::Codex,"claude"=>Provider::Claude,_=>anyhow::bail!("requested builder must be codex or claude")})
     } else {None};
-    Request {repository:format!("{}/{}",parts[0],parts[1]),target:Target::Pr(parts[3].parse()?),provider,until:Milestone::Merged}.normalized()
+    crate::self_improve::targeted::canonical_request(&Request {repository:format!("{}/{}",parts[0],parts[1]),target:Target::Pr(parts[3].parse()?),provider,until:Milestone::Merged})
 }
 
 use crate::autoship_workflow::discord_controls::{Action,PreparedControl};

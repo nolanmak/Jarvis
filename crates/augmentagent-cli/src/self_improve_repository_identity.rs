@@ -80,6 +80,12 @@ pub(crate) fn repository_aliases(repository: &str) -> Vec<String> {
     Policy::from_env().map(|policy| policy.aliases(repository)).unwrap_or_default()
 }
 
+/// The canonical `owner/name` for `repository` under the operator alias
+/// policy; a name with no alias is returned lower-cased and unchanged.
+pub(crate) fn canonical_name(repository: &str) -> Result<String> {
+    Policy::from_env()?.canonical(repository)
+}
+
 pub(crate) fn same_repository_url(url: &str, repository: &str, kind: &str, number: u64) -> bool {
     repository_url_number(url, repository, kind) == Some(number)
 }

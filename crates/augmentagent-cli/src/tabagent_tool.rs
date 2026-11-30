@@ -794,7 +794,7 @@ fn too_large(size: usize) -> String {
 /// Entry point of the hidden `tabagent-tool` subcommand. The URL and token
 /// file come from this process's environment, which the daemon set.
 pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::signal::unix::{signal, SignalKind};
     anyhow::ensure!(valid_session(session), "invalid session");
     let lookup = |name: &str| std::env::var(name).ok();
     let url = lookup(URL_ENV).filter(|value| !value.trim().is_empty());
@@ -819,23 +819,106 @@ pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
     if let (Some(target), Some(route)) = (channel.or(web), route) {
         server = server.with_handoff_route(route, target);
     }
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
-    let mut used = false;
-    while let Some(line) = lines.next_line().await? {
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        used |= request["method"] == "tools/call";
-        if let Some(reply) = server.handle(&request).await {
-            out.write_all(format!("{reply}\n").as_bytes()).await?;
-            out.flush().await?;
+    // The CLI that owns this child usually terminates it at the end of the
+    // turn rather than closing stdin. The session must still end: that closes
+    // the turn's TabAgent recording, which is then uploaded (#2845).
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let stop = async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
         }
+    };
+    let result = serve_io(
+        &server,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        stop,
+    )
+    .await;
+    // Exit here: tokio reads stdin on a blocking thread, and runtime shutdown
+    // would wait on it until the parent closed the pipe. Replies are already
+    // flushed and the session is ended.
+    if let Err(error) = &result {
+        eprintln!("tabagent-tool: {error:#}");
     }
-    if used {
+    std::process::exit(i32::from(result.is_err()))
+}
+
+/// The MCP loop: one JSON-RPC request per line until input ends, a read or
+/// write fails, or `stop` resolves (a termination signal). On every one of
+/// those paths a session that made a tool call is ended, with its own 5 s
+/// deadline; errors there are ignored.
+pub(crate) async fn serve_io<R, W>(
+    server: &Server,
+    input: R,
+    mut out: W,
+    stop: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let used = AtomicBool::new(false);
+    let work = async {
+        let mut lines = input.lines();
+        while let Some(line) = lines.next_line().await? {
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if request["method"] == "tools/call" {
+                used.store(true, Ordering::SeqCst);
+            }
+            if let Some(reply) = server.handle(&request).await {
+                out.write_all(format!("{reply}\n").as_bytes()).await?;
+                out.flush().await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = stop => Ok(()),
+    };
+    if used.load(Ordering::SeqCst) {
         server.end_session().await;
     }
-    Ok(())
+    result
+}
+
+/// End a turn's TabAgent REST session from the daemon once the turn is over
+/// (finished, failed or cancelled). The tabagent-tool child ends it itself on
+/// exit; this covers a child that was killed outright. Ending a session twice,
+/// or one that never made a call, is harmless. Best effort, 5 s deadline.
+pub async fn end_turn_session(ctx: &AuditCtx) {
+    let server = turn_session_server(ctx, &|name| std::env::var(name).ok());
+    if let Some(server) = server {
+        server.end_session().await;
+    }
+}
+
+pub(crate) async fn end_turn_session_with(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) {
+    // Resolved before any await, so the caller's future stays `Send`.
+    let server = turn_session_server(ctx, lookup);
+    if let Some(server) = server {
+        server.end_session().await;
+    }
+}
+
+/// A proxy bound to the turn's session and run id, when TabAgent is
+/// configured: loopback URL and a usable token file.
+fn turn_session_server(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Server> {
+    if !valid_session(&ctx.session_id) {
+        return None;
+    }
+    let url = lookup(URL_ENV).filter(|value| !value.trim().is_empty());
+    let base = validate_bridge_url(url.as_deref().unwrap_or(DEFAULT_URL)).ok()?;
+    let credential = read_token(&token_path(lookup)?).ok()?;
+    Some(Server::new(base, credential, ctx.session_id.clone(), Vec::new()).with_run(run_id(ctx)))
 }
 
 /// The TabAgent tools can be attached: the token file is usable.
