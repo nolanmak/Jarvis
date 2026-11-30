@@ -1,0 +1,87 @@
+<%- include('people-head', { title: 'People', active }) %>
+<% const q = (over) => { const p = new URLSearchParams(); const all = Object.assign({}, { view: view === 'kanban' ? 'kanban' : '', group: view === 'kanban' && group === 'role' ? 'role' : '', tag: filters.tag || '', role: filters.role || '', band: filters.band || '', drifting: filters.drifting ? '1' : '', q: filters.q || '', sort: filters.sort, dir: filters.dir }, over); Object.entries(all).forEach(([k, v]) => { if (v) p.set(k, v); }); const s = p.toString(); return '/people' + (s ? '?' + s : ''); }; %>
+<% const ago = (d) => d === null ? '—' : d === 0 ? 'today' : d + ' d ago'; %>
+<div class="mx-auto max-w-6xl px-4 py-4">
+  <form method="get" action="/people" class="mb-4 flex flex-wrap items-end gap-2" data-autosubmit>
+    <% if (view === 'kanban') { %><input type="hidden" name="view" value="kanban"><% if (group === 'role') { %><input type="hidden" name="group" value="role"><% } %><% } %>
+    <input type="hidden" name="sort" value="<%= filters.sort %>"><input type="hidden" name="dir" value="<%= filters.dir %>">
+    <label class="flex flex-col text-xs text-j-faint">Search
+      <input name="q" value="<%= filters.q || '' %>" type="search" class="j-input" style="height:36px;font-size:14px;padding:0 10px;min-width:180px" placeholder="Name, handle, tag, role"></label>
+    <label class="flex flex-col text-xs text-j-faint">Tag
+      <select name="tag" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
+        <option value="">All tags</option>
+        <% vocabulary.forEach((t) => { %><option value="<%= t %>"<%= filters.tag === t ? ' selected' : '' %><% if (ownerOnlyTags.includes(t)) { %> title="<%= t %>" aria-label="<%= t %>" style="color:#ef4444"<% } %>><%= tagText(t) %></option><% }) %>
+        <option value="untagged"<%= filters.tag === 'untagged' ? ' selected' : '' %>>untagged</option>
+      </select></label>
+    <label class="flex flex-col text-xs text-j-faint">Role
+      <select name="role" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
+        <option value="">All roles</option>
+        <% roleVocabulary.forEach((r) => { %><option value="<%= r %>"<%= filters.role === r ? ' selected' : '' %>><%= r %></option><% }) %>
+        <option value="none"<%= filters.role === 'none' ? ' selected' : '' %>>no role</option>
+      </select></label>
+    <label class="flex flex-col text-xs text-j-faint">Strength
+      <select name="band" class="j-input" style="height:36px;font-size:14px;padding:0 8px">
+        <option value="">Any</option>
+        <% bands.forEach((b) => { %><option value="<%= b %>"<%= filters.band === b ? ' selected' : '' %>><%= b %><%= b === 'strong' ? ' (60+)' : b === 'medium' ? ' (30–59)' : b === 'weak' ? ' (<30)' : '' %></option><% }) %>
+      </select></label>
+    <label class="flex items-center gap-2 text-sm text-j-muted" style="height:36px"><input type="checkbox" name="drifting" value="1"<%= filters.drifting ? ' checked' : '' %>> Drifting (<%= driftingCount %>)</label>
+    <button type="submit" class="j-btn-text" style="min-height:36px">Filter</button>
+    <span class="ml-auto text-sm text-j-faint"><%= people.length %> of <%= total %></span>
+  </form>
+
+  <% if (view === 'kanban') { %>
+  <% if (byStage) { %><p class="mb-2 text-sm text-j-muted">Ship leads by stage. <a class="underline" href="<%= q({ tag: '', group: '' }) %>">By tag</a> · <a class="underline" href="<%= q({ tag: '', group: 'role' }) %>">By role</a></p><% } else if (group === 'role') { %><p class="mb-2 text-sm text-j-muted">By role. A person appears under each of their roles. <a class="underline" href="<%= q({ group: '' }) %>">By tag</a></p><% } else { %><p class="mb-2 text-sm text-j-muted">By tag. A person appears under each of their tags. <a class="underline" href="<%= q({ group: 'role' }) %>">By role</a> · <a class="underline" href="<%= q({ tag: 'ship-lead' }) %>">Ship leads by stage</a></p><% } %>
+  <div class="flex gap-3 overflow-x-auto pb-4" style="scroll-snap-type:x proximity">
+    <% columns.forEach((col) => { %>
+    <section class="flex w-64 flex-none flex-col gap-2 rounded-xl bg-j-panel p-2" data-column="<%= col.key %>" style="scroll-snap-align:start">
+      <h2 class="j-section" style="padding:4px 6px"<% if (group !== 'role' && !byStage && ownerOnlyTags.includes(col.key)) { %> title="<%= col.key %>"<% } %>><%- group !== 'role' && !byStage ? tagLabel(col.key) : esc(col.label) %> <span class="text-j-faint">· <%= col.people.length %></span></h2>
+      <% col.people.forEach((p) => { %>
+      <a href="/people/<%= encodeURIComponent(p.slug) %>" class="j-card" style="padding:10px;gap:4px">
+        <span class="font-semibold"><%= p.name %></span>
+        <% if (group === 'role' && p.tags.length) { %><span class="text-xs"><%- include('people-tags', { tags: p.tags }) %></span><% } else if (group !== 'role' && p.roles.length) { %><span class="text-xs"><%- include('people-roles', { roles: p.roles }) %></span><% } %>
+        <span class="flex items-center gap-2 text-xs text-j-muted"><span style="width:60px"><%- meter(p.score, 'Strength') %></span><%= p.score === null ? 'unscored' : Math.round(p.score) %> · <%= ago(p.daysSinceLast) %></span>
+        <% if (p.shipLead && byStage) { %><span class="text-xs text-j-faint"><%= p.shipLead.offering || '' %><%= p.shipLead.fit !== null ? ' · fit ' + p.shipLead.fit : '' %></span><% } %>
+        <% if (p.drifting) { %><span class="text-xs text-j-warn">drifting</span><% } %>
+        <% if (p.awaitingReplyDays) { %><span class="text-xs text-j-warn">awaiting reply <%= p.awaitingReplyDays %> d</span><% } %>
+      </a>
+      <% }) %>
+      <% if (!col.people.length) { %><p class="px-2 py-3 text-xs text-j-faint">Nobody</p><% } %>
+    </section>
+    <% }) %>
+  </div>
+  <% } else { %>
+  <% const th = (key, label) => { const on = filters.sort === key; const dir = on && filters.dir === 'asc' ? 'desc' : on ? 'asc' : (key === 'score' || key === 'msgs' ? 'desc' : 'asc'); return `<a href="${esc(q({ sort: key, dir }))}" class="hover:text-j-fg">${esc(label)}${on ? (filters.dir === 'asc' ? ' ↑' : ' ↓') : ''}</a>`; }; %>
+  <div class="overflow-x-auto rounded-xl border border-j-line">
+    <table class="w-full text-left text-sm">
+      <thead class="bg-j-panel text-xs uppercase tracking-wide text-j-faint">
+        <tr>
+          <th class="px-3 py-2"><%- th('name', 'Name') %></th>
+          <th class="px-3 py-2"><%- th('score', 'Strength') %></th>
+          <th class="px-3 py-2">Tags</th>
+          <th class="px-3 py-2">Roles</th>
+          <th class="px-3 py-2"><%- th('last', 'Last from them') %></th>
+          <th class="px-3 py-2">Reply</th>
+          <th class="px-3 py-2">Channels</th>
+          <th class="px-3 py-2 text-right"><%- th('msgs', 'Msgs/365 d') %></th>
+        </tr>
+      </thead>
+      <tbody>
+        <% people.forEach((p) => { %>
+        <tr class="border-t border-j-line hover:bg-j-panel">
+          <td class="px-3 py-2"><a class="font-medium" href="/people/<%= encodeURIComponent(p.slug) %>"><%= p.name %></a></td>
+          <td class="px-3 py-2"><div class="flex items-center gap-2"><span style="width:60px"><%- meter(p.score, 'Strength') %></span><span class="tabular-nums"><%= p.score === null ? '—' : Math.round(p.score) %></span></div></td>
+          <td class="px-3 py-2"><%- include('people-tags', { tags: p.tags }) %><% if (p.tagsSource === 'user') { %><span class="text-xs text-j-faint" title="Set by you">✎</span><% } %></td>
+          <td class="px-3 py-2"><%- include('people-roles', { roles: p.roles }) %></td>
+          <td class="px-3 py-2 whitespace-nowrap"><%= ago(p.daysSinceLast) %><% if (p.drifting) { %> <span class="j-tag text-j-warn">drifting</span><% } %></td>
+          <td class="px-3 py-2 whitespace-nowrap"><% if (p.awaitingReplyDays) { %><span class="j-tag text-j-warn">awaiting reply <%= p.awaitingReplyDays %> d</span><% } else if (p.responsiveness !== null) { %><span class="text-j-muted"><%= Math.round(p.responsiveness * 100) %>%</span><% } else { %><span class="text-j-faint">—</span><% } %></td>
+          <td class="px-3 py-2 text-j-muted"><%= p.channels.map((c) => platformLabel(c)).join(', ') %></td>
+          <td class="px-3 py-2 text-right tabular-nums"><%= p.msgs365d === null ? '—' : p.msgs365d %></td>
+        </tr>
+        <% }) %>
+        <% if (!people.length) { %><tr><td colspan="8" class="px-3 py-8 text-center text-j-faint">No one matches these filters.</td></tr><% } %>
+      </tbody>
+    </table>
+  </div>
+  <% } %>
+</div>
+<%- include('people-foot') %>

@@ -42,6 +42,20 @@
       "body": "bash scripts/tests/agent-pr-verify-gate.test.sh\nbash scripts/tests/cargo-target-guard.test.sh\npython3 scripts/ci-contract.py verify\npython3 scripts/tests/ci_contract_test.py\npython3 scripts/tests/ci_apt_install_test.py\npython3 scripts/tests/ci_pinned_tools_test.py\npython3 scripts/tests/ci_targeted_test.py\npython3 scripts/tests/ci_hosted_space_test.py\n\npython3 scripts/tests/ci_build_vm_test.py\n",
       "shell": "bash"
     },
+    "browser-sidecar/synthetic-page-macos/2": {
+      "body": "bash sidecars/browser/setup.sh",
+      "shell": "bash",
+      "vm_provisioning": [
+        "python-browser-runtime"
+      ]
+    },
+    "browser-sidecar/synthetic-page-macos/3": {
+      "body": "sidecars/browser/.venv/bin/python -m unittest sidecars.browser.test_smoke -v",
+      "shell": "bash",
+      "vm_provisioning": [
+        "python-browser-runtime"
+      ]
+    },
     "browser-sidecar/synthetic-page/2": {
       "body": "bash sidecars/browser/setup.sh",
       "shell": "bash",
@@ -55,6 +69,32 @@
       "vm_provisioning": [
         "python-browser-runtime"
       ]
+    },
+    "computer-use/browser-macos/2": {
+      "body": "npm ci",
+      "shell": "bash"
+    },
+    "computer-use/browser-macos/3": {
+      "body": "npx playwright install chrome",
+      "shell": "bash",
+      "vm_provisioning": [
+        "browser-binary-runtime"
+      ]
+    },
+    "computer-use/browser-macos/4": {
+      "body": "uname -srm && node --version && npm --version && python3 --version",
+      "shell": "bash"
+    },
+    "computer-use/browser-macos/5": {
+      "body": "node --test --test-concurrency=1 test/*.test.mjs",
+      "shell": "bash",
+      "vm_provisioning": [
+        "browser-binary-runtime"
+      ]
+    },
+    "computer-use/browser-macos/6": {
+      "body": "bash scripts/tests/computer-use-launchd.test.sh",
+      "shell": "bash"
     },
     "computer-use/browser/2": {
       "body": "npm ci",
@@ -94,6 +134,26 @@
     },
     "computer-use/browser/8": {
       "body": "bash scripts/tests/computer-use-launchd.test.sh",
+      "shell": "bash"
+    },
+    "dashboard-sessions/sessions-macos/2": {
+      "body": "uname -srm\nif [ \"$(uname -s)\" = Darwin ]; then sw_vers; fi\nnode --version\nnpm --version\n",
+      "shell": "bash"
+    },
+    "dashboard-sessions/sessions-macos/3": {
+      "body": "npm ci",
+      "shell": "bash"
+    },
+    "dashboard-sessions/sessions-macos/4": {
+      "body": "npm run build",
+      "shell": "bash"
+    },
+    "dashboard-sessions/sessions-macos/5": {
+      "body": "node --test test/sessionProcesses.test.js",
+      "shell": "bash"
+    },
+    "dashboard-sessions/sessions-macos/6": {
+      "body": "npm test",
       "shell": "bash"
     },
     "dashboard-sessions/sessions/2": {
@@ -292,7 +352,7 @@
       "shell": "bash"
     },
     "macos/platform-macos/30": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
       "shell": "bash"
     },
     "macos/platform-macos/31": {
@@ -377,6 +437,50 @@
     },
     "model-router/dashboard/6": {
       "body": "python3 -m unittest discover -s scripts/runpod-adapter -p 'test_*.py'",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/1": {
+      "body": "uname -srm && python3 --version",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/10": {
+      "body": "python3 -m unittest scripts.tests.macos_parity_inventory_test -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/11": {
+      "body": "python3 -B -m unittest discover -s scripts/tests -p omniroute_install_test.py -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/2": {
+      "body": "sw_vers",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/3": {
+      "body": "python3 -B -m unittest discover -s scripts/tests -p model_router_retirement_test.py -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/4": {
+      "body": "bash -n scripts/install-omniroute.sh",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/5": {
+      "body": "python3 -m unittest discover -s scripts/tests -p runpod_adapter_install_test.py -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/6": {
+      "body": "bash scripts/tests/runpod-adapter-uninstall.test.sh",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/7": {
+      "body": "python3 -m unittest discover -s scripts/runpod-adapter -p test_native_configuration.py -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/8": {
+      "body": "python3 -m unittest discover -s scripts/runpod-adapter -p test_server.py -v",
+      "shell": "bash"
+    },
+    "model-router/installer-macos/9": {
+      "body": "python3 -m unittest discover -s scripts/runpod-adapter -p test_verify_deployment.py -v",
       "shell": "bash"
     },
     "model-router/installer/1": {
@@ -528,7 +632,7 @@
       "shell": "bash"
     },
     "platform/platform/32": {
-      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
+      "body": "set -euo pipefail\nfor t in service-restart install-autostart install-autoupdate updater-stamp updater-restart-hygiene updater-pinned-binary updater-autoship-pin mini-update; do\n  echo \"::group::$t\"\n  bash \"scripts/tests/$t.test.sh\"\n  echo \"::endgroup::\"\ndone\nbash scripts/tests/updater-rebuild-trigger.test.sh\nbash scripts/tests/updater-sync-scripts.test.sh\n",
       "shell": "bash"
     },
     "platform/platform/33": {
@@ -1054,7 +1158,7 @@
     ".github/workflows/autonomous-code-scanner.yml": {
       "reason": "scheduled autonomous scanner and issue reporting",
       "role": "excluded",
-      "sha256": "350b8a4deee9e416c7e655a047f5996a7674a4ec7d244c19d200d7947e32fde0"
+      "sha256": "6f132fe92161b7624a309605f08735be21800d09b407f19560269b8547a0c324"
     },
     ".github/workflows/bridge-suites.yml": {
       "defaults": {},
@@ -1155,7 +1259,12 @@
             "scripts/ci-pinned-tools.py",
             "scripts/tests/ci_pinned_tools_test.py"
           ]
-        }
+        },
+        "schedule": [
+          {
+            "cron": "33 9 * * *"
+          }
+        ]
       },
       "jobs": {
         "synthetic-page": {
@@ -1189,16 +1298,51 @@
             "fail-fast": false,
             "matrix": {
               "os": [
-                "ubuntu-latest",
-                "macos-latest"
+                "ubuntu-latest"
               ]
             }
           },
           "timeout-minutes": 30
+        },
+        "synthetic-page-macos": {
+          "concurrency": {
+            "cancel-in-progress": false,
+            "group": "${{ github.workflow }}-synthetic-page-macos-${{ github.event.pull_request.number || github.ref }}"
+          },
+          "name": "synthetic-page (macos-latest)",
+          "needs": [
+            "synthetic-page"
+          ],
+          "runs-on": "macos-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "uses": "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+              "with": {
+                "cache": "pip",
+                "cache-dependency-path": "sidecars/browser/requirements.txt",
+                "python-version": "3.12"
+              }
+            },
+            {
+              "command_id": "browser-sidecar/synthetic-page-macos/2",
+              "name": "Install pinned browser runtime"
+            },
+            {
+              "command_id": "browser-sidecar/synthetic-page-macos/3",
+              "name": "Synthetic page and restart contract"
+            }
+          ],
+          "timeout-minutes": 30
         }
       },
       "role": "validation",
-      "sha256": "4aaf54389a43b36713c1fbf1f6edbf7acbb889dd5ebf956e6c08c37d272ef965"
+      "sha256": "8f1c8717480ba5755364e273c8c5bd0948891cad437a64ff60c109ced8cef629"
     },
     ".github/workflows/claude-pr-review.yml": {
       "reason": "optional comment-only external review",
@@ -1282,16 +1426,63 @@
             "fail-fast": false,
             "matrix": {
               "os": [
-                "ubuntu-latest",
-                "macos-latest"
+                "ubuntu-latest"
               ]
             }
           },
           "timeout-minutes": 15
+        },
+        "browser-macos": {
+          "concurrency": {
+            "cancel-in-progress": false,
+            "group": "${{ github.workflow }}-browser-macos-${{ github.event.pull_request.number || github.ref }}"
+          },
+          "name": "browser (macos-latest)",
+          "needs": [
+            "browser"
+          ],
+          "runs-on": "macos-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "with": {
+                "cache": "npm",
+                "cache-dependency-path": "sidecars/computer-use/package-lock.json",
+                "node-version": "22"
+              }
+            },
+            {
+              "command_id": "computer-use/browser-macos/2",
+              "working-directory": "sidecars/computer-use"
+            },
+            {
+              "command_id": "computer-use/browser-macos/3",
+              "if": "runner.os == 'macOS'",
+              "working-directory": "sidecars/computer-use"
+            },
+            {
+              "command_id": "computer-use/browser-macos/4"
+            },
+            {
+              "command_id": "computer-use/browser-macos/5",
+              "if": "runner.os == 'macOS'",
+              "working-directory": "sidecars/computer-use"
+            },
+            {
+              "command_id": "computer-use/browser-macos/6"
+            }
+          ],
+          "timeout-minutes": 15
         }
       },
       "role": "validation",
-      "sha256": "7b708b2869c8634de732babe20cf127b01348bc2325a997533f5d76d50e9cc33"
+      "sha256": "a6590bcb91beeb653fe4ac2b5bcc424c405c582701b9a499cc15af428520f69c"
     },
     ".github/workflows/dashboard-sessions.yml": {
       "defaults": {},
@@ -1302,7 +1493,12 @@
           "branches": [
             "main"
           ]
-        }
+        },
+        "schedule": [
+          {
+            "cron": "13 9 * * *"
+          }
+        ]
       },
       "jobs": {
         "sessions": {
@@ -1344,16 +1540,59 @@
             "fail-fast": false,
             "matrix": {
               "os": [
-                "ubuntu-latest",
-                "macos-latest"
+                "ubuntu-latest"
               ]
             }
           },
           "timeout-minutes": 20
+        },
+        "sessions-macos": {
+          "concurrency": {
+            "cancel-in-progress": false,
+            "group": "${{ github.workflow }}-sessions-macos-${{ github.event.pull_request.number || github.ref }}"
+          },
+          "name": "sessions (macos-latest)",
+          "needs": [
+            "sessions"
+          ],
+          "runs-on": "macos-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "uses": "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020",
+              "with": {
+                "cache": "npm",
+                "node-version": "22"
+              }
+            },
+            {
+              "command_id": "dashboard-sessions/sessions-macos/2",
+              "name": "Record OS, architecture and runtime",
+              "shell": "bash"
+            },
+            {
+              "command_id": "dashboard-sessions/sessions-macos/3"
+            },
+            {
+              "command_id": "dashboard-sessions/sessions-macos/4"
+            },
+            {
+              "command_id": "dashboard-sessions/sessions-macos/5"
+            },
+            {
+              "command_id": "dashboard-sessions/sessions-macos/6"
+            }
+          ],
+          "timeout-minutes": 20
         }
       },
       "role": "validation",
-      "sha256": "822f8454dc2b2d539f39d9eaa98ebef7d482164a170d5ce033fb0af7cce78020"
+      "sha256": "f1326df68099f880f3f424b57947a1b43ba03e9b0637f381bc984d9ec6265830"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1879,7 +2118,7 @@
         }
       },
       "role": "validation",
-      "sha256": "c20d234daa6a7a5a807c5e21565af4a4c09ff35742cf645b23648c89a924bf11"
+      "sha256": "5c6003cc44862bc2fd99b82449ecb36dc2513508936639df11c18b465f258f35"
     },
     ".github/workflows/model-router.yml": {
       "defaults": {},
@@ -1957,7 +2196,12 @@
             "scripts/ci-pinned-tools.py",
             "scripts/tests/ci_pinned_tools_test.py"
           ]
-        }
+        },
+        "schedule": [
+          {
+            "cron": "23 9 * * *"
+          }
+        ]
       },
       "jobs": {
         "adapter-compose": {
@@ -2088,11 +2332,65 @@
             "fail-fast": false,
             "matrix": {
               "os": [
-                "ubuntu-latest",
-                "macos-latest"
+                "ubuntu-latest"
               ]
             }
           },
+          "timeout-minutes": 5
+        },
+        "installer-macos": {
+          "concurrency": {
+            "cancel-in-progress": false,
+            "group": "${{ github.workflow }}-installer-macos-${{ github.event.pull_request.number || github.ref }}"
+          },
+          "name": "installer (macos-latest)",
+          "needs": [
+            "installer"
+          ],
+          "runs-on": "macos-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "persist-credentials": false
+              }
+            },
+            {
+              "command_id": "model-router/installer-macos/1"
+            },
+            {
+              "command_id": "model-router/installer-macos/2",
+              "if": "runner.os == 'macOS'"
+            },
+            {
+              "command_id": "model-router/installer-macos/3"
+            },
+            {
+              "command_id": "model-router/installer-macos/4"
+            },
+            {
+              "command_id": "model-router/installer-macos/5"
+            },
+            {
+              "command_id": "model-router/installer-macos/6"
+            },
+            {
+              "command_id": "model-router/installer-macos/7"
+            },
+            {
+              "command_id": "model-router/installer-macos/8"
+            },
+            {
+              "command_id": "model-router/installer-macos/9"
+            },
+            {
+              "command_id": "model-router/installer-macos/10"
+            },
+            {
+              "command_id": "model-router/installer-macos/11",
+              "name": "Optional OmniRoute installer contracts"
+            }
+          ],
           "timeout-minutes": 5
         },
         "pinned-gateway": {
@@ -2117,7 +2415,7 @@
         }
       },
       "role": "validation",
-      "sha256": "ed55a1f011912fb82060b86ceddbe28e520d4bbbb8104ee1c8cc898e69d3d395"
+      "sha256": "14ba00232f5c139a185b401874336ec0c21cac03e1d0697b4a313c3d1bd78315"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
@@ -2365,7 +2663,7 @@
         }
       },
       "role": "validation",
-      "sha256": "7d0cdc75761ba085806989ee56c43f3afd92e396db227305be85038e42e26f6f"
+      "sha256": "4b7bd8283dfecbaa037cddc805641ee9a6693782669c6bc8c0ed210cf384d45d"
     },
     ".github/workflows/privacy.yml": {
       "defaults": {},
@@ -2895,6 +3193,10 @@
           "timeout-minutes": 60
         },
         "macos-check": {
+          "concurrency": {
+            "cancel-in-progress": false,
+            "group": "${{ github.workflow }}-macos-check-${{ github.event.pull_request.number || github.ref }}"
+          },
           "env": {
             "CARGO_PROFILE_DEV_DEBUG": 0,
             "CARGO_PROFILE_TEST_DEBUG": 0
@@ -3167,7 +3469,7 @@
         }
       },
       "role": "validation",
-      "sha256": "58ab1cf3528735e23a7c6a84999bef2e2b8d1589949d4f822c782dfeadd226f0"
+      "sha256": "3e35f88969babd09efe5e7905321d81775dee5c012824a42da02f99570de38e1"
     },
     ".github/workflows/security.yml": {
       "defaults": {},

@@ -212,7 +212,7 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
 | `thread.reset_session` | `thread_id` | `{thread}` | calls the existing `Store::reset_surface_conversation` (`surface_commands.rs:59`), which resolves unresolved claims and drops the binding in one transaction, so the next turn starts fresh with fallback history. Refused with `thread_busy` while the thread has a non-terminal turn |
 | `turn.submit` | `thread_id, turn_id, text` | `{turn_id, status}` | see below |
 | `turn.cancel` | `turn_id` | `{turn_id, status}` | see below |
-| `action.resolve` | `action_id, verb, note?` | `{outcome}` | §5.2.2 |
+| `action.resolve` | `action_id, verb, note?, when?` | `{outcome}` | §5.2.2 |
 
 #### 5.2.1 Turns
 
@@ -261,12 +261,23 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
 #### 5.2.2 Approvals
 
 - `action.resolve {action_id, verb: "approve"|"skip"|"revise", note?}`. `revise` requires a
-  non-empty `note`. Schedule, send-now, cancel-schedule and recipient override aren't offered on
-  the web in v1. They stay in Discord (§9).
+  non-empty `note`. Recipient override isn't offered on the web in v1. It stays in Discord (§9).
+- **Scheduled sends (#2816, reverses the v1 non-goal at the owner's request).** `verb:
+  "schedule"` takes `when`: a `timeparse::SCHEDULE_PRESETS` token (resolved like Discord's
+  Schedule select) or free text (`timeparse::resolve_send_at_in`, the grammar Slack's custom
+  time uses), both read in the owner's zone (`timeparse::owner_zone`). An unreadable,
+  ambiguous, too-soon or too-far time is `bad_request` with the parser's message, before the
+  handler runs. `send_now`, `cancel_schedule` and `back_to_queue` act on an armed schedule and
+  map to `approved`, `cancelled_schedule` and `unscheduled`; on a row that is not armed they get
+  `already_resolved`. All four go through the same web-origin handler, so Discord redraws.
 - The result is the handler's `ApprovalActionOutcome`, mapped by one function
   (`web_outcome_json`) to `{"kind":"<variant snake_case>","summary":"<one human line>"}` plus
   **only** these extra fields: `manual_send_ready` → `text`, `link`; `scheduled` → `local`;
   `failed` → `message`. Every other variant carries just `kind` and `summary` (`revised` included).
+  One exception to "kind = variant": a `Failed` carrying the approval in-flight guard's message
+  (`approval_context::IN_FLIGHT_GUARD_MESSAGE`, another click is already running or recorded, and
+  nothing ran) maps to `already_in_progress` ("Already being handled elsewhere — no duplicate was
+  sent."), rendered as "Nothing repeated", never as a failure (#2816).
   `AlreadyResolved` → `{"ok":false,"code":"already_resolved"}`. `NotFound` →
   `{"ok":false,"code":"action_not_found"}`. The UI renders `summary` for every kind. It also
   special-cases `failed` (red), and `manual_send_ready`, which shows **"Not sent: send this
@@ -314,8 +325,11 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
     or the mapped error. Node rejects text over 32 KiB itself with 413 before calling the socket.
   - `POST /api/web/turns/:id/cancel` → `turn.cancel`
   - `GET /api/web/events` → SSE: `changed` `{thread_id}` and `threads_changed`, heartbeat every 25 s
-  - `GET /api/web/approvals` → `{actions:[...]}` (`status='pending'`, newest first, max 100)
-  - `POST /api/web/approvals/:id {verb, note?}` → `action.resolve`
+  - `GET /api/web/approvals` → `{actions:[...], scheduled:[...]}`. `actions`: `status='pending'`,
+    newest first, max 100. `scheduled`: `status='scheduled'` with `scheduledAtMs`, soonest first,
+    max 100 (empty until the daemon has added the column).
+  - `POST /api/web/approvals/:id {verb, note?, when?}` → `action.resolve` (`when` only with
+    `schedule`, trimmed, at most 200 chars)
 - Fragment routes (`src/web/fragments.ts`, HTML for htmx). They call the **same handler
   functions** as the JSON routes and render HTML instead of JSON. Errors render as an inline error
   fragment with the HTTP status from `errors.ts`.
@@ -349,7 +363,11 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   rendered as escaped plain text, not markdown.
 - Approval card (rail only, §9): the action kind, recipient/target, an escaped preview, and Approve /
   Skip / Revise (Revise opens a note field). After resolving it shows the outcome `summary` and
-  refetches.
+  refetches. #2816: a **Schedule** button opens one-tap presets (a subset of
+  `SCHEDULE_PRESETS`, `src/web/sendTime.logic.ts`) and a custom time box; a pending action with a
+  proposed time shows "Sends <time>". Below the queue, a **Scheduled** section lists armed sends
+  soonest first with the send time, Send now, Back to queue and Cancel. Times render in the
+  owner's zone from the daemon's sources (`AUGMENTAGENT_TIMEZONE`, an IANA `TZ`, the host).
 - ⌘K palette: a server-side fragment `/web/palette?q=` ranks actions (new thread, open approvals,
   legacy pages) and thread titles. The ranking is in `src/web/palette.logic.ts`.
 - Theme: dark by default, and the system light theme is respected. Dense, keyboard-first, Jarvis
@@ -473,7 +491,7 @@ Ops (owner/human, not autoship):
 ## 9. Non-goals (v1)
 
 - Importing or mirroring Discord history. Cross-surface chat context.
-- Schedule / send-now / cancel-schedule / recipient override on the web (Discord keeps them).
+- Recipient override on the web (Discord keeps it). Scheduling moved in scope with #2816.
 - Phone/dial tools in web turns.
 - Restoring Approve on legacy `/queue` (item 3 removes it for good).
 - Changing `POST /api/ask`. It stays as it is for curl/script callers, and the new UI doesn't use it.

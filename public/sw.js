@@ -1,4 +1,4 @@
-// #45 — AugmentAgent PWA service worker.
+// #45 — Jarvis PWA service worker.
 //
 // Two jobs: (1) keep the /queue page usable offline, (2) Web Push display +
 // click-through. Push payloads are JSON: { actionId, title, body }. Clicking a
@@ -73,7 +73,7 @@ self.addEventListener("push", (event) => {
   try {
     data = event.data ? event.data.json() : {};
   } catch (e) {
-    data = { title: "AugmentAgent", body: "New approval" };
+    data = { title: "Jarvis", body: "New approval" };
   }
   event.waitUntil(
     self.registration.showNotification(data.title || "Approval pending", {

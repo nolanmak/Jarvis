@@ -96,6 +96,10 @@ mod review_recovery;
 mod nightly_review;
 #[path = "self_improve_stale_prs.rs"]
 mod stale_prs;
+/// `augmentagent stale-pr-sweep`: finish pull requests nobody is working.
+pub async fn stale_pr_sweep(repo_root: &Path, dry_run: bool, only: Option<u64>) -> Result<()> {
+    stale_prs::run_command(repo_root, dry_run, only).await.map(|_| ())
+}
 #[cfg(test)]
 #[path = "self_improve_manual_pr_routing_tests.rs"]
 mod manual_pr_routing_tests;
@@ -180,6 +184,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
@@ -686,6 +691,7 @@ async fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, Stri
     }
     // #2444: a GitHub write clears this tick's shared reads, before and after.
     gh_budget::observed(cmd, args);
+    gh_budget::count_command(cmd, args);
     let mut command = Command::new(cmd);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
     let child = command.spawn().with_context(|| format!("spawn {cmd}"))?;
@@ -2254,9 +2260,18 @@ mod finalize;
 
 async fn checks_green(repo_root: &Path, pr: u64) -> Option<bool> {
     let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    match evidence.state.as_str() {
+    sweep_ci_verdict(&evidence.state, &evidence.reason)
+}
+
+/// The merge sweep's reading of hosted CI. A PR cut before main's CI policy
+/// changed reads "unknown" with a stale-policy reason (#2305): that is
+/// not-green-yet, so a BEHIND draft takes the nightly main-update step that
+/// fixes it. Any other unknown stays unknown and never updates or merges.
+fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
+    match state {
         "passed" => Some(true),
         "pending" | "failed" => Some(false),
+        "unknown" if ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" => Some(false),
         _ => None,
     }
 }
@@ -13188,35 +13203,6 @@ impl AutoPrLoop {
                         }
                     }
                 }
-                // PRs idle for two days get a merge / continue / close
-                // verdict on the same hourly scheduler.
-                tokio::select! {
-                    _ = canary_stop.cancelled() => return Ok(()),
-                    result = stale_prs::run_if_due(&canary_root) => {
-                        if let Err(error) = result {
-                            warn!("autoship stale PR sweep incomplete: {error:#}");
-                        }
-                    }
-                }
-                // The reviewer lease is refused while a shipping workflow holds
-                // one, which at the top of a busy hour is always. A due pass
-                // retries between ticks until the next hourly turn.
-                for _ in 0..stale_prs::RETRIES_PER_HOUR {
-                    if !stale_prs::pending() { break; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(stale_prs::RETRY_INTERVAL) => {}
-                    }
-                    if gh_budget::low(&canary_root, "stale PR sweep").await { continue; }
-                    tokio::select! {
-                        _ = canary_stop.cancelled() => return Ok(()),
-                        result = stale_prs::run_if_due(&canary_root) => {
-                            if let Err(error) = result {
-                                warn!("autoship stale PR sweep incomplete: {error:#}");
-                            }
-                        }
-                    }
-                }
             }
         };
         let shipping = self.run_with(shutdown, move || {
@@ -23188,3 +23174,18 @@ mod ci_repair_tests;
 #[cfg(test)]
 #[path="self_improve_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+mod sweep_ci_verdict_tests {
+    use super::sweep_ci_verdict;
+    #[test]
+    fn stale_ci_policy_is_not_green_so_a_behind_draft_can_update_from_main() {
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_verdict("unknown", stale), Some(false));
+        assert_eq!(sweep_ci_verdict("unknown", "PR changed paths incomplete"), None);
+        assert_eq!(sweep_ci_verdict("unknown", ""), None);
+        assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
+        assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
+        assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+}

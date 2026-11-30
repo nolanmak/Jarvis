@@ -28,7 +28,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # A single entry on purpose: the check name keeps its
+        # `(ubuntu-latest)` suffix. The macOS leg is the `browser-macos` job.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -61,3 +63,37 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: sidecars/computer-use
       - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser/8"
+
+  browser-macos:
+    # Mirrors `browser` minus its Linux-only steps;
+    # scripts/tests/ci_contract_test.py fails if they drift. Starts only
+    # after the Linux leg passes for the same commit.
+    name: browser (macos-latest)
+    needs: [browser]
+    runs-on: macos-latest
+    # macOS batching (docs/ci/macos-batching.md): on main one run of this job
+    # is in progress and at most one waits; a newer push replaces the waiting
+    # one. The workflow-level policy cancels a pull request's superseded runs.
+    concurrency:
+      group: "${{ github.workflow }}-browser-macos-${{ github.event.pull_request.number || github.ref }}"
+      cancel-in-progress: false
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: sidecars/computer-use/package-lock.json
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser-macos/2"
+        working-directory: sidecars/computer-use
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser-macos/3"
+        if: runner.os == 'macOS'
+        working-directory: sidecars/computer-use
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser-macos/4"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser-macos/5"
+        if: runner.os == 'macOS'
+        working-directory: sidecars/computer-use
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id computer-use/browser-macos/6"

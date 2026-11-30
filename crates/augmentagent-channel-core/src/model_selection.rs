@@ -74,7 +74,9 @@ pub fn runtime_profile_enabled(kind: ProviderKind) -> bool {
 /// A Discord channel ID (digits), or (#1292) a transport-neutral
 /// conversation storage key (`v1|<len>:<platform>|…`, as
 /// `SurfaceConversationRef::storage_key` writes it): printable ASCII from a
-/// narrow set, bounded, never a path or free text.
+/// narrow set, bounded, never a path or free text. Or (#2858) a Jarvis
+/// Dashboard thread, `web:<thread uuid>` in lowercase hyphenated form, as
+/// the web turn runner scopes its channel tools.
 fn valid_conversation_key(id: &str) -> bool {
     let discord = !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_digit());
     let surface = id.starts_with("v1|")
@@ -83,7 +85,14 @@ fn valid_conversation_key(id: &str) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b'|' | b':' | b'.' | b'/' | b'_' | b'-')
         })
         && !id.contains("..");
-    discord || surface
+    let web = id.strip_prefix("web:").is_some_and(|thread| {
+        thread.len() == 36
+            && thread.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+    });
+    discord || surface || web
 }
 
 struct Lock(std::fs::File);
@@ -385,6 +394,34 @@ mod tests {
         }
         store.set(Some(slack), None).unwrap();
         assert_eq!(store.selected(Some(slack)).unwrap(), None);
+    }
+
+    /// #2858 — a Jarvis Dashboard thread is keyed `web:<thread uuid>` (the
+    /// web turn runner's tool scope); the model-switch tool must be able to
+    /// persist a choice for it, beside Discord channel IDs.
+    #[test]
+    fn web_thread_keys_persist_beside_discord_channel_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SelectionStore::new(temp.path().join("selection.json"));
+        let web = "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11";
+        store.set(Some(web), Some(ProviderKind::Codex)).unwrap();
+        store.set(Some("123"), Some(ProviderKind::Claude)).unwrap();
+        assert_eq!(store.describe(web).unwrap(), (Some(ProviderKind::Codex), "conversation"));
+        assert_eq!(store.selected(Some("123")).unwrap(), Some(ProviderKind::Claude));
+        assert!(run_command(&store, web, "/model set claude", |_| Ok(())).unwrap().contains("set to claude"));
+        assert_eq!(store.selected(Some(web)).unwrap(), Some(ProviderKind::Claude));
+        for bad in [
+            "web:",
+            "web:not-a-uuid",
+            "web:../../etc/passwd",
+            "web:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11/x",
+            "web:01A224CC-5B7E-4C1D-9F3A-2B8E6D4C0A11 ",
+            "WEB:01a224cc-5b7e-4c1d-9f3a-2b8e6d4c0a11",
+        ] {
+            assert!(store.set(Some(bad), Some(ProviderKind::Codex)).is_err(), "{bad:?}");
+        }
+        store.set(Some(web), None).unwrap();
+        assert_eq!(store.selected(Some(web)).unwrap(), None);
     }
 
     #[tokio::test]

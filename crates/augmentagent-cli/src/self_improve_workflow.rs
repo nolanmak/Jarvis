@@ -2913,7 +2913,10 @@ pub(super) async fn canonical_repository(repo_root: &Path) -> Result<String> {
     );
     Ok(name.to_owned())
     }).await?;
-    repository_identity::Policy::from_env()?.canonical(&name)
+    let canonical = repository_identity::Policy::from_env()?.canonical(&name)?;
+    // #2929: requests address the name GitHub reported; state keeps `canonical`.
+    gh_budget::note_api_repository(&canonical, &name);
+    Ok(canonical)
 }
 
 async fn untracked_evidence(worktree: &Path) -> Result<Vec<(String, String)>> {

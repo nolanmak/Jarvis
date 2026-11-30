@@ -1,6 +1,7 @@
 //! `augmentagent` binary.
 
 mod approval_context;
+mod crm_cmd;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
@@ -90,7 +91,7 @@ use augmentagent_channel_email::sigextract::{
     SignatureExtractor,
 };
 use augmentagent_channel_email::{
-    GmailChannel, GmailChannelConfig, OutboundObserver,
+    ComposeQueueConfig, GmailChannel, GmailChannelConfig, OutboundObserver,
 };
 use augmentagent_channel_linkedin::{
     build_normshares_body, default_auth_path, is_linkedin_email, ConnectionRequestEngagement,
@@ -128,6 +129,7 @@ mod apple_notes;
 mod imessage_send;
 mod imessage_owner;
 mod imessage_compose;
+mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
@@ -163,6 +165,7 @@ mod gmail_attach;
 mod google_cmd;
 mod gdrive_query;
 mod repo_docs;
+mod wiki_attach;
 mod finance;
 mod handoff_prune;
 mod heartbeat_cmd;
@@ -262,6 +265,16 @@ enum Cmd {
     },
     /// List active gmail accounts from the shared db.
     AccountsList,
+    /// Finish stale pull requests: bring each up to date, fix conflicts and
+    /// failing checks, and merge on green checks plus a reviewer LGTM.
+    StalePrSweep {
+        /// Log what would be done without changing anything.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        dry_run: bool,
+        /// Work only this pull request, whether or not it is stale.
+        #[arg(long)]
+        pr: Option<u64>,
+    },
     /// Run opted-in auto-ship independently of the serving daemon.
     AutoPrWorker {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -475,6 +488,12 @@ enum Cmd {
     AppleNotes {
         #[command(subcommand)]
         op: apple_notes::Op,
+    },
+    /// The wiki CRM (#2790): `crm mcp` serves it to other agents (#2798);
+    /// `crm tags` classifies contacts into category tags (#2793).
+    Crm {
+        #[command(subcommand)]
+        op: CrmOp,
     },
     /// Person-page maintenance (identity-merge groundwork).
     Person {
@@ -1552,6 +1571,16 @@ enum WhatsappOp {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         dry_run: bool,
     },
+    /// #2829 — start a new WhatsApp message to a person (`me`, a wiki name,
+    /// or a number) as an approval card. Nothing is sent automatically:
+    /// Approve hands you the text and a WhatsApp link to send it.
+    Compose(whatsapp_compose::ComposeArgs),
+    /// #2838 — the Mac sender's queue for WhatsApp Desktop sends
+    /// (`scripts/whatsapp/send.py`). Sender-only.
+    Outbox {
+        #[command(subcommand)]
+        op: whatsapp_history::OutboxOp,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1729,6 +1758,24 @@ enum JournalOp {
     },
     /// #900 — print the persisted watermark and in-progress cursor.
     Status,
+}
+
+#[derive(Subcommand)]
+enum CrmOp {
+    /// Stdio MCP server over wiki/people: search_people, get_person,
+    /// list_drifting, set_tags, add_note, log_interaction. Writes only
+    /// `tags_user:` and the `## Notes` / `## Interactions` sections.
+    /// Register it in Claude Code with
+    /// `claude mcp add jarvis-crm -- augmentagent --wiki-dir <wiki> crm mcp`.
+    Mcp {
+        /// Owner context: include the owner-only `romantic` tag in results
+        /// and allow setting it. Without this flag it is stripped.
+        #[arg(long)]
+        owner: bool,
+    },
+    /// Self-maintaining CRM jobs over the wiki (`crm tags`, #2793).
+    #[command(flatten)]
+    Jobs(crm_cmd::CrmOp),
 }
 
 #[derive(Subcommand)]
@@ -3089,7 +3136,7 @@ enum WikiOp {
     ///
     /// - Conversation and memory recall through the memory MCP server (search and read only, no memory writes).
     ///
-    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
+    /// - Bash limited to an allowlist: `augmentagent gmail` (every subcommand, including send), `finance` status/transactions/summary, `calendar` list-events/create-event/rsvp/reschedule, `loop`, `loops`, `meetup events`, `socialapi` and `linkedin` dm/comment, `linkedin recent-dms`, `repo-docs`, `doc render-pdf/sign/signatures`, `imessage fetch-attachment`, `imessage compose` (a text to a person, as an approval card), `whatsapp compose` (a WhatsApp message, as an approval card that hands you the text to send) and `imessage allowlist`, and `aa-gh issue` create/list/view/comment.
     ///
     /// Some of these act outside the wiki: sending email, filing or commenting on GitHub issues, and changing or stopping loops. Calendar events, social DMs and comments, and iMessage texts are raised as Discord approval cards and happen only when approved.
     Ask {
@@ -3151,6 +3198,19 @@ enum WikiOp {
         /// push when `origin/main` doesn't exist yet.
         #[arg(long)]
         no_pull: bool,
+    },
+    /// Keep an owner-requested image as a file in the wiki (#2915).
+    ///
+    /// Copies the image into `<wiki>/assets/<page-key>/` (mode 0600, never
+    /// overwriting: a name collision gets `-2`, `-3`, ...) and prints the
+    /// Markdown link for a page one folder deep, e.g. `about/`. Accepts png,
+    /// jpg, jpeg, gif, webp and heic up to 15 MB. The wiki is `--wiki-dir`,
+    /// else `WIKI_ROOT`.
+    Attach {
+        /// The image file to copy.
+        image: PathBuf,
+        /// Asset folder name, `[a-z0-9-]+` (usually the page's file stem).
+        page_key: String,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// catalog of every page under people/, threads/, projects/ —
@@ -3327,11 +3387,29 @@ async fn main() -> Result<()> {
     if let Cmd::Autopr { op: AutoprOp::Status { ref workflow, json } } = cli.cmd {
         std::process::exit(autoship_commands::run_status(workflow, json));
     }
+    if let Cmd::StalePrSweep { dry_run, pr } = cli.cmd {
+        return self_improve::stale_pr_sweep(&std::env::current_dir()?, dry_run, pr).await;
+    }
     if let Cmd::AutoPrWorker { dry_run } = cli.cmd {
         return autoship_worker::run(std::env::current_dir()?, dry_run).await;
     }
     if let Cmd::ComposioAuthTool = cli.cmd {
         return composio_auth_tool::serve().await;
+    }
+    if let Cmd::Crm { op: CrmOp::Mcp { owner } } = cli.cmd {
+        // Before the tracing init below would matter: stdout is the MCP
+        // channel, and nothing here logs to it.
+        let wiki = cli
+            .wiki_dir
+            .clone()
+            .or_else(|| std::env::var_os(augmentagent_channel_imessage::WIKI_DIR_ENV).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .ok_or_else(|| anyhow::anyhow!("crm mcp needs --wiki-dir (or AUGMENTAGENT_WIKI_DIR)"))?;
+        let audience = if owner {
+            augmentagent_wiki::crm_contacts::Audience::Owner
+        } else {
+            augmentagent_wiki::crm_contacts::Audience::Shared
+        };
+        return Ok(augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience).serve()?);
     }
     if let Cmd::PhoneTool = cli.cmd {
         return Ok(augmentagent_phone::mcp::serve()?);
@@ -3341,6 +3419,11 @@ async fn main() -> Result<()> {
     }
     if let Cmd::RepoDocs { ref op } = cli.cmd {
         return repo_docs::run(op, cli.wiki_dir.as_deref()).await;
+    }
+    if let Cmd::Wiki { op: WikiOp::Attach { ref image, ref page_key } } = cli.cmd {
+        let root = wiki_attach::resolve_wiki_root(cli.wiki_dir.as_deref())?;
+        println!("{}", wiki_attach::attach(&root, image, page_key)?);
+        return Ok(());
     }
     if let Cmd::Team { op: TeamOp::List { json } } = cli.cmd {
         return team_list(json);
@@ -3828,6 +3911,9 @@ async fn main() -> Result<()> {
             } else {
                 interrupt_dead_discord_turns(&store)
             };
+            if !dry_run {
+                install_owner_image_archive();
+            }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
@@ -4087,7 +4173,7 @@ async fn main() -> Result<()> {
 
             // nolanmak/tabagent#61: TabAgent's remote-handoff link → the owner's Discord.
             if !dry_run {
-                if let Some(webhook) = tabagent_handoff::start(shutdown.clone()).await {
+                if let Some(webhook) = tabagent_handoff::start(shutdown.clone(), Arc::clone(&store)).await {
                     tasks.push(webhook);
                 }
             }
@@ -4885,6 +4971,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
+            WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
             since,
@@ -4897,6 +4984,8 @@ async fn main() -> Result<()> {
             max_issues,
         } => research::run_research(store, since_hours, post_discord, dry_run, max_issues).await,
         Cmd::RepoDocs { .. } => unreachable!("handled before database initialization"),
+        Cmd::Crm { op: CrmOp::Jobs(ref op) } => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        Cmd::Crm { .. } => unreachable!("crm mcp is handled before database initialization"),
         Cmd::Team { .. } => unreachable!("handled before database initialization"),
         Cmd::TeamCoverage { op } => team_coverage_cmd(&store, op),
         Cmd::Trust { op } => trust_cmd::run(&store, op, cli.wiki_dir.as_deref()),
@@ -5322,6 +5411,10 @@ async fn main() -> Result<()> {
             | WhatsappOp::PollOnce { .. } => {
                 unimplemented!("see issue #74 (whatsapp feature PR)")
             }
+            WhatsappOp::Compose(args) => {
+                whatsapp_compose::run(&store, cli.wiki_dir.clone(), &args).await
+            }
+            WhatsappOp::Outbox { op } => whatsapp_history::outbox_command(&store, &op),
         },
         Cmd::Journal { op } => match op {
             JournalOp::PollOnce { dry_run } => {
@@ -6037,6 +6130,7 @@ async fn main() -> Result<()> {
         Cmd::PhoneReconcile { ref call_id, ref provider_id } => phone_runtime::reconcile_local(&store, call_id, provider_id.as_deref()).await,
         Cmd::ComputeTool => compute_tool::serve(),
         Cmd::AutoPrWorker { .. } => unreachable!("worker dispatch precedes database initialization"),
+        Cmd::StalePrSweep { .. } => unreachable!("sweep dispatch precedes database initialization"),
         Cmd::ReasonerSelftest { ref prompt, ref profile, tool_probe } =>
             run_reasoner_selftest(prompt, profile.as_deref(), tool_probe).await,
         Cmd::Install { component } => installers::run_install(component).await,
@@ -12049,6 +12143,11 @@ impl QueryHandler for WikiQuerier {
         self.final_spoken_turns.remove(turn_id).is_some()
     }
 
+    fn native_provider_ready(&self, provider: &str) -> bool {
+        augmentagent_channel_core::ProviderKind::parse(provider)
+            .is_some_and(|kind| self.reasoner.provider_ready(kind))
+    }
+
     async fn selected_model(&self, channel_id: u64) -> Result<Option<String>, String> {
         let store = augmentagent_channel_core::model_selection::SelectionStore::new(
             augmentagent_channel_core::model_selection::config_path());
@@ -14901,12 +15000,16 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        // A redraft takes seconds; the card may have been approved, skipped
+        // or superseded by a newer compose meanwhile. Only a still-pending
+        // card takes the new text — never resurrect a resolved one.
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist revision: {error}"),
+            },
+        }
         tracing::info!(action_id, platform = %action.email.platform, "revise: new draft persisted");
         ApprovalActionOutcome::Revised {
             email: action.email,
@@ -15167,12 +15270,13 @@ impl ReplyApprover {
                 };
             }
         };
-        let _ = self.store.update_action_status(
-            action_id,
-            ActionStatus::Pending,
-            Some(&redraft),
-            None,
-        );
+        match self.store.revise_pending_action(action_id, &redraft) {
+            Ok(true) => {}
+            Ok(false) => return Self::resolved_outcome(&self.store, action_id),
+            Err(error) => return ApprovalActionOutcome::Failed {
+                message: format!("could not persist GitHub revision: {error}"),
+            },
+        }
         let _ = self.store.reset_nudge_schedule(action_id);
         tracing::info!(action_id, "github revise: new draft persisted");
         ApprovalActionOutcome::Revised {
@@ -15430,10 +15534,10 @@ impl ReplyApprover {
         if action.email.platform == imessage_send::PLATFORM {
             return self.approve_imessage(action_id, action).await;
         }
-        // #1765 — WhatsApp archive cards have no sender: Approve hands the
-        // owner the text to paste. Never the live sidecar, never Gmail.
+        // #1765 — WhatsApp archive and compose cards (#2829) go through the
+        // single WhatsApp sender seam: today a manual paste, never Gmail.
         if augmentagent_channel_whatsapp_history::reply::is_history_card(&action.email) {
-            return whatsapp_history::approve(&self.store, action_id, &action);
+            return whatsapp_history::sender().deliver(&self.store, action_id, &action).await;
         }
         if is_linkedin_email(&action.email) {
             return self.approve_linkedin(action_id, action).await;
@@ -17214,6 +17318,8 @@ fn build_channel(
         poll_interval: Duration::from_secs(interval_secs),
         wiki_root,
         wiki_schema_path,
+        // #2389 — off unless AUGMENTAGENT_GMAIL_COMPOSE_QUEUE says otherwise.
+        compose_queue: ComposeQueueConfig::from_env(),
         ..Default::default()
     };
     let channel = GmailChannel::new(Arc::clone(&store), gmail, reasoner, broker, config);
@@ -18413,6 +18519,20 @@ async fn run_fetch_attachment(
     Ok(())
 }
 
+/// #2914 — owner Discord images are archived through the shared S3 signer; the Discord crate
+/// sits below channel-journal, so the daemon hands it the upload. No bucket configured
+/// installs nothing, and archiving is a silent no-op.
+fn install_owner_image_archive() {
+    use augmentagent_channel_journal::s3;
+    let Ok(source) = s3::AttachmentSource::from_owner_upload_env() else { return };
+    info!(bucket = source.bucket(), "owner Discord images are archived to S3");
+    let source = Arc::new(source);
+    augmentagent_approval_discord::owner_images::set_owner_image_uploader(Box::new(move |key, body, content_type| {
+        let source = Arc::clone(&source);
+        Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
+    }));
+}
+
 /// #888 — the ask agent cannot delete what it fetched (`rm` is off its Bash allowlist, `/tmp`
 /// is write-blocked by the scope guard), so each ask call site removes the session dir `ask_opts`
 /// minted — only that one. Day-old dirs (an ask killed mid-session) are reclaimed here and on every poll tick.
@@ -18521,6 +18641,7 @@ async fn imessage_poll_loop(
         approvals: Arc::clone(&broker),
         config: augmentagent_channel_imessage::ImessageReplyConfig {
             wiki_root: wiki_root.clone(),
+            phone_services: augmentagent_channel_imessage::sms_enabled(),
             ..Default::default()
         },
     };

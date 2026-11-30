@@ -59,7 +59,18 @@ pub fn send_enabled() -> bool {
     parse_flag(std::env::var(ENV_SEND_ENABLED).ok().as_deref())
 }
 
-/// Opt-in for SMS relay sends, separate from the global iMessage switch.
+/// #2283 — opt-in for SMS and RCS conversations. The Mac relays them
+/// through the paired iPhone, which needs Text Message Forwarding turned on
+/// for that Mac. Off unless set; SMS/RCS threads are then refused with a
+/// message naming this setting.
+pub const ENV_SMS_ENABLED: &str = "AUGMENTAGENT_IMESSAGE_SMS_ENABLED";
+
+pub fn sms_enabled() -> bool {
+    parse_flag(std::env::var(ENV_SMS_ENABLED).ok().as_deref())
+}
+
+/// Opt-in for SMS relay sends, separate from the global iMessage switch and
+/// SMS/RCS conversation support.
 pub const ENV_SMS_SEND_ENABLED: &str = "AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED";
 
 pub fn sms_send_enabled() -> bool {

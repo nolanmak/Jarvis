@@ -262,11 +262,15 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
     }
 
     async fn handle_dm(&self, dm: Dm) -> anyhow::Result<Option<Dispatch>> {
+        // #1721 — `into_email` consumes the DM; the thread's group/1:1
+        // verdict is stamped on the stored row alongside it.
+        let conversation_kind = dm.conversation_kind;
         // Media-only DM → Discord flag card, NOT triage (#18). There's no
         // text for the reasoner; the user opens Instagram if they care.
         if dm.media_only {
             let email = dm.into_email(&self.ds_user_id);
-            self.store.upsert_email(&email)?;
+            self.store
+                .upsert_email_with_conversation_kind(&email, conversation_kind)?;
             if self.store.is_message_processed(&email.message_id)? {
                 return Ok(None);
             }
@@ -295,7 +299,8 @@ impl<A: InstagramApi, R: Reasoner + 'static> InstagramChannel<A, R> {
         }
 
         let email = dm.into_email(&self.ds_user_id);
-        self.store.upsert_email(&email)?;
+        self.store
+            .upsert_email_with_conversation_kind(&email, conversation_kind)?;
         if self.store.is_email_complete(&email.message_id)? {
             return Ok(None);
         }
@@ -803,6 +808,8 @@ impl<A: InstagramApi + 'static> InboundSource for InstagramDmTrigger<A> {
                     "thread_id": d.thread_id,
                     "peer_name": d.peer_name,
                     "peer_pk": d.peer_pk,
+                    "sender_name": d.sender_name,
+                    "sender_pk": d.sender_pk,
                     "text": d.text,
                     "media_only": d.media_only,
                 }),
@@ -1022,10 +1029,12 @@ mod tests {
             thread_id: format!("t-{id}"),
             peer_name: "Tony Siu".into(),
             peer_pk: "123".into(),
+            sender_name: "Tony Siu".into(),
             sender_pk: "123".into(),
             text: "hey, got a minute?".into(),
             timestamp_ms: 1_715_900_000_000,
             media_only: false,
+            conversation_kind: Some(augmentagent_store::ConversationKind::OneToOne),
         }
     }
 

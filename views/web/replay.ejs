@@ -1,0 +1,47 @@
+<%# A turn's "Browser replay" (#2845): the TabAgent recordings tagged with run
+    web:<turn_id>. Loaded lazily into the slot log.ejs renders. The slot there is
+    hx-preserve; web.js lets a log refresh keep only data-final slots (settled and
+    readable), so the player isn't reset and other slots load again. %>
+<% if (slot) { %>
+<div id="<%= slot %>" class="j-replay-slot"<% if (final) { %> data-final<% } %>>
+<% if (error) { %>
+  <p class="j-replay-note">Browser replay unavailable: <%= error %>.</p>
+<% } %>
+<% views.forEach((v) => { %>
+  <details class="j-replay" data-replay-base="<%= v.frameBase %>"<% if (v.player) { %> data-replay="<%= JSON.stringify(v.player) %>"<% } %>>
+    <summary class="j-replay-summary">
+      <span class="j-replay-title">Browser replay</span>
+      <span class="j-replay-meta"><%= v.rec.steps %> step<%= v.rec.steps === 1 ? '' : 's' %><% if (v.rec.startedAt) { %> · <%= timeOfDay(Date.parse(v.rec.startedAt)) %><% } %><% if (!v.rec.endedAt) { %> · recording<% } %></span>
+    </summary>
+    <% if (v.error) { %>
+    <p class="j-replay-note">Could not load this recording: <%= v.error %>.</p>
+    <% } else { %>
+    <% if (v.note) { %><p class="j-replay-note"><%= v.note %></p><% } %>
+    <% if (v.rec.maskFailed) { %><p class="j-replay-note">Masking failed for some steps; they show a placeholder.</p><% } %>
+    <% if (v.thumbs.length) { %>
+    <div class="j-replay-strip">
+      <% v.thumbs.forEach((t) => { %>
+      <button type="button" class="j-replay-thumb" data-action="replay-seek" data-index="<%= t.index %>" aria-label="Show step <%= t.seq %>">
+        <img src="<%= v.frameBase + t.file %>" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
+      </button>
+      <% }) %>
+    </div>
+    <% } %>
+    <div class="j-replay-player" data-replay-player></div>
+    <ol class="j-replay-steps">
+      <% v.rows.forEach((s) => { %>
+      <li>
+        <button type="button" class="j-replay-step" data-action="replay-seek" data-index="<%= s.index %>">
+          <span class="j-replay-seq"><%= s.seq %></span>
+          <span class="j-replay-what"><span class="j-replay-tool"><%= s.label %></span><% if (s.where) { %> <span class="j-replay-where"><%= s.where %></span><% } %><% if (s.detail) { %> <span class="j-replay-detail"><%= s.detail %></span><% } %></span>
+          <span class="j-replay-outcome j-replay-<%= s.outcome %>"><%= s.outcome === 'other' ? '?' : s.outcome %></span>
+          <time class="j-replay-time"><%= s.ts ? timeOfDay(s.ts) : '' %> · <%= duration(s.ms) %></time>
+        </button>
+      </li>
+      <% }) %>
+    </ol>
+    <% } %>
+  </details>
+<% }) %>
+</div>
+<% } %>

@@ -25,6 +25,9 @@ pub(crate) const PLATFORM: &str = "imessage";
 pub(crate) struct ImessageSendConfig {
     pub bundle_dir: Option<PathBuf>,
     pub send_enabled: bool,
+    /// #2283 — SMS/RCS threads may be sent (`AUGMENTAGENT_IMESSAGE_SMS_ENABLED`).
+    pub phone_services: bool,
+    /// SMS relay dispatch is separately opt-in.
     pub sms_send_enabled: bool,
 }
 
@@ -33,7 +36,8 @@ impl ImessageSendConfig {
         Self {
             bundle_dir: augmentagent_channel_imessage::ImessageConfig::load().map(|c| c.repo_dir),
             send_enabled: augmentagent_channel_imessage::send_enabled(),
-            sms_send_enabled: augmentagent_channel_imessage::sms_send_enabled(),
+            phone_services: augmentagent_channel_imessage::sms_enabled(),
+            sms_send_enabled: augmentagent_channel_imessage::config::sms_send_enabled(),
         }
     }
 }
@@ -91,12 +95,16 @@ impl ReplyApprover {
             .conversations()
             .map_err(|e| format!("reading the iMessage bundle: {e:#}"))?;
         let thread_id = action.email.thread_id.as_deref().unwrap_or_default();
-        let target = augmentagent_channel_imessage::resolve_target(thread_id, &conversations)
+        let target = augmentagent_channel_imessage::resolve_target_for(
+            thread_id,
+            &conversations,
+            self.imessage.phone_services,
+        )
             .map_err(|e| format!("cannot send: {e}"))?;
         if target.service == "SMS" && !self.imessage.sms_send_enabled {
             return Err(format!(
                 "SMS sending is off; set {}=1 on the agent to enable it",
-                augmentagent_channel_imessage::ENV_SMS_SEND_ENABLED
+                augmentagent_channel_imessage::config::ENV_SMS_SEND_ENABLED
             ));
         }
         // Keyed on the chat identifier for groups too, so owner defaults and
@@ -448,7 +456,7 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
             let item = if augmentagent_channel_imessage::send_enabled() {
                 match store.claim_owner_alert_text(now)? {
                     Some(item) => Some(item),
-                    None => match store.claim_owner_alert_digest(now)? { Some(item)=>Some(item),None=>claim_dispatchable_imessage_outbox(store, augmentagent_channel_imessage::sms_send_enabled())? },
+                    None => match store.claim_owner_alert_digest(now)? { Some(item)=>Some(item),None=>claim_dispatchable_imessage_outbox(store, augmentagent_channel_imessage::config::sms_send_enabled())? },
                 }
             } else {
                 None
@@ -728,6 +736,7 @@ mod tests {
             bundle_dir: Some(bundle),
             send_enabled,
             sms_send_enabled: false,
+            ..Default::default()
         };
         Fixture {
             store,
