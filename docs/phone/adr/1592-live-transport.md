@@ -5,9 +5,10 @@ Epic #1591; transport #1592. The target model is exactly `gpt-live-1`.
 
 ## Decision
 
-Use the existing Rust phone listener to bridge Twilio bidirectional Media Streams
-to the primary OpenAI Live WebSocket. Keep ConversationRelay as the production
-default until #1596 passes. Reuse the existing Twilio dial reservation, destination,
+Use the existing Rust phone listener as the direct Twilio Media Streams to OpenAI
+Live WebSocket bridge for the supported outbound flow. ConversationRelay remains
+the production default; `openai_live` is an explicit opt-in and is disabled by
+default. Reuse the existing Twilio dial reservation, destination,
 owner binding, callback verification, call budget and single-consumer relay claim.
 No new number, redial loop, phone verification ceremony or startup dial is added.
 An owner-triggered readiness probe validates and finalizes a short Live session
@@ -46,6 +47,24 @@ neither these counters nor estimated server timing can satisfy it alone.
 This is an audio backend, not another Chat Completions fast provider. Backend
 work remains in Jarvis's native session/approval harness and durable task queue.
 
+## Rollout boundary
+
+Owner decision 2026-11-18: ConversationRelay remains the production default when
+the backend setting is absent. ConversationRelay remains the default; the
+`openai_live` backend is an explicit opt-in, disabled by default. No production
+enablement is added by this decision.
+Keep it disabled until live-call qualification with the OpenAI project is
+recorded. Agent Connect availability and client-delegation/control support remain
+unverified; Agent Connect is not a dependency and may only be considered later as
+an alternative transport.
+
+## Account prerequisites
+
+The existing Twilio account must support bidirectional Media Streams and expose
+the authenticated public WSS endpoint. Production use additionally requires the
+recorded OpenAI-project live-call qualification above. This decision introduces no
+new account dependency, credentials, dialing flow, or approval flow.
+
 Completed results up to 500 UTF-8 bytes can go directly to Live commentary.
 Longer results wait for a separate tool-free summary worker; full chat delivery
 does not wait for it. That worker uses the existing backend's pinned fast tier,
@@ -73,21 +92,26 @@ Choose the direct Rust bridge to keep those boundaries in one process. This is
 not a claim that TAC cannot support client delegation or that the account lacks
 TAC access. No TAC-only service/account dependency is introduced.
 
-OpenAI recommends WebRTC even for server connections. Here Twilio already
-provides an ordered WebSocket stream in G.711 mu-law. A WebRTC leg would add
-an RTP/ICE stack, clock conversion and another media queue. The supported Live
-WebSocket accepts the same codec at 8 kHz, so bytes can pass through unchanged.
-SIP would instead require trunk/project routing and a different inbound call
-correlation/control lifecycle; it offers no needed capability for this existing
-outbound-only service. Revisit the choice if measured latency misses #1591.
+OpenAI recommends WebRTC even for server connections. WebRTC is not used for the
+Twilio WebSocket bridge because Twilio already provides an ordered WebSocket
+media stream. A WebRTC leg would add an RTP/ICE stack, clock conversion and
+another media queue. The supported Live WebSocket accepts the same codec at 8
+kHz, but PCMU/G.711 mu-law passthrough is allowed only when both endpoints
+mutually negotiated PCMU, mono, 8 kHz. This is not a general rejection of
+WebRTC. SIP is not selected because it would require distinct trunk/project
+routing and a different inbound call correlation/control lifecycle; it offers no
+needed capability for this existing outbound-only service. Revisit the choice if
+measured latency misses #1591.
 
 ## Wire and authority contract
 
-* TwiML selects `<Connect><Stream>` only for an explicitly enabled Live call.
-  The existing callback authorizes the persisted owner before connection.
+* `VoiceBackend` selects this bridge only for explicit opt-in. `PhoneService::connection_twiml`
+  emits `<Connect><Stream>` only for an explicitly enabled Live call. The existing
+  callback authorizes the persisted owner before connection.
 * Verify `X-Twilio-Signature` against the configured public WSS URL, then match
-  account SID, call SID and stream SID in `connected`/`start`. Persist a single
-  relay claim before opening any provider connection or executing backend work.
+  account SID, call SID, origin, and stream SID in `connected`/`start`. Persist
+  a durable relay claim before opening any provider connection or executing
+  backend work.
 * Require mono `audio/x-mulaw` at 8000 Hz. OpenAI uses
   `audio.format={"type":"audio/pcmu","rate":8000}` for both directions.
   Audio is base64 raw codec bytes without file headers.
@@ -104,6 +128,17 @@ outbound-only service. Revisit the choice if measured latency misses #1591.
 * A `stop`, socket close or generic terminal call status does not establish an
   owner hangup. Keep provider failure, app stop and ambiguous closure separate.
 * No raw audio/transcripts/provider error bodies enter public diagnostics.
+
+## Playback, interruption and failure mapping
+
+A returned `mark` confirms buffer drain, not audible playback. A `clear` cancels
+queued playback; neither signal proves that a caller heard audio. Continue the
+ordered `MediaStream` input while output is pending so model-native interruption
+can operate. Malformed input, identity mismatch, unsupported codec, ordering
+failure, and capacity exhaustion are terminal bridge failures that close the
+socket. A terminal transport closure is not proof of owner hangup: no transport
+closure establishes an owner hangup, and provider failure, app stop, and
+ambiguous closure remain separately recorded.
 
 ## Qualification still required
 
@@ -186,15 +221,15 @@ records the same durable warning; it never marks an expired batch delivered.
 Revoked origins cannot receive the warning until authorization permits delivery.
 Warning retries rotate so an unavailable origin cannot monopolize the queue.
 
-## Primary sources checked 2026-10-26
+## Primary sources checked 2026-11-18
 
-- [OpenAI partner integrations](https://developers.openai.com/api/docs/guides/live-partner-integrations)
+- [OpenAI partner integrations (checked 2026-11-18)](https://developers.openai.com/api/docs/guides/live-partner-integrations)
 - [OpenAI WebSocket audio formats and events](https://developers.openai.com/api/docs/guides/voice-websockets)
 - [OpenAI Live conversation events and startup input](https://developers.openai.com/api/docs/guides/live-conversations)
 - [OpenAI playback controls and interruption recovery](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#check-speech-before-playback)
 - [OpenAI Live usage accounting](https://developers.openai.com/api/docs/guides/voice-latency-cost)
 - [GPT-Live 1 published pricing](https://developers.openai.com/api/docs/models/gpt-live-1)
-- [OpenAI telephony choices](https://developers.openai.com/api/docs/guides/voice-sip)
+- [OpenAI telephony choices (checked 2026-11-18)](https://developers.openai.com/api/docs/guides/voice-sip)
 - [Twilio Agent Connect overview](https://www.twilio.com/docs/conversations/agent-connect/overview)
 - [Twilio GPT-Live TypeScript integration](https://www.twilio.com/en-us/blog/developers/tutorials/integrations/tac-gpt-live-voice-ai-agent-typescript)
 - [Twilio Media Streams messages](https://www.twilio.com/docs/voice/media-streams/websocket-messages)
