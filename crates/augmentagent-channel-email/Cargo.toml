@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 regex = "1"
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }

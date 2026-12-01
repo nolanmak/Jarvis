@@ -210,6 +210,31 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
     }
 
     /// Fire a best-effort wiki ingest if wiki is enabled. No-op otherwise.
+    /// Record a trust verdict for an inbound Gmail message (D1). A failure
+    /// is logged; the gate reads a missing verdict as `unknown`.
+    fn classify_inbound(&self, email: &augmentagent_store::Email) {
+        let owners: Vec<String> = self
+            .store
+            .get_active_gmail_accounts()
+            .map(|accounts| accounts.into_iter().map(|a| a.email.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        let facts = augmentagent_trust::record::GmailFacts {
+            automated: !crate::sigextract::is_human_sender(&email.from, &email.body),
+            owner_addresses: &owners,
+        };
+        let result = augmentagent_trust::record::gmail_signals(&self.store, email, &facts)
+            .and_then(|s| augmentagent_trust::record::record(&self.store, "gmail", &email.message_id, &s));
+        if let Err(e) = result {
+            tracing::warn!(message_id = %email.message_id, error = %e, "trust: classifying an email failed");
+        }
+    }
+
+    /// Images are shown to the drafter only for senders ranked `bulk` or
+    /// above (D6: an unknown sender's images are dropped).
+    fn images_allowed(&self, email: &augmentagent_store::Email) -> bool {
+        augmentagent_trust::gate::level_of(&self.store, "gmail", &email.message_id) >= augmentagent_trust::Level::Bulk
+    }
+
     fn maybe_ingest(
         &self,
         email: &augmentagent_store::Email,
@@ -221,11 +246,22 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.wiki_schema) else {
             return;
         };
+        // D14 — wiki ingest through the gate: quarantined mail is never
+        // written, an unknown sender's links are removed first.
+        let mut email = email.clone();
+        match augmentagent_trust::view(&self.store, "gmail", &email.message_id, &email.body, augmentagent_trust::Purpose::WikiWrite, None) {
+            augmentagent_trust::TrustedView::Withheld => {
+                println!("[skip:trust] wiki ingest {}", email.message_id);
+                return;
+            }
+            augmentagent_trust::TrustedView::Altered(text) => email.body = text,
+            augmentagent_trust::TrustedView::Full(_) => {}
+        }
         spawn_ingest(
             Arc::clone(&self.reasoner),
             root.clone(),
             schema.clone(),
-            email.clone(),
+            email,
             decision,
             reason.map(str::to_string),
             draft.map(str::to_string),
@@ -441,7 +477,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         draft_skill: &str,
         learned: &str,
         entity_id: &str,
-        email: augmentagent_store::Email,
+        mut email: augmentagent_store::Email,
         retry: Option<(&str, Option<&str>, &str)>,
     ) -> anyhow::Result<Option<DispatchOutcome>> {
         // Always upsert so the body stays fresh. Gate only on *completion* — if
@@ -471,6 +507,36 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 .mark_email_processed(&email.message_id, TriageResult::Skip)?;
             println!("[skip:loop-delivery] {} from={}", email.message_id, email.from);
             return Ok(Some(DispatchOutcome::Skipped));
+        }
+        // --- Inbound trust (docs/INBOUND-TRUST.md D1/D6): classify, then let
+        // the gate decide what every later step may see. Junk and scam stop
+        // here with no model call; an unknown sender's links are defanged
+        // for triage and drafting.
+        self.classify_inbound(&email);
+        match augmentagent_trust::view(
+            &self.store,
+            "gmail",
+            &email.message_id,
+            &email.body,
+            augmentagent_trust::Purpose::Triage,
+            None,
+        ) {
+            augmentagent_trust::TrustedView::Withheld => {
+                self.store.log_action(
+                    &email.message_id,
+                    email.thread_id.as_deref(),
+                    &email.from,
+                    &email.subject,
+                    None,
+                    None,
+                    ActionStatus::Skipped,
+                )?;
+                self.store.mark_email_processed(&email.message_id, TriageResult::Skip)?;
+                println!("[skip:trust] {} from={}", email.message_id, email.from);
+                return Ok(Some(DispatchOutcome::Skipped));
+            }
+            augmentagent_trust::TrustedView::Altered(text) => email.body = text,
+            augmentagent_trust::TrustedView::Full(_) => {}
         }
         if !self.config.dry_run {
             crate::owner_alert_gate::arrival(&self.store,&email,self.config.wiki_root.as_deref(),chrono::Utc::now().timestamp_millis())?;
@@ -1018,10 +1084,11 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
                 // emails a day, mostly newsletters whose images are logos.
                 let draft_images = {
                     let mut images = augmentagent_channel_core::images::PromptImages::default();
-                    for (ext, bytes) in self
+                    let allowed = self.images_allowed(&email);
+                    for (ext, bytes) in if !allowed { Vec::new() } else { self
                         .gmail
                         .image_attachments(entity_id, &email.message_id, augmentagent_channel_core::images::PromptImages::MAX)
-                        .await
+                        .await }
                     {
                         images.push_bytes(&ext, &bytes);
                     }
@@ -2285,6 +2352,59 @@ mod tests {
         assert_eq!(out.replied_dry_run, 1);
     }
 
+fn trust_fixture_email(id: &str, from: &str, body: &str) -> Email {
+        Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: id.into(),
+            thread_id: Some(format!("t-{id}")),
+            from: from.into(),
+            subject: "Hello".into(),
+            body: body.into(),
+            date: "2026-04-13".into(),
+            account_entity_id: Some("acc1".into()),
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        }
+    }
+
+    /// Inbound trust D6 — mail Gmail labelled SPAM stops before any model.
+    #[tokio::test]
+    async fn spam_labelled_mail_is_skipped_with_no_model_call() {
+        let (store, _f) = tmp_store();
+        store.record_email_labels("m-spam", &["SPAM".into()], 1).unwrap();
+        let gmail = Arc::new(StubGmail { emails: vec![trust_fixture_email("m-spam", "win@prize.example", "claim now")] });
+        let reasoner = Arc::new(ScriptedReasoner::new([]));
+        let ch = GmailChannel::dry_run(store.clone(), gmail, reasoner.clone(), GmailChannelConfig {
+            skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+            ..Default::default()
+        });
+        let out = ch.poll_once().await.unwrap();
+        assert_eq!(out.skipped, 1);
+        assert!(reasoner.prompts.lock().unwrap().is_empty(), "no model call");
+        assert_eq!(store.message_trust("gmail", "m-spam").unwrap().unwrap().level, "junk");
+    }
+
+    /// Inbound trust D6 — an unknown sender's links reach triage defanged.
+    #[tokio::test]
+    async fn an_unknown_senders_links_reach_triage_defanged() {
+        let (store, _f) = tmp_store();
+        let gmail = Arc::new(StubGmail {
+            emails: vec![trust_fixture_email("m-link", "Stranger <s@new.example>", "verify at https://evil.example.com/login")],
+        });
+        let reasoner = Arc::new(ScriptedReasoner::new([r#"{"decision":"skip","reason":"unsolicited"}"#]));
+        let ch = GmailChannel::dry_run(store.clone(), gmail, reasoner.clone(), GmailChannelConfig {
+            skill_dir: PathBuf::from("/tmp/nonexistent-skill"),
+            ..Default::default()
+        });
+        ch.poll_once().await.unwrap();
+        let prompts = reasoner.prompts.lock().unwrap();
+        assert!(prompts[0].contains("hxxps://evil[.]example[.]com/login"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("https://evil.example.com"));
+        assert_eq!(store.message_trust("gmail", "m-link").unwrap().unwrap().level, "unknown");
+    }
+
     /// #2332 — the drafter is shown the images attached to the message it is
     /// answering; triage is not.
     #[tokio::test]
@@ -2333,6 +2453,9 @@ mod tests {
                 kind: "dm".into(),
             }],
         }));
+        // Inbound trust D6: images are shown only for senders ranked bulk or
+        // above — this sender is someone the owner has written to.
+        store.record_owner_sent("gmail", "user@example.com", 1).unwrap();
         let reasoner = Arc::new(ScriptedReasoner::new([
             r#"{"decision":"reply","reason":"asks a question about the attached plan"}"#,
             "The layout works.",

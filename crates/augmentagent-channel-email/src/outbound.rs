@@ -191,6 +191,10 @@ fn record_owner_recipients(store: &augmentagent_store::Store, email: &augmentage
         if let Err(e) = store.record_owner_sent("gmail", &address, at_ms) {
             warn!("outbound observer: could not record a sent recipient: {e:#}");
         }
+        // D4 — the owner wrote to them: their unknown/bulk verdicts become known.
+        if let Err(e) = augmentagent_trust::record::on_owner_replied(store, "gmail", &address) {
+            warn!("outbound observer: trust upgrade failed: {e:#}");
+        }
     }
 }
 
