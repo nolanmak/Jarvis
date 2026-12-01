@@ -5,7 +5,8 @@
 #   2. fast-forward the checkout to origin/main;
 #   3. reconcile the pinned worker build (scripts/lib/autoship-pin.sh), with
 #      the checkout's commit as both the bootstrap and the "prebuilt" commit;
-#   4. provision the worker unit (ensure-autopr-worker.sh, worker-only mode);
+#   4. provision the worker unit (ensure-autopr-worker.sh, worker-only mode),
+#      then recover a start-limited worker (recover-autopr-worker.py);
 #   5. trim the shared gate cache when no lane is building.
 # It never builds target/release and never restarts augmentagent.service:
 # those belong to the daemon host's updater (check-for-updates.sh).
@@ -104,6 +105,14 @@ reconcile_autoship_pin "$HEAD_SHA" "$HEAD_SHA" ||
 # 4. Re-assert the worker unit; unchanged units are not rewritten.
 if ! bash "$REPO_ROOT/scripts/ensure-autopr-worker.sh" >> "$LOG" 2>&1; then
   log "AUTO-SHIP WORKER PROVISIONING FAILED — retrying next tick"
+  status=1
+fi
+# #3043 — start a managed pinned worker that exhausted systemd's restart
+# allowance. Without a daemon here, the helper's proof is the managed unit
+# and the pinned build; it starts at most once.
+if ! python3 "$REPO_ROOT/scripts/recover-autopr-worker.py" --repository "$REPO_ROOT" \
+    --state "$STATE_DIR" --worker-binary "$DAEMON_BINARY" >> "$LOG" 2>&1; then
+  log "AUTO-SHIP WORKER RECOVERY FAILED or held — retrying next tick"
   status=1
 fi
 # 5. Housekeeping that must never run under a live build.
