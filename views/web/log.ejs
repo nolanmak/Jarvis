@@ -50,6 +50,15 @@
           <div class="j-live-frame"><img alt="Jarvis's browser right now" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Live</span></div>
           <figcaption class="j-live-caption"></figcaption>
         </figure>
+        <%# The browser live (#3090), streamed by web-live.js from the SSE proxy;
+            on end it swaps to the turn's replay. Hidden until something arrives. %>
+        <div class="j-stream" data-live-stream="/web/turns/<%= encodeURIComponent(r.turnId) %>/live" data-replay="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay" data-fps="2">
+          <figure class="j-live-screen is-live" hidden>
+            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live · 2 fps</span></div>
+            <figcaption class="j-live-caption"></figcaption>
+          </figure>
+          <p class="j-replay-note j-stream-note" hidden></p>
+        </div>
         <ol class="j-steps"></ol>
       </section>
       <% } else if (r.turn.status === 'failed') { %>
