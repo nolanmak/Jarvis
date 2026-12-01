@@ -78,7 +78,7 @@ function loadWebJs(opts = {}) {
     scrollTo() {},
     isSecureContext: true,
   };
-  const htmx = { config: {}, trigger() {} };
+  const htmx = { config: {}, trigger() {}, ...(opts.htmx || {}) };
   const context = {
     window, document, htmx, location: { reload() {}, assign() {} },
     localStorage: { getItem: () => null, setItem() {} },

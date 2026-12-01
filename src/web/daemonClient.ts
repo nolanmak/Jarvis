@@ -212,3 +212,50 @@ export async function actionResolve(
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return { outcome: res.outcome as ApprovalOutcome };
 }
+
+/** One message of an approval's conversation (#3107), as `conversation.read` returns it. */
+export interface ConversationMessage {
+  message_id: string;
+  sender: string;
+  body: string;
+  timestamp_ms: number;
+  /** The owner's own message. */
+  from_me: boolean;
+  /** The message the draft answers. */
+  is_trigger: boolean;
+}
+
+/** One page of the conversation behind an approval card, oldest first. */
+export interface ActionConversation {
+  action_id: string;
+  status: string;
+  platform: string | null;
+  counterpart: string;
+  subject: string;
+  /** A compose draft starts a conversation; it answers nothing. */
+  compose: boolean;
+  messages: ConversationMessage[];
+  has_more: boolean;
+  /** Pass as `before` to load the previous page. */
+  next_before: number | null;
+  /** The live channel failed; only stored messages are shown. */
+  partial: boolean;
+  reason: string | null;
+  source: "live" | "stored" | "mixed" | "none";
+  open_link: string | null;
+  draft_body: string | null;
+  original_body: string | null;
+}
+
+export interface ConversationResult { conversation: ActionConversation }
+
+/** The daemon waits up to 8 s for a live channel; leave room for that. */
+export const CONVERSATION_READ_TIMEOUT_MS = 20_000;
+
+export async function conversationRead(
+  args: { action_id: string; before?: number; limit?: number },
+  opts?: RequestOptions,
+): Promise<ConversationResult> {
+  const res = await request("conversation.read", args, CONVERSATION_READ_TIMEOUT_MS, opts);
+  return { conversation: res.conversation as ActionConversation };
+}

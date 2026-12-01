@@ -1,0 +1,28 @@
+<% if (scheduled) { %>
+    <div class="j-card-actions">
+      <button type="submit" name="verb" value="send_now" class="j-btn-text j-btn-solid">Send now</button>
+      <button type="submit" name="verb" value="back_to_queue" class="j-btn-text">Back to queue</button>
+      <button type="submit" name="verb" value="cancel_schedule" class="j-btn-text j-btn-danger">Cancel</button>
+    </div>
+<% } else { %>
+    <div class="j-card-actions">
+      <button type="submit" name="verb" value="approve" class="j-btn-text j-btn-solid" data-busy-label="Sending…">Approve</button>
+      <button type="submit" name="verb" value="skip" class="j-btn-text" data-busy-label="Skipping…">Skip</button>
+      <button type="button" class="j-btn-text" data-action="revise">Revise</button>
+      <button type="button" class="j-btn-text" data-action="schedule">Schedule</button>
+    </div>
+    <div class="j-revise" hidden>
+      <textarea name="note" class="j-input j-note" rows="2" placeholder="What should Jarvis change?" aria-label="What to change"></textarea>
+      <button type="submit" name="verb" value="revise" class="j-btn-text j-btn-solid" data-busy-label="Revising…">Send revision</button>
+    </div>
+    <div class="j-schedule" hidden>
+      <p class="j-schedule-label">Send at (<%= zoneLabel %>)</p>
+      <div class="j-schedule-presets">
+      <% schedulePresets.forEach((p) => { %><button type="button" class="j-chip" name="when" value="<%= p.token %>" hx-post="/web/approvals/<%= id %>" hx-vals='{"verb":"schedule"}' hx-disabled-elt="this"><%= p.label %></button><% }) %>
+      </div>
+      <div class="j-schedule-custom">
+        <input name="when_text" class="j-input" placeholder="tomorrow 2pm, fri 9am" aria-label="Custom send time" autocomplete="off" autocapitalize="off" enterkeyhint="send" maxlength="200">
+        <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
+      </div>
+    </div>
+<% } %>

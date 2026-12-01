@@ -4,7 +4,7 @@
 // HTTP status from errors.ts.
 
 import { Router, type Request, type Response } from "express";
-import type { WebThread } from "./daemonClient";
+import type { ActionConversation, WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
 import { cardRecipients } from "./cardRecipients.logic";
@@ -17,6 +17,7 @@ import {
   createThread,
   listApprovals,
   listThreads,
+  readConversation,
   resolveApproval,
   resetSession,
   submitTurn,
@@ -132,6 +133,27 @@ function approvalsLocals(freshId?: string) {
   };
 }
 
+/** Statuses whose reply still waits on the owner; anything else is already handled. */
+const OPEN_STATUSES = new Set(["pending", "scheduled"]);
+
+/** What the conversation drawer (#3107) renders for one page of `conversation.read`. */
+export function conversationLocals(c: ActionConversation) {
+  const zone = ownerZone();
+  return {
+    c,
+    handled: !OPEN_STATUSES.has(c.status),
+    scheduled: c.status === "scheduled",
+    subject: cardSubject({ platform: c.platform ?? undefined, subject: c.subject }),
+    openLink: c.open_link && SAFE_LINK.test(c.open_link) ? c.open_link : null,
+    platformLabel,
+    renderPlainText,
+    stripDraftAnnotations,
+    msgTime: (ms: number) => formatSendTime(ms, zone),
+    schedulePresets: WEB_SCHEDULE_PRESETS,
+    zoneLabel: zoneAbbreviation(zone),
+  };
+}
+
 /** Non-blank form text, else undefined. */
 function formText(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
@@ -183,10 +205,14 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   };
   const query = (req: Request, key: string) => (typeof req.query[key] === "string" ? (req.query[key] as string) : "");
 
-  router.get("/", handle((req, res) => {
+  // `/web` is the same app shell, so the deep links in approval notices
+  // (`/web?pane=approvals&action=<id>&view=conversation`) land here too.
+  router.get(["/", "/web"], handle((req, res) => {
     const requested = query(req, "thread");
     const thread = requested ? db().getThread(requested) : null;
-    const pane = query(req, "pane") === "approvals" ? "approvals" : requested ? "chat" : "threads";
+    // #3107 — open one approval's conversation drawer on load.
+    const conversationId = query(req, "view") === "conversation" ? query(req, "action").trim() : "";
+    const pane = query(req, "pane") === "approvals" || conversationId ? "approvals" : requested ? "chat" : "threads";
     res.render("web/app", {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
@@ -194,6 +220,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
       thread,
       missing: Boolean(requested && !thread),
       pane,
+      conversationId,
       legacyPages: LEGACY_PAGES,
       kbUrl: res.locals.kbUrl ?? "",
     });
@@ -248,6 +275,28 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.get("/web/approvals", handle((_req, res) => {
     res.render("web/approvals", { ...approvalsLocals(), oob: true });
   }));
+
+  // #3107 — the conversation drawer. A `before` page renders only its
+  // messages (and the next "Load earlier"), swapped in place of the button.
+  router.get("/web/approvals/:id/conversation", async (req, res) => {
+    const earlier = query(req, "before") !== "";
+    try {
+      const { conversation } = await readConversation(String(req.params.id), {
+        before: req.query.before,
+        limit: req.query.limit,
+      });
+      res.render("web/conversation", { ...conversationLocals(conversation), earlier });
+    } catch (err) {
+      // "Load earlier" keeps its button and reports in the toast.
+      if (earlier) return renderError(res, err);
+      // The drawer itself shows what went wrong, so it never sits on "Loading".
+      const e = err instanceof DaemonError ? err : new DaemonError("internal");
+      if (!(err instanceof DaemonError)) console.error("[web] conversation failed:", err);
+      res.status(e.status).set("X-Jarvis-Error", e.code);
+      if (e.code === "action_not_found") res.render("web/conversation", { gone: true });
+      else res.render("web/conversation", { error: humanError(e) });
+    }
+  });
 
   router.post("/web/approvals/:id", handle(async (req, res) => {
     // An empty revise note box rides along with every verb; drop it.

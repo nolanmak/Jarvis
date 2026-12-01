@@ -490,6 +490,67 @@
     });
   });
 
+  // Conversation drawer (#3107): the whole conversation behind an approval
+  // card, with the draft pinned at the bottom. A modal dialog, so Esc and
+  // the backdrop close it; focus goes back to the button that opened it.
+  var convo = document.getElementById("conversation-drawer");
+  var convoPanel = document.getElementById("conversation-panel");
+  var convoFrom = null;
+  var CONVO_LOADING = '<div class="j-convo"><header class="j-convo-head"><div class="j-convo-heading">' +
+    '<h2 id="conversation-title" class="j-convo-who">Conversation</h2></div>' +
+    '<button type="button" class="j-btn j-convo-close" data-action="close-conversation" aria-label="Close conversation">\u00d7</button>' +
+    '</header><div class="j-convo-body"><p class="j-convo-empty" role="status">Loading the conversation\u2026</p></div></div>';
+  function openConversation(id) {
+    if (!convo || !id) return;
+    convoFrom = id;
+    convoPanel.innerHTML = CONVO_LOADING;
+    if (!convo.open) convo.showModal();
+    htmx.ajax("GET", "/web/approvals/" + encodeURIComponent(id) + "/conversation", { target: "#conversation-panel", swap: "innerHTML" });
+  }
+  function closeConversation() { if (convo && convo.open) convo.close(); }
+  function conversationButton(id) {
+    var found = null;
+    document.querySelectorAll('[data-action="view-conversation"]').forEach(function (b) {
+      if (!found && b.dataset.conversationId === id) found = b;
+    });
+    return found;
+  }
+  if (convo) {
+    convo.addEventListener("click", function (e) { if (e.target === convo) closeConversation(); });
+    convo.addEventListener("close", function () {
+      convoPanel.innerHTML = "";
+      // A deep link opens the drawer once; a reload after closing does not.
+      if (/[?&]view=conversation/.test(location.search) && history.replaceState) {
+        var q = new URLSearchParams(location.search);
+        q.delete("view");
+        q.delete("action");
+        history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q.toString() : ""));
+      }
+      // The rail may have been redrawn while the drawer was open: find the
+      // button again by its action id.
+      var back = convoFrom && conversationButton(convoFrom);
+      convoFrom = null;
+      if (back) back.focus();
+    });
+    // Keep focus inside the drawer when its content is swapped in.
+    body.addEventListener("htmx:afterSettle", function (e) {
+      if (e.detail.target !== convoPanel || !convo.open) return;
+      // Open at the newest messages, where the trigger and the draft are.
+      var scroller = convoPanel.querySelector(".j-convo-body");
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+      if (convo.contains(document.activeElement)) return;
+      var close = convoPanel.querySelector(".j-convo-close");
+      if (close) close.focus();
+    });
+    // A resolve from the pending reply closes the drawer; the response has
+    // already refreshed the rail (#approvals) and posted the outcome.
+    body.addEventListener("htmx:afterRequest", function (e) {
+      var form = e.detail.elt.closest && e.detail.elt.closest(".j-convo-reply");
+      if (form && convo.contains(form) && e.detail.successful) closeConversation();
+    });
+    if (body.dataset.conversation) openConversation(body.dataset.conversation);
+  }
+
   // Thread search filters the loaded list; reapplied after each refetch.
   var search = document.getElementById("thread-search");
   function filterThreads() {
@@ -582,6 +643,8 @@
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
       case "replay-seek": return seekReplay(el);
+      case "view-conversation": return openConversation(el.dataset.conversationId);
+      case "close-conversation": return closeConversation();
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");
         el.closest("form").querySelector(".j-schedule").hidden = true;

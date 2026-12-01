@@ -11,11 +11,17 @@
 //   - between 768 and 1199 px the approvals rail is an overlay drawer: closed
 //     on load (even if it was left open at a desktop width), and when opened
 //     it covers the chat behind a backdrop instead of squeezing it.
+//   - #3107 the conversation drawer (opened by its deep link, answered by a
+//     fake daemon socket) is a full-screen sheet below 768 px and a
+//     full-height drawer at the right edge above, with no horizontal
+//     overflow and Approve on screen; Esc closes it and focus returns to the
+//     card's View conversation button.
 //
 // Usage: npm run build && node scripts/web-layout-check.js [--shots DIR] [--chrome PATH]
 // Exits 1 when any check fails.
 
 const fs = require("node:fs");
+const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
@@ -46,6 +52,7 @@ const Database = require("better-sqlite3");
 const { initDb, getDb } = require(path.join(root, "dist/db"));
 const { ReadDb } = require(path.join(root, "dist/web/readDb"));
 const { createFragmentRoutes } = require(path.join(root, "dist/web/fragments"));
+const { createReplayRoutes } = require(path.join(root, "dist/web/replay"));
 
 function seed(dbPath) {
   initDb(dbPath);
@@ -90,6 +97,52 @@ function seed(dbPath) {
     msg.run(id, "jarvis", jarvis, now + i);
   });
   w.close();
+}
+
+// #3107 — a fake daemon on the web socket that answers conversation.read,
+// so the drawer renders a realistic conversation.
+function fakeDaemon(socketPath, dbPath) {
+  const now = Date.now();
+  const msg = (id, body, fromMe, ago, trigger = false) => ({
+    message_id: id, sender: fromMe ? "owner@example.com" : "Riley <riley@example.com>", body,
+    timestamp_ms: now - ago, from_me: fromMe, is_trigger: trigger });
+  const conversation = (actionId) => ({
+    action_id: actionId, status: "pending", platform: "gmail", counterpart: "Riley <riley@example.com>",
+    subject: "Re: Renewal terms for the next contract year, with a subject long enough to wrap", compose: false,
+    has_more: true, next_before: now - 9e6, partial: true, reason: "Gmail didn't answer; showing what Jarvis has stored",
+    source: "stored", open_link: "https://mail.example.com/thread/1",
+    draft_body: "Hi Riley,\nWe can accept the price if priority support stays in the renewal.",
+    original_body: null,
+    messages: [
+      msg("m1", "Hi, checking in on the renewal. Can we talk numbers this week?", false, 8e6),
+      msg("m2", "Sure. Send over the terms and I will take a look.", true, 7e6),
+      msg("m3", "Terms attached. Details: https://example.com/a/really/long/path/that/should/wrap/instead/of/overflowing/the/drawer/at/all", false, 6e6, true),
+    ],
+  });
+  const server = net.createServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      const req = JSON.parse(buf.slice(0, nl));
+      let res = { ok: false, code: "bad_request", error: "not in the layout check" };
+      if (req.op === "conversation.read") res = { ok: true, conversation: conversation(req.action_id) };
+      if (req.op === "action.resolve" && req.verb === "approve") {
+        // Sent: the card leaves the rail on its next render.
+        const w = new Database(dbPath);
+        w.prepare("UPDATE actions SET status = 'sent' WHERE id = ?").run(req.action_id);
+        w.close();
+        res = { ok: true, outcome: { kind: "approved", summary: "Sent to riley@vendor.example" } };
+      }
+      conn.end(JSON.stringify(res) + "\n");
+    });
+    conn.on("error", () => {});
+  });
+  return new Promise((resolve) => server.listen(socketPath, () => {
+    fs.chmodSync(socketPath, 0o600);
+    resolve(server);
+  }));
 }
 
 // The harness page: one iframe of the given width, then measurements as JSON.
@@ -219,10 +272,14 @@ async function launchChrome(profile) {
 async function main() {
   const tmp = fs.mkdtempSync(path.join(os.platform() === "darwin" ? "/tmp" : os.tmpdir(), "wlc-"));
   seed(path.join(tmp, "data.db"));
+  const socketPath = path.join(tmp, "web.sock");
+  const daemon = await fakeDaemon(socketPath, path.join(tmp, "data.db"));
+  process.env.AUGMENTAGENT_WEB_SOCKET = socketPath;
   const readDb = new ReadDb(path.join(tmp, "data.db"));
   const app = express();
   app.set("view engine", "ejs");
   app.set("views", path.join(root, "views"));
+  app.use(express.urlencoded({ extended: true }));
   app.use(express.static(path.join(root, "public")));
   // Keep the SSE stream open and quiet so the page does not reload itself, and
   // end the streams between loads so they do not use up Chrome's connections.
@@ -235,6 +292,9 @@ async function main() {
   });
   app.get("/__layout", (req, res) => res.type("html").send(harness(Number(req.query.w), String(req.query.src))));
   app.use(createFragmentRoutes({ readDb: () => readDb }));
+  // The log loads each turn's replay slot; unmounted, its 404 fills the toast
+  // over the composer.
+  app.use(createReplayRoutes());
   const server = app.listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -302,9 +362,102 @@ async function main() {
       console.log(`${pass ? "ok  " : "FAIL"} 1024px drawer: ${name}`);
       failed += pass ? 0 : 1;
     }
+    // #3107 — the conversation drawer, opened by its deep link.
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await browser.goto("about:blank");
+      streams.forEach((res) => res.destroy());
+      await browser.page("Storage.clearDataForOrigin", { origin: base, storageTypes: "local_storage" });
+      await browser.page("Emulation.setDeviceMetricsOverride", { width: Math.max(width, 600), height: HEIGHT, deviceScaleFactor: 1, mobile: false });
+      const src = "/web?thread=t1&pane=approvals&action=a1&view=conversation";
+      await browser.goto(`${base}/__layout?w=${width}&src=${encodeURIComponent(src)}`);
+      const frame = `const w = document.getElementById("f").contentWindow, d = w.document, dlg = d.getElementById("conversation-drawer");`;
+      // Wait for the drawer's content (the pending reply) to load and settle.
+      await browser.evaluate(`new Promise((resolve) => { const t = setInterval(() => {
+        if (document.getElementById("result").textContent === "pending") return;
+        ${frame}
+        if (!dlg || !d.querySelector("#conversation-panel .j-convo-reply")) return;
+        clearInterval(t);
+        setTimeout(resolve, 300);
+      }, 50); })`);
+      if (shotsDir) {
+        fs.mkdirSync(shotsDir, { recursive: true });
+        const { data } = await browser.page("Page.captureScreenshot", { format: "png", clip: { x: 0, y: 0, width, height: HEIGHT, scale: 1 } });
+        fs.writeFileSync(path.resolve(shotsDir, `${width}-conversation.png`), Buffer.from(data, "base64"));
+      }
+      const raw = await browser.evaluate(`(() => { ${frame}
+        const r = dlg.getBoundingClientRect();
+        const approve = dlg.querySelector('.j-convo-reply button[value="approve"]').getBoundingClientRect();
+        const body = dlg.querySelector(".j-convo-body");
+        return JSON.stringify({ innerWidth: w.innerWidth, innerHeight: w.innerHeight, open: dlg.open,
+          left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width,
+          overflow: Math.max(dlg.scrollWidth - dlg.clientWidth, body.scrollWidth - body.clientWidth),
+          pageScroll: Math.max(d.documentElement.scrollWidth, d.body.scrollWidth),
+          approveBottom: approve.bottom, approveRight: approve.right,
+          messages: dlg.querySelectorAll(".j-msgc").length, trigger: !!dlg.querySelector(".j-msgc.is-trigger"),
+          mine: !!dlg.querySelector(".j-msgc.is-me") }); })()`);
+      // A real (trusted) Esc key, which is what closes a modal dialog.
+      for (const type of ["keyDown", "keyUp"]) {
+        await browser.page("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      }
+      const after = JSON.parse(await browser.evaluate(`new Promise((resolve) => setTimeout(() => { ${frame}
+        const btn = d.querySelector('[data-action="view-conversation"][data-conversation-id="a1"]');
+        resolve(JSON.stringify({ closed: !dlg.open, focusBack: d.activeElement === btn,
+          urlCleared: !/view=conversation/.test(w.location.search) }));
+      }, 100))`));
+      const m = { ...JSON.parse(raw), ...after };
+      const fails = [];
+      if (!m.open) fails.push("drawer did not open from the deep link");
+      if (m.pageScroll > m.innerWidth) fails.push(`page overflows: ${m.pageScroll} > ${m.innerWidth}`);
+      if (m.overflow > 0) fails.push(`drawer content overflows sideways by ${m.overflow}px`);
+      if (Math.abs(m.right - m.innerWidth) > 0.5 || m.top > 0.5 || Math.abs(m.bottom - m.innerHeight) > 0.5) fails.push("drawer is not full height at the right edge");
+      if (width < 768 && (m.left > 0.5 || Math.abs(m.width - m.innerWidth) > 0.5)) fails.push(`phone sheet is not full screen (${m.width}px)`);
+      if (width >= 768 && m.width >= m.innerWidth) fails.push("drawer covers the whole screen at a tablet/desktop width");
+      if (m.approveBottom > m.innerHeight || m.approveRight > m.innerWidth) fails.push("Approve is off screen");
+      if (m.messages !== 3 || !m.trigger || !m.mine) fails.push("messages, trigger or owner's message missing");
+      if (!m.closed) fails.push("Esc does not close the drawer");
+      if (!m.focusBack) fails.push("focus does not return to the card's button");
+      if (!m.urlCleared) fails.push("the deep link stays in the URL after closing");
+      console.log(`${fails.length ? "FAIL" : "ok  "} ${String(width).padStart(4)}px drawer width=${Math.round(m.width)}px${fails.length ? " — " + fails.join("; ") : ""}`);
+      failed += fails.length ? 1 : 0;
+    }
+    // #3107 — Approve from inside the drawer sends, closes it, and the card leaves the rail.
+    await browser.goto("about:blank");
+    streams.forEach((res) => res.destroy());
+    await browser.page("Emulation.setDeviceMetricsOverride", { width: 1440, height: HEIGHT, deviceScaleFactor: 1, mobile: false });
+    await browser.goto(`${base}/__layout?w=1440&src=${encodeURIComponent("/?thread=t1")}`);
+    const approved = await browser.evaluate(`new Promise((resolve, reject) => {
+      const fail = setTimeout(() => reject(new Error("approve flow timed out")), 8000);
+      const t = setInterval(() => {
+        if (document.getElementById("result").textContent === "pending") return;
+        clearInterval(t);
+        const w = document.getElementById("f").contentWindow, d = w.document, dlg = d.getElementById("conversation-drawer");
+        const out = [];
+        d.querySelector('[data-action="view-conversation"][data-conversation-id="a1"]').click();
+        out.push(["the card's button opens the drawer", dlg.open]);
+        const ready = setInterval(() => {
+          const approve = d.querySelector('#conversation-panel .j-convo-reply button[value="approve"]');
+          if (!approve) return;
+          clearInterval(ready);
+          approve.click();
+          const done = setInterval(() => {
+            if (dlg.open || d.querySelector(".j-outcome-approved") === null) return;
+            clearInterval(done);
+            clearTimeout(fail);
+            out.push(["Approve closes the drawer", !dlg.open]);
+            out.push(["the card leaves the rail", !d.querySelector('#approvals [data-action-id="a1"]')]);
+            out.push(["the outcome is shown", /Sent to riley/.test(d.querySelector(".j-outcome-approved").textContent)]);
+            resolve(out);
+          }, 50);
+        }, 50);
+      }, 50); })`);
+    for (const [name, pass] of approved) {
+      console.log(`${pass ? "ok  " : "FAIL"} 1440px conversation: ${name}`);
+      failed += pass ? 0 : 1;
+    }
   } finally {
     await browser.close();
     server.close();
+    daemon.close();
     readDb.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }

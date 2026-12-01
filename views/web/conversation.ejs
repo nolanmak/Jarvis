@@ -1,0 +1,39 @@
+<% if (locals.earlier) { %><%- include('conversation-messages', locals) %><% } else if (locals.error || locals.gone) { %>
+<div class="j-convo" data-conversation-state="<%= locals.gone ? 'gone' : 'error' %>">
+  <header class="j-convo-head">
+    <div class="j-convo-heading"><h2 id="conversation-title" class="j-convo-who"><%= locals.gone ? 'Already handled' : 'Conversation' %></h2></div>
+    <button type="button" class="j-btn j-convo-close" data-action="close-conversation" aria-label="Close conversation">×</button>
+  </header>
+  <div class="j-convo-body">
+    <div class="j-empty"><p class="j-empty-title"><%= locals.gone ? 'Already handled' : 'Could not load the conversation' %></p>
+      <p><%= locals.gone ? 'This reply was already sent, skipped or removed.' : locals.error %></p></div>
+  </div>
+</div>
+<% } else { const id = encodeURIComponent(c.action_id); %>
+<div class="j-convo" data-conversation-state="<%= handled ? 'handled' : 'open' %>" data-action-id="<%= c.action_id %>">
+  <header class="j-convo-head">
+    <div class="j-convo-heading">
+      <h2 id="conversation-title" class="j-convo-who"><span class="j-tag"><%= platformLabel(c.platform || undefined) %></span><span><%= c.counterpart %></span></h2>
+      <% if (subject) { %><p class="j-convo-subject"><%= subject %></p><% } %>
+    </div>
+    <% if (openLink) { %><a class="j-btn-text j-convo-open" href="<%= openLink %>" target="_blank" rel="noopener noreferrer">Open in app <%- include('icon', { name: 'external' }) %></a><% } %>
+    <button type="button" class="j-btn j-convo-close" data-action="close-conversation" aria-label="Close conversation">×</button>
+  </header>
+  <div class="j-convo-body">
+    <% if (handled) { %><p class="j-convo-banner j-convo-handled" role="status">Already handled. This reply is no longer waiting for you.</p><% } %>
+    <% if (c.partial) { %><p class="j-convo-banner" role="status"><%= c.reason || 'The app did not answer; showing what Jarvis has stored.' %></p><% } %>
+    <% if (!c.messages.length && !c.has_more) { %>
+      <p class="j-convo-empty"><%= c.compose ? 'New conversation, no earlier messages' : 'No earlier messages found.' %></p>
+    <% } else { %>
+      <ol class="j-convo-msgs" aria-label="Messages, oldest first"><%- include('conversation-messages', locals) %></ol>
+    <% } %>
+  </div>
+  <% if (!handled) { %>
+  <form class="j-card j-convo-reply<%= scheduled ? ' j-card-scheduled' : '' %>" data-action-id="<%= c.action_id %>" hx-post="/web/approvals/<%= id %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button" aria-label="Pending reply">
+    <p class="j-convo-reply-label"><%= scheduled ? 'Scheduled reply' : 'Pending reply' %></p>
+    <% if (c.draft_body) { %><div class="j-card-preview is-open"><%- renderPlainText(stripDraftAnnotations(c.draft_body)) %></div><% } %>
+<%- include('approval-verbs', { id, scheduled, schedulePresets, zoneLabel }) %>
+  </form>
+  <% } %>
+</div>
+<% } %>

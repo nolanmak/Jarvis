@@ -324,3 +324,151 @@ test("card subjects: email keeps its subject, a chat compose hides its first dra
   );
   assert.equal(cardSubject({ platform: "whatsapp", subject: "" }), null);
 });
+
+// --- #3107 conversation drawer ---
+
+function conversation(overrides = {}) {
+  return {
+    action_id: "a-old", status: "pending", platform: "gmail", counterpart: "Riley <riley@example.com>",
+    subject: "Re: Renewal terms", compose: false, has_more: false, next_before: null, partial: false, reason: null,
+    source: "mixed", open_link: null, draft_body: "Hi Riley,\nDeal <b>if</b> support stays.", original_body: null,
+    messages: [
+      { message_id: "m0", sender: "Riley <riley@example.com>", body: "Can we talk renewal?", timestamp_ms: MON_9AM - 3_600_000, from_me: false, is_trigger: false },
+      { message_id: "m0b", sender: "owner@example.com", body: "Sure, send terms.", timestamp_ms: MON_9AM - 1_800_000, from_me: true, is_trigger: false },
+      { message_id: "m1", sender: "Riley <riley@example.com>", body: "Terms: <script>x</script>\nprice up 5%", timestamp_ms: MON_9AM, from_me: false, is_trigger: true },
+    ],
+    ...overrides,
+  };
+}
+
+test("every pending and scheduled card has a View conversation button", async (t) => {
+  const call = await startApp(t);
+  const html = (await call("GET", "/web/approvals")).html;
+  for (const id of ["a-old", "a-new", "s-soon", "s-late"]) {
+    assert.match(cardOf(html, id), new RegExp(`<button type="button"[^>]*data-action="view-conversation" data-conversation-id="${id}"[^>]*aria-haspopup="dialog"[^>]*aria-label="View conversation with [^"]+"`), id);
+  }
+});
+
+test("the drawer renders the conversation oldest first with the owner's side, the trigger and the pending reply", async (t) => {
+  const requests = await fakeDaemon(t, () => ({ ok: true, conversation: conversation() }));
+  const call = await startApp(t);
+  const res = await call("GET", "/web/approvals/a-old/conversation");
+  assert.equal(res.status, 200);
+  const html = res.html;
+  assert.deepEqual(requests.map(({ v, ...r }) => r), [{ op: "conversation.read", action_id: "a-old" }]);
+  // Header: platform tag, counterpart, subject; a close button with a label.
+  assert.match(html, /<h2 id="conversation-title"[^>]*><span class="j-tag">Gmail<\/span><span>Riley &lt;riley@example\.com&gt;<\/span>/);
+  assert.match(html, /class="j-convo-subject">Re: Renewal terms</);
+  assert.match(html, /data-action="close-conversation" aria-label="Close conversation"/);
+  // Oldest first, as the daemon sends them.
+  assert.ok(html.indexOf('data-message-id="m0"') < html.indexOf('data-message-id="m0b"'));
+  assert.ok(html.indexOf('data-message-id="m0b"') < html.indexOf('data-message-id="m1"'));
+  // The owner's message is marked and labelled "You"; the trigger is highlighted.
+  assert.match(html, /<li class="j-msgc is-me" data-message-id="m0b">\s*<div class="j-msgc-meta"><span class="j-msgc-sender">You<\/span>/);
+  assert.match(html, /<li class="j-msgc is-trigger" data-message-id="m1" aria-current="true">[\s\S]*?Replying to this/);
+  // Bodies are escaped plain text, never HTML.
+  assert.ok(html.includes("Terms: &lt;script&gt;x&lt;/script&gt;<br>price up 5%"));
+  assert.ok(!html.includes("<script>x"));
+  // Times are in the owner's zone, like the rest of the dashboard.
+  assert.match(html, /<time class="j-convo-time" datetime="2030-01-07T14:00:00\.000Z">Mon Jan 7, 9:00 AM EST<\/time>/);
+  // No paging, no banner, no link when the daemon sends none.
+  assert.ok(!html.includes("Load earlier") && !html.includes("j-convo-banner") && !html.includes("Open in app"));
+  // The draft is pinned as Pending reply and posts to the card's resolve route.
+  const form = html.slice(html.indexOf('<form class="j-card j-convo-reply"'));
+  assert.match(form, /hx-post="\/web\/approvals\/a-old" hx-target="#approvals" hx-swap="outerHTML"/);
+  assert.match(form, /Pending reply/);
+  assert.ok(form.includes("Hi Riley,<br>Deal &lt;b&gt;if&lt;/b&gt; support stays."));
+  for (const verb of ["approve", "skip", "revise", "schedule"]) assert.match(form, new RegExp(`name="verb" value="${verb}"`), verb);
+  assert.match(form, /data-action="revise"/);
+  assert.match(form, /data-action="schedule"/);
+  assert.match(form, /name="when" value="in1h"/);
+});
+
+test("the drawer pages earlier messages, flags a partial read, and links out safely", async (t) => {
+  let reply = conversation({
+    has_more: true, next_before: MON_9AM - 3_600_000, partial: true,
+    reason: "Instagram didn't answer; showing what Jarvis has stored", open_link: "https://mail.example.com/t/1",
+  });
+  const requests = await fakeDaemon(t, () => ({ ok: true, conversation: reply }));
+  const call = await startApp(t);
+  const html = (await call("GET", "/web/approvals/a-old/conversation")).html;
+  const more = html.slice(html.indexOf('class="j-convo-more"'));
+  assert.match(more, new RegExp(`hx-get="/web/approvals/a-old/conversation\\?before=${MON_9AM - 3_600_000}" hx-target="closest li" hx-swap="outerHTML"`));
+  assert.ok(html.indexOf("j-convo-more") < html.indexOf('data-message-id="m0"'), "Load earlier sits above the oldest message");
+  assert.match(html, /class="j-convo-banner" role="status">Instagram didn&#39;t answer; showing what Jarvis has stored</);
+  assert.match(html, /<a class="j-btn-text j-convo-open" href="https:\/\/mail\.example\.com\/t\/1" target="_blank" rel="noopener noreferrer">Open in app/);
+
+  // The earlier page renders only its messages, ready to replace the button.
+  reply = conversation({
+    has_more: false,
+    messages: [{ message_id: "m-old", sender: "Riley", body: "First note", timestamp_ms: MON_9AM - 7_200_000, from_me: false, is_trigger: false }],
+  });
+  const page = await call("GET", `/web/approvals/a-old/conversation?before=${MON_9AM - 3_600_000}&limit=20`);
+  assert.equal(page.status, 200);
+  assert.match(page.html.trim(), /^<li class="j-msgc" data-message-id="m-old">/);
+  assert.ok(!page.html.includes("j-convo-head") && !page.html.includes("<form"), "no drawer chrome in a page");
+  assert.deepEqual(requests.at(-1), { v: 1, op: "conversation.read", action_id: "a-old", before: MON_9AM - 3_600_000, limit: 20 });
+
+  reply = conversation({ open_link: "javascript:alert(1)" });
+  assert.ok(!(await call("GET", "/web/approvals/a-old/conversation")).html.includes("javascript:"), "unsafe links are dropped");
+});
+
+test("a compose draft with no thread says it starts a new conversation", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, conversation: conversation({ compose: true, messages: [], source: "none", platform: "imessage", subject: "Hey, are you around Friday?" }) }));
+  const call = await startApp(t);
+  const html = (await call("GET", "/web/approvals/a-old/conversation")).html;
+  assert.match(html, /class="j-convo-empty">New conversation, no earlier messages</);
+  assert.ok(!html.includes("j-convo-msgs"));
+  assert.ok(!html.includes("j-convo-subject"), "a compose card's first draft is not shown as its subject");
+  assert.match(html, /<span class="j-tag">iMessage<\/span>/);
+  assert.match(html, /Pending reply/);
+});
+
+test("a resolved action shows the conversation read-only; an unknown one shows Already handled", async (t) => {
+  let reply = { ok: true, conversation: conversation({ status: "sent" }) };
+  await fakeDaemon(t, () => reply);
+  const call = await startApp(t);
+  const handled = (await call("GET", "/web/approvals/a-old/conversation")).html;
+  assert.match(handled, /data-conversation-state="handled"/);
+  assert.match(handled, /Already handled/);
+  assert.match(handled, /data-message-id="m1"/);
+  assert.ok(!handled.includes("<form") && !handled.includes('name="verb"'), "no action buttons");
+
+  reply = { ok: false, code: "action_not_found", error: "no such action" };
+  const gone = await call("GET", "/web/approvals/stale/conversation");
+  assert.equal(gone.status, 404);
+  assert.equal(gone.headers.get("x-jarvis-error"), "action_not_found");
+  assert.equal(gone.headers.get("hx-retarget"), null, "renders in the drawer, not the toast");
+  assert.match(gone.html, /data-conversation-state="gone"/);
+  assert.match(gone.html, /Already handled/);
+  assert.match(gone.html, /data-action="close-conversation"/);
+
+  // Other failures say so in the drawer instead of loading forever.
+  reply = { ok: false, code: "internal", error: "boom" };
+  const failed = await call("GET", "/web/approvals/a-old/conversation");
+  assert.equal(failed.status, 500);
+  assert.match(failed.html, /data-conversation-state="error"/);
+  assert.match(failed.html, /Something went wrong/);
+});
+
+test("a scheduled send's drawer offers the scheduled verbs", async (t) => {
+  await fakeDaemon(t, () => ({ ok: true, conversation: conversation({ action_id: "s-soon", status: "scheduled" }) }));
+  const call = await startApp(t);
+  const form = (await call("GET", "/web/approvals/s-soon/conversation")).html;
+  assert.match(form, /Scheduled reply/);
+  for (const verb of ["send_now", "back_to_queue", "cancel_schedule"]) assert.match(form, new RegExp(`name="verb" value="${verb}"`), verb);
+  assert.ok(!form.includes('value="approve"'));
+});
+
+test("the deep link opens the drawer for its action on load, at / and /web", async (t) => {
+  const call = await startApp(t);
+  for (const base of ["/", "/web"]) {
+    const html = (await call("GET", `${base}?pane=approvals&action=a-old&view=conversation`)).html;
+    assert.match(html, /<body [^>]*data-pane="approvals"[^>]*data-conversation="a-old"/, base);
+    assert.match(html, /<dialog id="conversation-drawer" class="j-dialog j-convo-drawer" aria-labelledby="conversation-title">/);
+  }
+  const quoted = (await call("GET", `/web?action=${encodeURIComponent('x"><b>')}&view=conversation`)).html;
+  assert.match(quoted, /data-conversation="x&#34;&gt;&lt;b&gt;"/, "the id is escaped");
+  const plain = (await call("GET", "/web?pane=approvals&action=a-old")).html;
+  assert.match(plain, /data-conversation=""/, "no view=conversation, no drawer");
+});

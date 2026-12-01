@@ -20,7 +20,7 @@
   <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
   <script src="/web.js" defer></script>
 </head>
-<body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
+<body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>" data-conversation="<%= locals.conversationId || '' %>">
   <div id="sse-bus" hidden hx-trigger="sse:changed"></div>
   <div class="j-app">
     <aside class="j-pane j-sidebar" data-pane-name="threads" aria-label="Threads">
@@ -102,6 +102,10 @@
              hx-get="/web/palette" hx-trigger="input changed delay:80ms, jarvis:open" hx-target="#palette-results">
     </div>
     <div id="palette-results" class="j-palette-results"></div>
+  </dialog>
+
+  <dialog id="conversation-drawer" class="j-dialog j-convo-drawer" aria-labelledby="conversation-title">
+    <div id="conversation-panel" class="j-convo-panel"></div>
   </dialog>
 
   <% if (thread) { %>

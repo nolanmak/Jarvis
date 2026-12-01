@@ -480,3 +480,21 @@ test("watcher stays quiet across unrelated commits while a turn runs", async (t)
   watcher.tick();
   assert.deepEqual(seen, ["t1", "threads_changed", "t1"], "the real update still fires");
 });
+
+// #3107 — the conversation behind an approval card, as JSON.
+test("GET /api/web/approvals/:id/conversation proxies conversation.read with validated paging", async (t) => {
+  const conversation = { action_id: "a1", status: "pending", compose: false, messages: [], has_more: false };
+  const daemon = await fakeDaemon(t, (req) =>
+    req.action_id === "gone" ? { ok: false, code: "action_not_found", error: "no such action" } : { ok: true, conversation });
+  const { call } = await startApp(t);
+  const ok = await call("GET", "/api/web/approvals/a1/conversation?before=1700&limit=500");
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body, { conversation });
+  const { v, ...req } = daemon.requests[0];
+  assert.deepEqual(req, { op: "conversation.read", action_id: "a1", before: 1700, limit: 100 }, "limit is capped");
+  assert.equal((await call("GET", "/api/web/approvals/a1/conversation?before=soon")).status, 400);
+  assert.equal(daemon.requests.length, 1, "bad paging never reaches the daemon");
+  const gone = await call("GET", "/api/web/approvals/gone/conversation");
+  assert.equal(gone.status, 404);
+  assert.equal(gone.body.code, "action_not_found");
+});

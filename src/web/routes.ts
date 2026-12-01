@@ -141,6 +141,22 @@ export function resolveApproval(actionId: string, body: unknown): Promise<daemon
   return daemon.actionResolve(note === undefined ? { action_id: actionId, verb } : { action_id: actionId, verb, note });
 }
 
+/** Most messages one conversation page may ask for. */
+export const MAX_CONVERSATION_LIMIT = 100;
+
+/** One page of the conversation an approval answers (#3107). */
+export function readConversation(
+  actionId: string,
+  query: { before?: unknown; limit?: unknown },
+): Promise<daemon.ConversationResult> {
+  const before = optionalPositiveInt(query.before, "before");
+  const limit = optionalPositiveInt(query.limit, "limit");
+  const args: { action_id: string; before?: number; limit?: number } = { action_id: actionId };
+  if (before !== undefined) args.before = before;
+  if (limit !== undefined) args.limit = Math.min(limit, MAX_CONVERSATION_LIMIT);
+  return daemon.conversationRead(args);
+}
+
 // --- shared context ---
 
 let defaultReadDb: ReadDb | null = null;
@@ -227,6 +243,10 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
+  router.get(
+    "/api/web/approvals/:id/conversation",
+    json(200, (req) => readConversation(id(req), req.query as { before?: unknown; limit?: unknown })),
+  );
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
   router.get("/api/web/events", (req, res) => {
     try {
