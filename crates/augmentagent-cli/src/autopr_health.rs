@@ -1504,6 +1504,18 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
 /// Entry point for the `autopr-health` subcommand. Exit code 0 when healthy
 /// or only warnings, 1 when anything is an alert, so a timer/CI can gate on it.
 pub async fn run(repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i32> {
+    run_for_role(crate::autopr_host_role::current(), repo_root, notify, json).await
+}
+
+/// #3037 — on a daemon-only host the worker (and everything this checks
+/// about it) lives on another machine: say so, report nothing, exit 0. An
+/// invalid role refuses with `autopr-host-role-invalid`.
+async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i32> {
+    if role? == crate::autopr_host_role::HostRole::DaemonOnly {
+        const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
+        if json { println!("[]"); eprintln!("{REMOTE}"); } else { println!("{REMOTE}"); }
+        return Ok(0);
+    }
     // Cleanup is best effort and uses the same exclusion as builds. Busy
     // storage remains visible in the findings and is retried next health tick.
     let thresholds = Thresholds { free_gb_floor: crate::build_storage::admission_floor_gb(), ..Default::default() };
@@ -1568,6 +1580,18 @@ async fn notify_owner_of(text: &str) {
 mod tests {
     // (tests continue below; the #1030 case is appended at the end)
     use super::*;
+    #[tokio::test]
+    async fn daemon_only_role_reports_no_findings() {
+        use crate::autopr_host_role::HostRole;
+        // A repo root with nothing in it: any real check would alert.
+        let root = tempfile::tempdir().unwrap();
+        for json in [false, true] {
+            assert_eq!(run_for_role(Ok(HostRole::DaemonOnly), root.path(), false, json).await.unwrap(), 0);
+        }
+        let error = run_for_role(Err(anyhow::anyhow!("autopr-host-role-invalid: fixture")), root.path(), false, false)
+            .await.expect_err("an invalid role refuses");
+        assert!(format!("{error:#}").contains("autopr-host-role-invalid"));
+    }
     #[test]
     fn workflow_metrics_read_worker_store_and_cap_without_creating_a_fallback_store() {
         use crate::autoship_workflow::{Binding,Stage,WorkflowStore};

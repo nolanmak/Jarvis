@@ -17,13 +17,9 @@
 //! ids all fail to resolve — or that cites nothing — reports
 //! `as_of = None` (unknown), never "current".
 //!
-//! Vocabulary is borrowed from Google's OKF v0.2 — field *names* only, no
-//! spec conformance, and `sources:` is never reshaped into OKF's
-//! mappings-with-resource form (that shape would empty the citation
-//! allowlist in `migrate::validate_citations`). All OKF fields are
-//! read-side: the owner (or a later tool) may hand-mark pages with
-//! `status:` / `stale_after:` / `verified:`, and this module honors them:
-//!
+//! Uses OKF lifecycle and verification metadata. The cited-message reader
+//! accepts both legacy scalar IDs and OKF source records carrying a Jarvis
+//! message identifier, so existing pages keep their provenance.
 //! - `status: draft | stable | deprecated` — absent means stable.
 //! - `stale_after: YYYY-MM-DD` — an explicit expiry; lint flags pages past it.
 //! - `verified: [{ by, at }]` — a manual "still true as of `at`" attestation;
@@ -150,16 +146,35 @@ fn parse_status(fm: &str) -> PageStatus {
     }
 }
 
-/// Newest `verified[].at` date, if any parse.
+/// Newest current verification. A substantive edit invalidates earlier
+/// verification for freshness, but keeps the old event in page history.
 fn latest_verified_at(fm: &str) -> Option<Date> {
     let value: Value = serde_yaml_ng::from_str(fm).ok()?;
-    let seq = value.as_mapping()?.get(Value::String("verified".into()))?.as_sequence()?;
-    seq.iter()
-        .filter_map(|entry| {
-            let at = entry.as_mapping()?.get(Value::String("at".into()))?;
-            parse_iso_date(&yaml_scalar_to_string(at)?)
+    let generated = value.get("generated").and_then(|event| event.get("at"));
+    let edited_at = generated
+        .and_then(Value::as_str)
+        .and_then(event_timestamp);
+    if generated.is_some() && edited_at.is_none() {
+        return None;
+    }
+    let verified = value.get("verified")?;
+    let events = verified.as_sequence().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(verified));
+    let newest = events.iter()
+        .filter(|event| event.get("by").and_then(Value::as_str).is_some_and(|by| !by.is_empty()))
+        .filter_map(|event| event_timestamp(event.get("at")?.as_str()?))
+        .filter(|at| edited_at.is_none_or(|edited_at| *at >= edited_at))
+        .max()?;
+    parse_iso_date(&newest.to_rfc3339())
+}
+
+fn event_timestamp(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|at| at.to_utc())
+        .ok()
+        .or_else(|| {
+            let day = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
+            Some(day.and_hms_opt(0, 0, 0)?.and_utc())
         })
-        .max()
 }
 
 fn frontmatter_str(fm: &str, key: &str) -> Option<String> {
@@ -217,6 +232,19 @@ mod tests {
 
     // 2026-04-18 21:55:30 UTC — the issue's verified join example.
     const APR_18_MS: i64 = 1776549330000;
+
+    #[test]
+    fn substantive_edit_invalidates_earlier_verification_even_on_the_same_day() {
+        let page = r#"---
+type: Person
+generated: { by: jarvis/test, at: "2026-10-01T18:00:00Z" }
+verified: { by: "human:reviewer", at: "2026-10-01T17:59:59Z" }
+---
+"#;
+        assert_eq!(compute(page, &|_| None).as_of, None);
+        let current = page.replace("17:59:59Z", "18:00:00Z");
+        assert_eq!(compute(&current, &|_| None).as_of, Some(d(2026, 10, 1)));
+    }
 
     #[test]
     fn fact_age_is_max_first_seen_across_sources() {

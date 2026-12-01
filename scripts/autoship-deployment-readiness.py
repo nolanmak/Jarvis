@@ -196,7 +196,14 @@ def inspect_once(binary, selection, receipts, pid_for):
     except Exception:report['status']='deployment-inspection-unavailable'
     return report
 
-def inspect(binary, selection, receipts, pid_for=service_pid):
+HOST_ROLES=('combined','daemon-only','worker-only')
+
+def inspect(binary, selection, receipts, pid_for=service_pid, host_role='combined'):
+    if host_role=='daemon-only':
+        # #3037 — the worker runs on another host: no local pair to compare,
+        # so take no snapshots and never expect a local worker to be active.
+        return {'status':'worker-remote','matches':False,'live_verified':False,'services':{},
+                'worker_running':False,'expected_active':False}
     report = inspect_once(binary, selection, receipts, pid_for)
     if report['status'] == 'effective-configuration-mismatch':
         daemon = report['services']['daemon']['provider_executable_sha256']
@@ -271,6 +278,7 @@ def main():
     parser.add_argument('--activation-needed',action='store_true')
     parser.add_argument('--workflow-store',action='store_true')
     parser.add_argument('--dry-run',action='store_true');parser.add_argument('--external',action='store_true')
+    parser.add_argument('--host-role',choices=HOST_ROLES,default='combined')
     args=parser.parse_args()
     if args.workflow_store:
         try:print(json.dumps(workflow_store_configuration(args.receipts),sort_keys=True));return 0
@@ -284,7 +292,7 @@ def main():
         except Exception:
             print('effective-configuration-record-failed');return 1
         return 0
-    print(json.dumps(inspect(args.binary,args.selection,args.receipts),sort_keys=True))
+    print(json.dumps(inspect(args.binary,args.selection,args.receipts,host_role=args.host_role),sort_keys=True))
     return 0
 
 if __name__=='__main__':raise SystemExit(main())
