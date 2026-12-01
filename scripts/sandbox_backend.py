@@ -15,16 +15,24 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 
 MODES = ('build', 'native', 'compute')
 QEMU = 1
 GVISOR = 2
 BOOT_DEADLINE = 30
+# D3: the root launcher accepts bundles only under the caller's own sandbox dir,
+# and reads its settings (including the B2 sandbox uid) from a root-owned file.
+SANDBOX_REL = '.local/state/augmentagent/sandbox'
+LAUNCHER_CONFIG = '/etc/jarvis-runsc/config.json'
+CONFIG_OWNER = 0
+WRAPPER = Path(__file__).with_name('gvisor-wrapper.py')
 
 
 class Unavailable(ValueError):
@@ -69,7 +77,38 @@ class Launch:
     spec: Spec
     argv: list
     environment: dict
-    image: Path
+    image: Path = None
+    sandbox_dir: Path = None
+
+
+def sandbox_root():
+    """The caller's ~/.local/state/augmentagent/sandbox, from passwd as the launcher sees it."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / SANDBOX_REL
+
+
+def sandbox_uid():
+    """The B2 uid sandbox root maps to on the host, from the launcher's root-owned config."""
+    try:
+        descriptor = os.open(LAUNCHER_CONFIG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != CONFIG_OWNER or info.st_mode & 0o022:
+                raise Unavailable('sandbox launcher config is not trusted')
+            value = json.loads(stream.read(1 << 20)).get('sandbox_uid')
+    except (OSError, ValueError, AttributeError):
+        raise Unavailable('sandbox launcher config is unavailable') from None
+    if type(value) is not int or value <= 0 or value == os.getuid():
+        raise Unavailable('sandbox launcher config is unavailable')
+    return value
+
+
+def trusted_owners(config):
+    """Who may own a file the guest leaves for the host: None keeps v1's owner-only rule.
+
+    Under gVisor (v2) sandbox root writes as the B2 sandbox uid (B11)."""
+    if version(config) != GVISOR:
+        return None
+    return frozenset((os.getuid(), sandbox_uid()))
 
 
 def version(config):
@@ -112,8 +151,95 @@ def prepare(spec):
     raise Unavailable('build-config-version-unsupported')
 
 
+def new_private_dir(mode):
+    """A fresh 0700 dir under the caller's sandbox dir, the only place the launcher accepts (D3)."""
+    root = sandbox_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise Unavailable('sandbox directory is not private')
+    if info.st_mode & 0o077:
+        # Made earlier under a looser umask; it's ours, so tighten it rather than refuse.
+        os.chmod(root, 0o700)
+    return Path(tempfile.mkdtemp(prefix=mode + '-', dir=root))
+
+
 def prepare_gvisor(spec):
-    raise Unavailable('the gVisor launch path is not available yet')
+    """Write the bundle into the caller's private dir, which must sit under its sandbox dir (D3).
+
+    The caller picks the dir so it knows up front where `sandbox-id` and `sandbox-proof` land.
+    """
+    if spec.build_cache is not None:
+        raise Unavailable('gVisor builds take a cache directory, not an image')
+    directory = Path(spec.private_dir)
+    info = directory.lstat()
+    if (directory.parent != sandbox_root() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise Unavailable('sandbox private dir must be a 0700 dir under the caller sandbox dir')
+    config_path, _rootfs = oci_bundle(spec.entries, spec.mounts, spec.mode,
+                                      private_dir=directory, memory_mb=spec.memory_mb)
+    writable = [str(source) for _destination, source, readonly in spec.mounts if not readonly]
+    # The wrapper drives the launcher; no runsc argv or flag is built here.
+    argv = ['/usr/bin/python3', '-I', str(WRAPPER), str(directory), str(config_path.parent), *writable]
+    return Launch(spec=spec, argv=argv, environment=dict(spec.environment), sandbox_dir=directory)
+
+
+def _wrapper():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('jarvis_gvisor_wrapper', WRAPPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def recover(launch):
+    """Kill path: SUP's killpg reached the wrapper before it could delete (D7, B3).
+
+    Do what the wrapper would have done, by the id it recorded: launcher `delete`, then
+    check the launcher state is gone and clear setuid/setgid bits in the writable mounts.
+    Only then write the proof. Without an id, or on any failure, cleanup stays unverified.
+    """
+    if launch.sandbox_dir is None or cleanup_proven(launch):
+        return
+    wrapper = _wrapper()
+    try:
+        descriptor = os.open(launch.sandbox_dir / 'sandbox-id', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            raw = stream.read(18)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return
+        sandbox_id = raw.decode('ascii')
+    except (OSError, UnicodeDecodeError):
+        return
+    if not re.fullmatch(r'[0-9a-f]{16}\n', sandbox_id):
+        return
+    sandbox_id = sandbox_id.strip()
+    if wrapper.quiet(wrapper.launcher('delete', sandbox_id)) != 0:
+        return
+    if os.path.lexists(os.path.join(wrapper.STATE_BASE, str(os.getuid()), sandbox_id)):
+        return
+    writable = [str(source) for _destination, source, readonly in launch.spec.mounts if not readonly]
+    try:
+        if not wrapper.strip_privilege_bits(writable):
+            return
+        wrapper.private_write(launch.sandbox_dir / 'sandbox-proof', b'sandbox-deleted\n')
+    except OSError:
+        return
+
+
+def cleanup_proven(launch):
+    """v2 also needs the wrapper's exact sandbox-proof; v1 has none."""
+    if launch.sandbox_dir is None:
+        return True
+    try:
+        descriptor = os.open(launch.sandbox_dir / 'sandbox-proof', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                    and not info.st_mode & 0o077 and stream.read(65) == b'sandbox-deleted\n')
+    except OSError:
+        return False
 
 
 def prepare_qemu(spec):
