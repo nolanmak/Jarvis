@@ -545,7 +545,10 @@ fn sandbox_root()->Result<PathBuf> {
     let status=unsafe{libc::getpwuid_r(libc::getuid(),&mut entry,buffer.as_mut_ptr(),buffer.len(),&mut found)};
     ensure!(status==0 && !found.is_null() && !entry.pw_dir.is_null(),"service user passwd entry unavailable");
     let home=unsafe{std::ffi::CStr::from_ptr(entry.pw_dir)};
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())).join(".local/state/augmentagent/sandbox"))
+    // The launcher ignores XDG_STATE_HOME: the state dir is always under the passwd home.
+    let state=crate::state_dir::resolve(None,Some(std::ffi::OsStr::from_bytes(home.to_bytes()).to_owned()))
+        .context("service user state dir unavailable")?;
+    Ok(state.join("sandbox"))
 }
 
 /// A v2 (gVisor) runtime config gets a fresh 0700 sandbox dir that the controller
