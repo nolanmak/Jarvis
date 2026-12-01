@@ -10,6 +10,21 @@ use std::path::Path;
 use augmentagent_store::Email;
 
 use crate::layout::WikiLayout;
+use crate::touch::{emit, TouchEvent, TouchKind, TouchSink};
+
+/// Read one page's text and report a `read` touch for its wiki-relative
+/// `relative` path (#3094). Only a successful read is reported, and the sink
+/// can never turn a successful read into a failure.
+pub fn read_page(
+    path: &Path,
+    relative: &str,
+    actor: &str,
+    touch: TouchSink,
+) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    emit(touch, TouchEvent::new(relative, TouchKind::Read, actor));
+    Ok(text)
+}
 
 /// Opening line of [`WikiReader::draft_hint`]. A constant so an outbound
 /// guard can recognise an echo of the hint in a generated body without a

@@ -21,6 +21,7 @@ use crate::crm_contacts::{
     set_tags_user, Audience, CrmError, SearchQuery, STRONG_STRENGTH, TAG_VOCABULARY,
 };
 use crate::roles::ROLE_VOCABULARY;
+use crate::touch::{emit, TouchEvent, TouchKind, SEARCH_HIT_TOUCH_CAP};
 
 const FRAME_LIMIT: u64 = 1 << 20;
 const DEFAULT_LIMIT: usize = 25;
@@ -87,7 +88,11 @@ pub struct CrmServer {
     wiki_root: PathBuf,
     audience: Audience,
     today: Option<NaiveDate>,
+    touch: Option<Box<dyn Fn(TouchEvent) + Send + Sync>>,
 }
+
+/// Actor code for touches made through this server (#3094).
+pub const CRM_TOUCH_ACTOR: &str = "crm_mcp";
 
 impl CrmServer {
     pub fn new(wiki_root: PathBuf, audience: Audience) -> Self {
@@ -95,6 +100,20 @@ impl CrmServer {
             wiki_root,
             audience,
             today: None,
+            touch: None,
+        }
+    }
+
+    /// Report page reads, writes and search hits to `sink` (#3094).
+    pub fn with_touch_sink(mut self, sink: impl Fn(TouchEvent) + Send + Sync + 'static) -> Self {
+        self.touch = Some(Box::new(sink));
+        self
+    }
+
+    fn touched(&self, slug: &str, kind: TouchKind) {
+        if let Some(sink) = &self.touch {
+            let path = format!("people/{slug}.md");
+            emit(sink.as_ref(), TouchEvent::new(path, kind, CRM_TOUCH_ACTOR));
         }
     }
 
@@ -167,6 +186,9 @@ impl CrmServer {
                     .take(limit)
                     .map(|c| c.summary(self.audience, today))
                     .collect();
+                for c in hits.iter().take(limit.min(SEARCH_HIT_TOUCH_CAP)) {
+                    self.touched(&c.slug, TouchKind::SearchHit);
+                }
                 Ok(json!({"total": hits.len(), "results": rows}))
             }
             "get_person" => {
@@ -174,6 +196,7 @@ impl CrmServer {
                 let path = crm_contacts::page_path(&dir, &slug).map_err(err)?;
                 let src = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let c = parse_contact(&path, &src).ok_or_else(|| err(CrmError::NotFound(slug)))?;
+                self.touched(&c.slug, TouchKind::Read);
                 let mut v = serde_json::to_value(c.view(self.audience, today))
                     .map_err(|e| e.to_string())?;
                 v["page"] = json!(c.body_excerpt());
@@ -234,6 +257,7 @@ impl CrmServer {
     fn written(&self, path: &std::path::Path, today: NaiveDate) -> Result<Value, String> {
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let c = parse_contact(path, &src).ok_or("page is no longer a person page")?;
+        self.touched(&c.slug, TouchKind::Write);
         Ok(json!({"ok": true, "person": c.summary(self.audience, today)}))
     }
 

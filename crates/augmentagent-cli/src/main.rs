@@ -3437,7 +3437,17 @@ async fn main() -> Result<()> {
         } else {
             augmentagent_wiki::crm_contacts::Audience::Shared
         };
-        return Ok(augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience).serve()?);
+        let mut server = augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience);
+        // #3094 — record page touches only when a database is named and
+        // already exists; the default `crm mcp` stays database-free.
+        let db = cli
+            .db
+            .clone()
+            .or_else(|| std::env::var_os("AUGMENTAGENT_DB").map(PathBuf::from));
+        if let Some(store) = db.filter(|p| p.is_file()).and_then(|p| Store::open(p).ok()) {
+            server = server.with_touch_sink(move |e| augmentagent_wiki::touch::record(&store, e));
+        }
+        return Ok(server.serve()?);
     }
     if let Cmd::PhoneTool = cli.cmd {
         return Ok(augmentagent_phone::mcp::serve()?);
@@ -3704,6 +3714,13 @@ async fn main() -> Result<()> {
         let store = Arc::clone(&store);
         augmentagent_channel_core::ingest::set_first_seen_resolver(Arc::new(move |id: &str| {
             store.evidence_first_seen_at(id).ok().flatten()
+        }));
+    }
+    // Brain view (#3094): ingest passes report the pages they wrote.
+    {
+        let store = Arc::clone(&store);
+        augmentagent_channel_core::ingest::set_touch_sink(Arc::new(move |event| {
+            augmentagent_wiki::touch::record(&store, event)
         }));
     }
 
