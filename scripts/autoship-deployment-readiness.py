@@ -198,12 +198,44 @@ def inspect_once(binary, selection, receipts, pid_for):
 
 HOST_ROLES=('combined','daemon-only','worker-only')
 
+def inspect_worker_only(selection, receipts, pid_for):
+    """#3038 — a worker host has no local daemon; it proves only its own worker.
+
+    The worker must run a pinned build, so the repository binary is never read.
+    A daemon on this host means the role file is wrong, so it refuses.
+    """
+    report={'status':'deployment-unverified','matches':False,'live_verified':False,'services':{'daemon':{'status':'remote'}},
+            'worker_running':False,'expected_active':True,'host_role':'worker-only'}
+    try:
+        if pid_for('daemon')>0:report['status']='daemon-present-on-worker-host';return report
+        pid=pid_for('worker');report['worker_running']=pid>0
+        try:policy,selection_sha,policy_sha,declaration=selected(selection)
+        except FileNotFoundError:report['status']='selection-missing';return report
+        except Exception:report['status']='selection-invalid';return report
+        report['selected_policy_sha256']=policy_sha
+        try:pinned=json.loads(private(receipts/'worker.json')).get('config',{}).get('AUGMENTAGENT_AUTOSHIP_PINNED_BINARY')
+        except Exception:pinned=True  # unreadable receipts are named by snapshot() below
+        if not pinned:
+            report['services']['worker']={'status':'worker-only-requires-pin','pid':pid}
+            report['status']='worker-only-requires-pin';return report
+        worker=snapshot('worker',pid,None,None,policy,policy_sha,declaration,receipts)
+        report['services']['worker']=worker
+        if pid_for('worker')!=pid or (pid>0 and birth(pid)!=worker.get('birth',birth(pid))):report['status']='process-changed';return report
+        if pid_for('daemon')>0:report['status']='daemon-present-on-worker-host';return report
+        if selected(selection)[:3]!=(policy,selection_sha,policy_sha):report['status']='selection-changed';return report
+        if worker['status']!='configuration-observed':report['status']=worker['status'];return report
+        report['expected_executable_sha256']=worker['executable_sha256']
+        report['matches']=True;report['status']='configuration-matched'
+    except Exception:report['status']='deployment-inspection-unavailable'
+    return report
+
 def inspect(binary, selection, receipts, pid_for=service_pid, host_role='combined'):
     if host_role=='daemon-only':
         # #3037 — the worker runs on another host: no local pair to compare,
         # so take no snapshots and never expect a local worker to be active.
         return {'status':'worker-remote','matches':False,'live_verified':False,'services':{},
                 'worker_running':False,'expected_active':False}
+    if host_role=='worker-only':return inspect_worker_only(selection, receipts, pid_for)
     report = inspect_once(binary, selection, receipts, pid_for)
     if report['status'] == 'effective-configuration-mismatch':
         daemon = report['services']['daemon']['provider_executable_sha256']
@@ -278,6 +310,7 @@ def main():
     parser.add_argument('--activation-needed',action='store_true')
     parser.add_argument('--workflow-store',action='store_true')
     parser.add_argument('--dry-run',action='store_true');parser.add_argument('--external',action='store_true')
+    # #3038 — worker-only ignores --binary.
     parser.add_argument('--host-role',choices=HOST_ROLES,default='combined')
     args=parser.parse_args()
     if args.workflow_store:
