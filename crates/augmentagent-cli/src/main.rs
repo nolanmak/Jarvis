@@ -18614,6 +18614,7 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
         serde_json::json!({
             "conversations_with_new": stats.conversations_with_new,
             "emails_inserted": stats.emails_inserted,
+            "messages_reclassified": stats.messages_reclassified,
             "first_run_conversations": deltas.iter().filter(|d| d.first_run).count(),
         })
     );
@@ -18623,7 +18624,24 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
 /// #888 — one attachment for the ask agent, into this session's (verified) dir.
 async fn run_imessage_fetch_attachment(s3_uri: &str) -> Result<()> {
     use augmentagent_channel_journal::s3;
-    run_fetch_attachment(s3::AttachmentSource::from_env()?, s3_uri).await
+    let source = s3::AttachmentSource::from_env()?;
+    let name = s3::local_name(&source.resolve_key(s3_uri)?);
+    if !Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(augmentagent_channel_imessage::heic::is_heic)
+    {
+        return run_fetch_attachment(source, s3_uri).await;
+    }
+
+    let dir = s3::session_dir();
+    s3::prepare_tmp_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let destination = dir.join(name).with_extension("jpg");
+    let bytes = augmentagent_channel_imessage::heic::fetch_jpeg(
+        &source, s3_uri, &destination, s3::MAX_ATTACHMENT_BYTES,
+    ).await?;
+    println!("saved: {} ({bytes} bytes, converted from HEIC/HEIF)", destination.display());
+    Ok(())
 }
 
 /// #1061 — the Apple Notes bundle's own bucket, same session dir and caps.
@@ -18823,11 +18841,12 @@ async fn imessage_poll_loop(
                 continue;
             }
         };
-        if stats.emails_inserted > 0 {
+        if stats.emails_inserted > 0 || stats.messages_reclassified > 0 {
             info!(
                 conversations = stats.conversations_with_new,
                 emails = stats.emails_inserted,
-                "imessage poll ingested new messages"
+                messages_reclassified = stats.messages_reclassified,
+                "imessage poll updated the message archive"
             );
         }
         let replies = replier.handle_deltas(&deltas).await;
