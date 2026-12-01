@@ -75,6 +75,7 @@ import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
 import { createReplayRoutes } from "./web/replay";
 import { createActivityRoutes } from "./web/activity";
+import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes } from "./web/people";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
@@ -164,6 +165,8 @@ router.use(createFragmentRoutes());
 router.use(createReplayRoutes());
 // A turn's live activity (tool calls, thinking, browser frame) for the loader.
 router.use(createActivityRoutes());
+// A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
+router.use(createLiveRoutes());
 // People / CRM view and relationship stats (#2797).
 router.use(createPeopleRoutes());
 
