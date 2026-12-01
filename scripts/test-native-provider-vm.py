@@ -1572,6 +1572,7 @@ class NativeGvisorTests(unittest.TestCase):
 
     def launch(self, behaviour, deadline=None):
         root = self.root
+        self.recovered = []
         (root / 'behaviour').write_text(behaviour)
         for name in ('cli', 'launch.json', 'launch-continue', 'launch-ready', 'vm-dispatch-intent'):
             (root / name).unlink(missing_ok=True)
@@ -1612,6 +1613,8 @@ class NativeGvisorTests(unittest.TestCase):
             mock.patch.object(sandbox, 'sandbox_root', return_value=self.sandbox_root),
             mock.patch.object(sandbox, 'WRAPPER', self.fake),
             mock.patch.object(sandbox, 'start', side_effect=recording_start),
+            # The real kill-path delete would call sudo and the launcher; record it instead.
+            mock.patch.object(sandbox, 'recover', side_effect=self.recovered.append),
             mock.patch.object(native.sys, 'stdout', stdout),
             mock.patch.object(native.sys, 'stdin', stdin),
             mock.patch.dict(os.environ, {'JARVIS_NATIVE_VM_READY': str(ready), 'JARVIS_NATIVE_VM_CONTINUE': str(proceed)}),
@@ -1658,6 +1661,8 @@ class NativeGvisorTests(unittest.TestCase):
     def test_missing_sandbox_proof_is_cleanup_unverified(self):
         with self.assertRaises(native.CleanupUnverified):
             self.launch('no-proof')
+        # The kill-path delete by sandbox id (B3) was tried before judging.
+        self.assertEqual(len(self.recovered), 1)
         self.assertTrue((self.sandbox_dir / 'bundle').exists(), 'unproven sandbox state was discarded')
         stderr = io.StringIO()
         with mock.patch.object(native, 'main', side_effect=native.CleanupUnverified('private detail')), \

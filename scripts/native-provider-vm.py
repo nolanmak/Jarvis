@@ -1229,10 +1229,13 @@ def main(spec_path):
                     child.wait()
             if credential_lock is not None:
                 os.close(credential_lock)
-            # The bundle holds the job and seed. Only a proven-deleted sandbox lets
-            # it go here; otherwise it stays with the sandbox state for retention.
-            if launch.sandbox_dir is not None and process.poll() is not None and sandbox.cleanup_proven(launch):
-                shutil.rmtree(launch.sandbox_dir / 'bundle', ignore_errors=True)
+            if launch.sandbox_dir is not None and process.poll() is not None:
+                # Kill path: the wrapper may have died before its delete, so delete by
+                # the recorded sandbox id (B3). The bundle holds the job and seed; only a
+                # proven-deleted sandbox lets it go, otherwise it stays for retention.
+                sandbox.recover(launch)
+                if sandbox.cleanup_proven(launch):
+                    shutil.rmtree(launch.sandbox_dir / 'bundle', ignore_errors=True)
 
 
 def entry(spec_path):
