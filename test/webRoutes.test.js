@@ -431,7 +431,7 @@ test("schedule verbs proxy to action.resolve, with when only on schedule", async
   );
 });
 
-test("watcher re-emits the boundary row only after a new commit", async (t) => {
+test("watcher reports a same-millisecond row once and never re-emits a reported one", async (t) => {
   dropWebTables();
   const w = createWebTables();
   t.after(() => w.close());
@@ -450,5 +450,33 @@ test("watcher re-emits the boundary row only after a new commit", async (t) => {
   addThread(w, "t2", { updated_at: 100 }); // a commit below both cursors
   turn.run("u2", "t2", "x", "queued", 200, 200); // same millisecond as the boundary
   watcher.tick();
-  assert.deepEqual(seen.slice(2).sort(), ["t1", "t2", "threads_changed"]);
+  assert.deepEqual(seen.slice(2).sort(), ["t2", "threads_changed"]);
+});
+
+// The daemon shares the database file and commits about once a second while a
+// turn runs. Re-emitting the running turn on each of those commits made the
+// open thread refetch and redraw its log every second (the "Working" flash).
+test("watcher stays quiet across unrelated commits while a turn runs", async (t) => {
+  dropWebTables();
+  const w = createWebTables();
+  t.after(() => w.close());
+  w.exec("CREATE TABLE IF NOT EXISTS unrelated(x INTEGER)");
+  addThread(w, "t1", { updated_at: 100 });
+  const readDb = new ReadDb(dbPath);
+  t.after(() => readDb.close());
+  const watcher = new ChangeWatcher(readDb, { now: () => 50 });
+  const seen = [];
+  watcher.on("event", (ev) => seen.push(ev.type === "changed" ? ev.thread_id : ev.type));
+  w.prepare("INSERT INTO web_turns(turn_id,thread_id,text_sha256,status,created_at,updated_at) VALUES (?,?,?,?,?,?)")
+    .run("u1", "t1", "x", "running", 200, 200);
+  watcher.tick();
+  assert.deepEqual(seen, ["t1", "threads_changed"]);
+  for (let i = 0; i < 5; i++) {
+    w.prepare("INSERT INTO unrelated(x) VALUES (?)").run(i);
+    watcher.tick();
+  }
+  assert.deepEqual(seen, ["t1", "threads_changed"], "unrelated commits re-emit nothing");
+  w.prepare("UPDATE web_turns SET status='done', updated_at=300 WHERE turn_id='u1'").run();
+  watcher.tick();
+  assert.deepEqual(seen, ["t1", "threads_changed", "t1"], "the real update still fires");
 });

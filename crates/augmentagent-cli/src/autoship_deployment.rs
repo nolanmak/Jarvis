@@ -131,6 +131,11 @@ pub async fn inspect(repo: &Path) -> Report {
     if !cfg!(target_os = "linux") {
         return Report::unavailable("platform-unverified");
     }
+    // #3037 — a daemon-only host reports its worker as remote; an invalid
+    // role file fails closed before anything is inspected.
+    let Ok(role) = crate::autopr_host_role::current() else {
+        return Report::unavailable(crate::autopr_host_role::INVALID);
+    };
     let Ok(receipts) = receipts() else {
         return Report::unavailable("state-directory-unavailable");
     };
@@ -148,7 +153,8 @@ pub async fn inspect(repo: &Path) -> Report {
         .arg("--selection")
         .arg(config.join("augmentagent/autoship-native.env"))
         .arg("--receipts")
-        .arg(receipts);
+        .arg(receipts)
+        .args(["--host-role", role.as_str()]);
     for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

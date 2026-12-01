@@ -11,6 +11,18 @@ import time
 
 WORKER='augmentagent-autopr.service'
 DAEMON='augmentagent.service'
+ROLE_READER=Path(__file__).resolve().parent/'lib/autopr-host-role.sh'
+
+def host_role():
+    """#3037 — this host's role from the shared shell reader, or None when invalid."""
+    # Absent library (partial fixtures, older checkouts): combined, as before.
+    if not ROLE_READER.exists():return 'combined'
+    try:
+        result=subprocess.run(['bash','-c','. "$1" && autopr_host_role','autopr-host-role',str(ROLE_READER)],
+                              capture_output=True,text=True,timeout=15)
+    except (OSError,subprocess.SubprocessError):return None
+    role=result.stdout.strip()
+    return role if result.returncode==0 and role in ('combined','daemon-only','worker-only') else None
 
 class Manager:
     def properties(self,unit):
@@ -74,6 +86,10 @@ def worker_executable(repository,proc,pid,pinned):
     except OSError:return False
 
 def recover(repository, state, proc, manager, pinned=None):
+    # A daemon-only host never starts a worker; an unreadable role starts nothing.
+    role=host_role()
+    if role is None:return {'state':'held','reason':'autopr-host-role-invalid'}
+    if role=='daemon-only':return {'state':'remote'}
     before=manager.properties(WORKER)
     if not eligible(before):return {'state':'not-eligible'}
     original_host=host(repository,state,proc,manager)
