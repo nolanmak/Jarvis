@@ -38,6 +38,20 @@ use crate::gmail::{extract_bare_email, split_recipients, GmailApi};
 use crate::outbound::parse_rfc2822_or_ms;
 use crate::sigextract::{is_cc_only_bystander, is_event_blast, is_human_sender, is_meeting_invite};
 
+fn gmail_ingest_trigger(store: &Store, email: &Email, fallback: IngestTrigger) -> IngestTrigger {
+    if !is_human_sender(&email.from, &email.body) {
+        return IngestTrigger::GmailBulk;
+    }
+    if let (Some(account), Some(thread)) = (&email.account_entity_id, &email.thread_id) {
+        match store.gmail_thread_has_owner_send(account, thread) {
+            Ok(true) => return IngestTrigger::GmailOwnerReplied,
+            Ok(false) => {}
+            Err(error) => warn!(%error, "could not check owner reply evidence for wiki ingest"),
+        }
+    }
+    fallback
+}
+
 /// Default inbound poll cadence. Was 120s; raised to 300s in the Composio
 /// call-volume cleanup — with the per-account `after:` cursor a tick is
 /// cheap, but every tick still costs one fetch per connected mailbox, and
@@ -221,6 +235,7 @@ impl<G: GmailApi, R: Reasoner + 'static> GmailChannel<G, R> {
         let (Some(root), Some(schema)) = (&self.config.wiki_root, &self.wiki_schema) else {
             return;
         };
+        let trigger = gmail_ingest_trigger(&self.store, email, trigger);
         spawn_ingest(
             Arc::clone(&self.reasoner),
             root.clone(),
@@ -2733,6 +2748,32 @@ mod tests {
         assert!(store.is_email_complete("m-loop").unwrap());
         assert_eq!(store.email_guard_history("m-loop").unwrap(), "attempt 1: loop_delivery => skip");
         assert_eq!(store.email_guard_history("m-reply").unwrap(), "", "a reply quoting the email is triaged normally");
+    }
+
+    #[test]
+    fn wiki_contact_policy_requires_human_mail_and_account_scoped_reply() {
+        let (store, _file) = tmp_store();
+        let mut email = Email {
+            message_id: "fixture-inbound".into(),
+            thread_id: Some("fixture-thread".into()),
+            from: "Example Person <contact@example.com>".into(),
+            to: String::new(),
+            cc: String::new(),
+            attachments: Vec::new(),
+            subject: "Project question".into(),
+            body: "Can we meet to discuss the project?".into(),
+            date: "2026-10-01".into(),
+            account_entity_id: Some("fixture-account".into()),
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        };
+        let classify = |email: &Email| gmail_ingest_trigger(&store, email, IngestTrigger::Triaged);
+        store.record_outbound_thread_event("other-account", "other-send", Some("fixture-thread"), 1).unwrap();
+        assert!(matches!(classify(&email), IngestTrigger::Triaged));
+        store.record_self_sent_message("fixture-send", Some("fixture-thread"), Some("fixture-account"), None).unwrap();
+        assert!(matches!(classify(&email), IngestTrigger::GmailOwnerReplied));
+        email.from = "Newsletter <noreply@example.com>".into();
+        assert!(matches!(classify(&email), IngestTrigger::GmailBulk));
     }
 
     /// #222: a Partiful "Registration Confirmed" event blast where the
