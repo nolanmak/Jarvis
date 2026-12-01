@@ -1228,6 +1228,7 @@ dependencies = [
  "anyhow",
  "augmentagent-messages",
  "augmentagent-store",
+ "augmentagent-trust",
  "chrono",
  "rusqlite",
  "serde",

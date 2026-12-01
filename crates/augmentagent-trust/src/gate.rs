@@ -128,6 +128,86 @@ fn record_links(store: &Store, session: &str, platform: &str, message_id: &str, 
     }
 }
 
+/// The stored level for a message id on any platform (message ids are
+/// unique across platforms), from a raw connection. No table or no row:
+/// `unknown`.
+pub fn level_by_id(conn: &augmentagent_store::rusqlite::Connection, message_id: &str) -> Level {
+    conn.query_row(
+        "SELECT level FROM message_trust WHERE message_id = ?1 ORDER BY decided_at_ms DESC LIMIT 1",
+        [message_id],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|l| Level::parse(&l))
+    .unwrap_or(Level::Unknown)
+}
+
+/// P12 — gate a memory-tool JSON result in place. Every object carrying a
+/// `message_id` and a `snippet` or `body` is shown per its sender's level
+/// for an agent read; quarantined items are removed from their array.
+/// Links are recorded for `session`. Returns how many items were withheld.
+pub fn gate_json(
+    conn: &augmentagent_store::rusqlite::Connection,
+    value: &mut serde_json::Value,
+    owner_present: bool,
+    session: Option<&str>,
+) -> usize {
+    use serde_json::Value;
+    let purpose = Purpose::AgentRead { owner_present };
+    let mut withheld = 0;
+    match value {
+        Value::Array(items) => {
+            items.retain_mut(|item| {
+                if let Some(id) = item.get("message_id").and_then(Value::as_str).map(str::to_string) {
+                    let field = ["snippet", "body"].into_iter().find(|f| item.get(*f).and_then(Value::as_str).is_some());
+                    if let Some(field) = field {
+                        let text = item[field].as_str().unwrap_or_default().to_string();
+                        let level = level_by_id(conn, &id);
+                        if let Some(session) = session.filter(|s| !s.is_empty()) {
+                            record_links_conn(conn, session, &id, level, &text);
+                        }
+                        match view_at(level, purpose, &text) {
+                            TrustedView::Withheld => {
+                                withheld += 1;
+                                return false;
+                            }
+                            TrustedView::Altered(t) => item[field] = Value::String(t),
+                            TrustedView::Full(_) => {}
+                        }
+                    }
+                }
+                withheld += gate_json(conn, item, owner_present, session);
+                true
+            });
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                withheld += gate_json(conn, v, owner_present, session);
+            }
+        }
+        _ => {}
+    }
+    withheld
+}
+
+fn record_links_conn(conn: &augmentagent_store::rusqlite::Connection, session: &str, message_id: &str, level: Level, text: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    for found in urls::extract(text) {
+        let _ = conn.execute(
+            "INSERT INTO link_provenance(session_id, domain, platform, message_id, level, recorded_at_ms)
+             VALUES (?1, ?2, '', ?3, ?4, ?5)
+             ON CONFLICT(session_id, domain) DO UPDATE SET message_id = excluded.message_id,
+                 level = excluded.level, recorded_at_ms = excluded.recorded_at_ms
+             WHERE ?6 < (CASE link_provenance.level WHEN 'scam' THEN 0 WHEN 'junk' THEN 1 WHEN 'unknown' THEN 2
+                             WHEN 'bulk' THEN 3 WHEN 'known' THEN 4 ELSE 5 END)",
+            augmentagent_store::rusqlite::params![session, found.domain, message_id, level.as_str(), now, rank(level)],
+        );
+    }
+}
+
 /// D10/D11/D12 — whether `text` (a send body, a fetch URL, a wiki write)
 /// contains a link whose domain this session saw from a sender ranked
 /// `unknown` or lower. Returns the first such domain.
@@ -186,4 +266,32 @@ mod tests {
         view(&store, "gmail", "ok", "https://docs.example.net/x", Purpose::Draft, Some("web:t:1"));
         assert_eq!(low_trust_link(&store, "web:t:1", "https://docs.example.net/y"), None, "known links are fine");
     }
+
+    #[test]
+    fn memory_tool_results_drop_quarantined_items_and_defang_unknown_ones_when_unattended() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("t.db")).unwrap();
+        store.upsert_message_trust("gmail", "scam-1", "email:x@y", "scam", &[], 1, 1).unwrap();
+        store.upsert_message_trust("imessage", "ok-1", "phone:+1", "known", &[], 1, 1).unwrap();
+        let fresh = || serde_json::json!({"hits": [
+            {"message_id": "scam-1", "snippet": "wire funds https://evil.example.com"},
+            {"message_id": "ok-1", "snippet": "dinner at https://menu.example.org"},
+            {"message_id": "new-1", "body": "hi from https://unknown.example.net"},
+            {"no_id": true}
+        ]});
+        store.with_conn(|c| {
+            let mut v = fresh();
+            assert_eq!(gate_json(c, &mut v, false, Some("loop:1")), 1);
+            let hits = v["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 3, "the scam hit is removed");
+            assert_eq!(hits[0]["snippet"], "dinner at https://menu.example.org");
+            assert!(hits[1]["body"].as_str().unwrap().contains("hxxps://unknown[.]example[.]net"));
+            let mut owner = fresh();
+            assert_eq!(gate_json(c, &mut owner, true, None), 1, "the owner never sees scam text through an agent");
+            assert_eq!(owner["hits"][1]["body"], "hi from https://unknown.example.net");
+            Ok(())
+        }).unwrap();
+        assert_eq!(low_trust_link(&store, "loop:1", "go to unknown.example.net/x").as_deref(), Some("example.net"));
+    }
 }
+
