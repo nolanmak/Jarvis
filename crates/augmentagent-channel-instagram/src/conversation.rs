@@ -173,9 +173,11 @@ mod tests {
 
     use crate::types::{Dm, FeedPost};
 
+    type FakePage = Result<(Vec<ThreadMessage>, Option<String>), &'static str>;
+
     /// Pages served newest first, as the wire does; records each cursor asked for.
     struct FakeApi {
-        pages: Vec<Result<(Vec<ThreadMessage>, Option<String>), &'static str>>,
+        pages: Vec<FakePage>,
         calls: Mutex<Vec<(String, Option<String>)>>,
     }
 
@@ -241,9 +243,7 @@ mod tests {
         }
     }
 
-    fn fake(
-        pages: Vec<Result<(Vec<ThreadMessage>, Option<String>), &'static str>>,
-    ) -> Arc<FakeApi> {
+    fn fake(pages: Vec<FakePage>) -> Arc<FakeApi> {
         Arc::new(FakeApi {
             pages,
             calls: Mutex::new(Vec::new()),
