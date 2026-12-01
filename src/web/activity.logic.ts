@@ -210,10 +210,12 @@ export function transcriptActivity(lines: Json[], createdAt: number, finishedAt:
     if (l.type === "user" && typeof content === "string") break; // the next turn's prompt
     if (!Array.isArray(content)) continue;
     if (l.type === "assistant") {
-      model = str(msg.model) ?? model;
+      // Claude Code writes `<synthetic>` messages (a cancel, an API error) with zero usage.
+      const synthetic = str(msg.model)?.startsWith("<") ?? false;
+      if (!synthetic) model = str(msg.model) ?? model;
       const id = str(msg.id);
       const u = obj(msg.usage);
-      if (id && u) {
+      if (id && u && !synthetic) {
         const n = (k: string) => (typeof u[k] === "number" ? (u[k] as number) : 0);
         usageById.set(id, {
           output: Math.max(usageById.get(id)?.output ?? 0, n("output_tokens")),

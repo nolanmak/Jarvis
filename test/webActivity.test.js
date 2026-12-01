@@ -86,6 +86,16 @@ test("a running turn shows thinking, notes, finished and in-flight tool calls", 
   assert.ok(!a.steps.some((s) => s.detail === "old answer"), "the previous turn is not included");
 });
 
+test("synthetic messages (cancel, API error) do not count as the model or usage", () => {
+  const cancelled = [
+    ...lines,
+    { type: "assistant", timestamp: iso(T0 + 5_500), uuid: "syn", message: { model: "<synthetic>", id: "syn", role: "assistant", content: [{ type: "text", text: "Request interrupted" }], usage: { input_tokens: 0, output_tokens: 0 } } },
+  ];
+  const a = transcriptActivity(cancelled, T0, T0 + 6_000);
+  assert.equal(a.model, "claude-opus-4-8");
+  assert.deepEqual(a.usage, { output: 150, context: 6_020, calls: 2 });
+});
+
 test("a finished turn closes calls that never got a result", () => {
   const a = transcriptActivity(lines, T0, T0 + 6_000);
   const bash = a.steps.find((s) => s.title === "Shell");
