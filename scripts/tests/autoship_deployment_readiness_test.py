@@ -154,4 +154,71 @@ class DeploymentTests(unittest.TestCase):
                     self.assertEqual(before,{str(p):p.read_bytes() for p in receipts.iterdir()})
                     write(policy,{'version':1,'providers':{'claude':{},'codex':{}}})
 
+    def worker_only_fixture(self,root,**changes):
+        receipts=root/'receipts';receipts.mkdir(mode=0o700)
+        policy=root/'policy.json';write(policy,{'version':1,'providers':{'claude':{}}})
+        selection=root/'selection.env';selection.write_text('AUGMENTAGENT_NATIVE_VM_POLICY="'+str(policy)+'"\n');selection.chmod(0o600)
+        child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],env={'PATH':'/usr/bin:/bin'})
+        self.addCleanup(lambda:child.poll() is None and (child.terminate(),child.wait()))
+        pinned=Path(f'/proc/{child.pid}/exe').resolve()
+        value={'version':1,'role':'worker','pid':child.pid,'birth':birth(child.pid),'boot_id':m.boot(),
+               'policy_sha256':m.digest(policy.read_bytes()),'dry_run':False,'external':True,
+               'config':{'AUGMENTAGENT_AUTOPR':'1','HOME':str(root),'PATH':'/usr/bin:/bin','AUGMENTAGENT_NATIVE_VM_POLICY':str(policy),
+                         'CLAUDE_CLI':'/usr/bin/true','AUGMENTAGENT_AUTOSHIP_PINNED_BINARY':str(pinned)}}
+        value.update(changes.get('receipt',{}))
+        for key,item in changes.get('config',{}).items():
+            if item is None:value['config'].pop(key,None)
+            else:value['config'][key]=item
+        write(receipts/'worker.json',value)
+        return child,selection,receipts
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_matches_on_live_worker_receipt_without_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root)
+            before={str(p):p.read_bytes() for p in receipts.iterdir()}
+            pid_for=lambda role:child.pid if role=='worker' else 0
+            # The repository build is irrelevant: the worker runs its pin.
+            report=m.inspect(root/'missing/target/release/augmentagent',selection,receipts,pid_for,host_role='worker-only')
+            self.assertEqual(report['status'],'configuration-matched',report)
+            self.assertTrue(report['matches']);self.assertTrue(report['expected_active']);self.assertTrue(report['worker_running'])
+            self.assertFalse(report['live_verified'])
+            self.assertEqual(report['host_role'],'worker-only')
+            self.assertEqual(report['services']['daemon'],{'status':'remote'})
+            self.assertEqual(report['services']['worker']['status'],'configuration-observed')
+            self.assertEqual(m.inspect(None,selection,receipts,pid_for,host_role='worker-only')['status'],'configuration-matched')
+            self.assertEqual(before,{str(p):p.read_bytes() for p in receipts.iterdir()})
+            # The same fixture fails the combined gate, which needs a local daemon.
+            combined=m.inspect(Path(f'/proc/{child.pid}/exe').resolve(),selection,receipts,pid_for)
+            self.assertNotIn('host_role',combined)
+            self.assertEqual(combined['services']['daemon']['status'],'service-not-running')
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_refuses_unpinned_worker_and_local_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root,config={'AUGMENTAGENT_AUTOSHIP_PINNED_BINARY':None})
+            report=m.inspect(None,selection,receipts,lambda role:child.pid if role=='worker' else 0,host_role='worker-only')
+            self.assertEqual(report['status'],'worker-only-requires-pin',report)
+            self.assertFalse(report['matches']);self.assertEqual(report['host_role'],'worker-only')
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root)
+            report=m.inspect(None,selection,receipts,lambda role:child.pid if role=='worker' else os.getpid(),host_role='worker-only')
+            self.assertEqual(report['status'],'daemon-present-on-worker-host',report)
+            self.assertFalse(report['matches']);self.assertTrue(report['expected_active'])
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_refuses_stale_worker_receipt(self):
+        for case,changes,expected in (('stale',{'receipt':{'birth':'0'}},'process-receipt-stale'),
+                                      ('dry-run',{'receipt':{'dry_run':True}},'service-dry-run'),
+                                      ('disabled',{'config':{'AUGMENTAGENT_AUTOPR':'0'}},'autoship-disabled'),
+                                      ('stopped',{},'service-not-running')):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root,**changes)
+                pid=0 if case=='stopped' else child.pid
+                report=m.inspect(None,selection,receipts,lambda role:pid if role=='worker' else 0,host_role='worker-only')
+                self.assertFalse(report['matches'],report)
+                self.assertEqual(report['status'],expected,report)
+                self.assertEqual(report['services']['worker']['status'],expected)
+                self.assertEqual(report['services']['daemon'],{'status':'remote'})
+
 if __name__=='__main__':unittest.main()
