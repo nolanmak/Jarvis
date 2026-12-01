@@ -229,3 +229,18 @@ test("caller args cannot override v or op", async (t) => {
   await client.turnCancel({ turn_id: "t", v: 9, op: "thread.create" });
   assert.deepEqual(daemon.requests[0], { v: 1, op: "turn.cancel", turn_id: "t" });
 });
+
+// #3107 — conversation.read for the approval drawer.
+test("conversationRead sends action_id with optional paging and returns the conversation", async (t) => {
+  const conversation = { action_id: "a1", status: "pending", messages: [], has_more: false };
+  const daemon = await fakeDaemon(t, () => line({ ok: true, conversation }));
+  withEnv(t, daemon.socketPath);
+  assert.deepEqual(await client.conversationRead({ action_id: "a1" }), { conversation });
+  assert.deepEqual(await client.conversationRead({ action_id: "a1", before: 1700, limit: 20 }), { conversation });
+  assert.deepEqual(daemon.requests, [
+    { v: 1, op: "conversation.read", action_id: "a1" },
+    { v: 1, op: "conversation.read", action_id: "a1", before: 1700, limit: 20 },
+  ]);
+  // It waits longer than a plain op: the daemon gives a live channel 8 s.
+  assert.ok(client.CONVERSATION_READ_TIMEOUT_MS > client.RESPONSE_TIMEOUT_MS);
+});

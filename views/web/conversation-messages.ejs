@@ -1,0 +1,7 @@
+<% if (c.has_more && c.next_before) { %><li class="j-convo-more"><button type="button" class="j-chip" hx-get="/web/approvals/<%= encodeURIComponent(c.action_id) %>/conversation?before=<%= c.next_before %>" hx-target="closest li" hx-swap="outerHTML" hx-disabled-elt="this" aria-label="Load earlier messages">Load earlier</button></li><% } %>
+<% c.messages.forEach((m) => { %>
+<li class="j-msgc<%= m.from_me ? ' is-me' : '' %><%= m.is_trigger ? ' is-trigger' : '' %>" data-message-id="<%= m.message_id %>"<% if (m.is_trigger) { %> aria-current="true"<% } %>>
+  <div class="j-msgc-meta"><span class="j-msgc-sender"><%= m.from_me ? 'You' : (m.sender || c.counterpart) %></span><time class="j-convo-time" datetime="<%= new Date(m.timestamp_ms).toISOString() %>"><%= msgTime(m.timestamp_ms) %></time><% if (m.is_trigger) { %><span class="j-msgc-flag">Replying to this</span><% } %></div>
+  <div class="j-msgc-body"><%- renderPlainText(m.body) %></div>
+</li>
+<% }) %>
