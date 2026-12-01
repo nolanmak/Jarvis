@@ -14243,6 +14243,16 @@ impl ReplyApprover {
         }
     }
 
+    /// #2861 — stamp the deciding surface on a row this call just decided.
+    /// Gmail and Slack sends stamp it in their own claim; calendar, RSVP and
+    /// signing write a bare status, which left `status_source` NULL. Audit
+    /// bookkeeping only: a failure is logged, never shown as a failed decision.
+    fn record_decision_source(&self, action_id: &str) {
+        if let Err(e) = self.store.record_status_source(action_id, decision_source()) {
+            tracing::warn!(action_id, "recording the deciding surface failed: {e}");
+        }
+    }
+
     /// Surface the next queue item if the user just resolved one. Best-effort:
     /// if the scheduler is gone (Weak upgrade fails) or the post fails, the
     /// next 60s scheduler tick will catch up. Called only after Approved or
@@ -15224,10 +15234,12 @@ impl ApprovalActionHandler for ReplyApprover {
             ApprovalActionOutcome::Approved
                 | ApprovalActionOutcome::CalendarCreated { already_existed: false, .. }
                 | ApprovalActionOutcome::CalendarRescheduled { already_there: false, .. }
+                | ApprovalActionOutcome::CalendarResponded { .. }
                 | ApprovalActionOutcome::DocumentSigned { already_existed: false, .. }
                 | ApprovalActionOutcome::Scheduled { .. }
                 | ApprovalActionOutcome::ManualSendReady { .. }
         ) {
+            self.record_decision_source(action_id);
             self.trigger_next_nudge().await;
         }
         outcome
@@ -15290,8 +15302,13 @@ impl ApprovalActionHandler for ReplyApprover {
     }
 
     async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
-        self.audited(action_id, "calendar_decline", self.run_calendar_decline(action_id))
-            .await
+        let outcome = self
+            .audited(action_id, "calendar_decline", self.run_calendar_decline(action_id))
+            .await;
+        if matches!(outcome, ApprovalActionOutcome::CalendarResponded { .. }) {
+            self.record_decision_source(action_id);
+        }
+        outcome
     }
 
     async fn is_schedule_live(&self, action_id: &str) -> bool {

@@ -7601,6 +7601,20 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// #2861 — record the surface that just decided an action whose handler
+    /// wrote the outcome without one (calendar, RSVP, signing). A pending
+    /// row is left alone: only a decided row has a deciding surface.
+    pub fn record_status_source(&self, action_id: &str, source: &str) -> StoreResult<bool> {
+        let now = now_millis();
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let n = guard.execute(
+            "UPDATE actions SET status_source = ?2, status_updated_at = ?3 \
+             WHERE id = ?1 AND status != 'pending'",
+            params![action_id, source, now],
+        )?;
+        Ok(n == 1)
+    }
+
     /// The surface that last resolved an action (NULL if still pending or
     /// pre-migration). Drives the Discord echo-suppression on the broadcast.
     pub fn action_status_source(
