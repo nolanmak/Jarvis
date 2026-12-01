@@ -327,10 +327,10 @@
     }
     if (!live && a.finishedAt) stats.appendChild(chip("took " + fmtDur(a.finishedAt - a.createdAt)));
     if (!a.steps.length && !live) stats.appendChild(chip("No activity recorded for this turn"));
-    // The browser, as of its latest frame.
+    // The browser, as of its latest frame (left alone while the live stream shows it).
     var fig = panel.querySelector(".j-live-screen");
     var b = a.browser;
-    if (fig && b && b.frameUrl) {
+    if (fig && b && b.frameUrl && !panel.querySelector(".j-stream.is-streaming")) {
       var img = fig.querySelector("img");
       if (img.dataset.src !== b.frameUrl) {
         var next = new Image();
