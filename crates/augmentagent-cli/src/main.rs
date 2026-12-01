@@ -133,6 +133,7 @@ mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
+mod autopr_host_role;
 mod autoship_commands;
 mod autoship_cache_recovery;
 mod autoship_discord_command;
@@ -159,6 +160,28 @@ mod build_relocation;
 // against one lock namespace and one CI cleanup fence.
 pub use augmentagent_channel_core::{storage_leases, storage_reservations};
 mod autoship_worker;
+#[cfg(test)]
+mod autoship_role_tests;
+mod autoship_discord_relay;
+/// #3036 host role for the autoship Discord paths, read on every call via
+/// the shared `autopr_host_role` reader. Tests point it at a per-thread file.
+pub(crate) fn autoship_host_role() -> anyhow::Result<autopr_host_role::HostRole> {
+    #[cfg(test)]
+    if let Some(path) = autoship_role_override::role_path() { return autopr_host_role::read(&path); }
+    autopr_host_role::current()
+}
+/// Test-only per-thread override of the role file and workflow DB paths, so
+/// tests never mutate the process environment.
+#[cfg(test)]
+mod autoship_role_override {
+    use std::{cell::RefCell, path::PathBuf};
+    thread_local!(static PATHS: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) });
+    pub(crate) struct Guard;
+    impl Drop for Guard { fn drop(&mut self) { PATHS.with(|p| *p.borrow_mut() = None); } }
+    pub(crate) fn set(role: PathBuf, db: PathBuf) -> Guard { PATHS.with(|p| *p.borrow_mut() = Some((role, db))); Guard }
+    pub(crate) fn role_path() -> Option<PathBuf> { PATHS.with(|p| p.borrow().as_ref().map(|(r, _)| r.clone())) }
+    pub(crate) fn db_path() -> Option<PathBuf> { PATHS.with(|p| p.borrow().as_ref().map(|(_, d)| d.clone())) }
+}
 mod doctor;
 mod env_cfg;
 mod gmail_attach;
@@ -1230,6 +1253,9 @@ enum AutoprOp {
     Run(autoship_commands::run_command::RunArgs),
     /// Bind durable progress delivery to the configured owner's private DM.
     Delivery(autoship_commands::delivery_command::Args),
+    /// Worker-only host: one pass delivering due autoship acknowledgements
+    /// and progress over Discord REST. Refuses on any other host role.
+    DiscordRelay(autoship_discord_relay::Args),
     /// Record updater deployment receipts; merged is never deployed by itself.
     Deployment(autoship_commands::deployment_command::Args),
     /// Inspect native credential declarations; no provider calls or refresh.
@@ -3213,8 +3239,7 @@ enum WikiOp {
         page_key: String,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
-    /// catalog of every page under people/, threads/, projects/ —
-    /// generated, never hand-kept.
+    /// navigator with separate catalogs for the core wiki directories.
     Index {
         /// Regenerate index.md from the pages on disk (atomic write).
         /// Without this flag, print coverage of the current index
@@ -3369,6 +3394,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Autopr { op: AutoprOp::Run(ref args) } = cli.cmd {
         std::process::exit(autoship_commands::run_command::run(args).await);
+    }
+    if let Cmd::Autopr { op: AutoprOp::DiscordRelay(ref args) } = cli.cmd {
+        std::process::exit(autoship_discord_relay::run(args).await);
     }
     if let Cmd::Autopr { op: AutoprOp::Delivery(ref args) } = cli.cmd {
         std::process::exit(autoship_commands::delivery_command::run(args).await);
@@ -6095,6 +6123,7 @@ async fn main() -> Result<()> {
         Cmd::Autopr { op: AutoprOp::Pause(..)|AutoprOp::Resume(..) } => unreachable!("owner control precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Run(..) } => unreachable!("submission precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Delivery(..) } => unreachable!("delivery administration precedes application database initialization"),
+        Cmd::Autopr { op: AutoprOp::DiscordRelay(..) } => unreachable!("the Discord relay precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Deployment(..) } => unreachable!("deployment receipts precede application database initialization"),
         Cmd::Autopr { op: AutoprOp::Readiness { .. } } => unreachable!("readiness precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Status { .. } } => unreachable!("status precedes application database initialization"),
@@ -10339,7 +10368,7 @@ fn wiki_freshness_section(
     let mut deprecated = 0usize;
     let mut expired: Vec<(String, freshness::Date)> = Vec::new();
 
-    for dir in ["people", "threads", "projects", "finance"] {
+    for dir in ["people", "orgs", "threads", "projects", "finance"] {
         let Ok(rd) = std::fs::read_dir(wiki_root.join(dir)) else {
             continue;
         };
@@ -10468,8 +10497,9 @@ fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
             String::new()
         };
         println!(
-            "index.md rebuilt: {} people, {} threads, {} projects, {} finance — {} pages{skipped}",
+            "index.md rebuilt: {} people, {} organizations, {} threads, {} projects, {} finance — {} pages{skipped}",
             stats.people,
+            stats.orgs,
             stats.threads,
             stats.projects,
             stats.finance,
@@ -10478,43 +10508,48 @@ fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Coverage report: pages on disk vs. entries in the current index.
-    let index = std::fs::read_to_string(wiki_root.join("index.md")).unwrap_or_default();
-    let indexed: std::collections::BTreeSet<String> = index
-        .lines()
-        .filter_map(|l| {
-            let rest = l.strip_prefix("- [")?;
-            let end = rest.find("](")?;
-            Some(rest[..end].to_string())
-        })
-        .collect();
-
-    let mut missing_total = 0usize;
-    for dir in ["people", "threads", "projects", "finance"] {
-        let mut on_disk = 0usize;
-        let mut missing = 0usize;
-        if let Ok(rd) = std::fs::read_dir(wiki_root.join(dir)) {
+    // Read the section indexes. An older flat index remains readable until
+    // the first rebuild on this version.
+    let flat = std::fs::read_to_string(wiki_root.join("index.md")).unwrap_or_default();
+    let mut entries = 0;
+    let mut dangling = 0;
+    let mut missing_total = 0;
+    for &(_, dir) in augmentagent_wiki::index::SECTIONS {
+        let section = wiki_root.join(dir);
+        let local = std::fs::read_to_string(section.join("index.md")).ok();
+        let indexed: std::collections::BTreeSet<_> = local
+            .as_deref()
+            .unwrap_or(&flat)
+            .lines()
+            .filter_map(|line| line.strip_prefix("- [")?.split_once("]("))
+            .filter_map(|(name, _)| {
+                if local.is_some() { Some(name) } else { name.strip_prefix(dir)?.strip_prefix('/') }
+            })
+            .collect();
+        let mut on_disk = 0;
+        let mut missing = 0;
+        if let Ok(rd) = std::fs::read_dir(&section) {
             for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if ent.file_type().is_ok_and(|kind| kind.is_file())
+                    && name.ends_with(".md")
+                    && !matches!(name.as_ref(), "index.md" | "log.md")
+                {
                     on_disk += 1;
-                    let rel = format!("{dir}/{}", ent.file_name().to_string_lossy());
-                    if !indexed.contains(&rel) {
+                    if !indexed.contains(name.as_ref()) {
                         missing += 1;
                     }
                 }
             }
         }
+        entries += indexed.len();
+        dangling += indexed.iter().filter(|name| !section.join(name).is_file()).count();
         missing_total += missing;
         println!("{dir}: {on_disk} pages on disk, {missing} missing from index");
     }
-    let dangling = indexed
-        .iter()
-        .filter(|rel| !wiki_root.join(rel.as_str()).is_file())
-        .count();
     println!(
-        "index entries: {} total, {dangling} pointing at missing files; {missing_total} pages not indexed. Run `wiki index --rebuild` to regenerate.",
-        indexed.len(),
+        "index entries: {entries} total, {dangling} pointing at missing files; {missing_total} pages not indexed. Run `wiki index --rebuild` to regenerate."
     );
     Ok(())
 }
@@ -12103,6 +12138,24 @@ fn extract_md_section<'a>(md: &'a str, heading: &str) -> Option<&'a str> {
     start.map(|s| &md[s..])
 }
 
+/// #3039: the workflow DB the daemon's autoship Discord path may use. On a
+/// `daemon-only` host that DB is a frozen copy and the worker host's relay
+/// owns Discord, so every autoship method is inert there. The role is read
+/// on every call; an unreadable role fails closed the same way.
+fn wiki_autoship_db() -> anyhow::Result<PathBuf> {
+    match autoship_host_role() {
+        Ok(autopr_host_role::HostRole::DaemonOnly) => anyhow::bail!("autoship-hosted-remotely"),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "autopr-host-role-invalid: autoship Discord path inert");
+            anyhow::bail!("autoship-hosted-remotely");
+        }
+    }
+    #[cfg(test)]
+    if let Some(path) = autoship_role_override::db_path() { return Ok(path); }
+    Ok(autoship_workflow::default_path())
+}
+
 #[async_trait]
 impl QueryHandler for WikiQuerier {
     fn turn_cancellation(&self,session:&str)->Option<CancellationToken> {
@@ -12112,28 +12165,31 @@ impl QueryHandler for WikiQuerier {
         imessage_owner::owner_command(self,ctx,text).await
     }
     fn autoship_bound(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<bool> {
-        autoship_discord_command::gateway_bound(&autoship_workflow::default_path(), context)
+        let Ok(db) = wiki_autoship_db() else { return Ok(false) };
+        autoship_discord_command::gateway_bound(&db, context)
     }
     async fn autoship_command(&self, context: &augmentagent_approval_discord::autoship::Context, text: &str)
         -> anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
-        autoship_discord_command::gateway_command(&self.repo_root, &autoship_workflow::default_path(), context, text).await
+        let Ok(db) = wiki_autoship_db() else { return Ok(None) };
+        autoship_discord_command::gateway_command(&self.repo_root, &db, context, text).await
     }
     fn autoship_acknowledged(&self, context: &augmentagent_approval_discord::autoship::Context, message: u64) -> anyhow::Result<()> {
-        autoship_discord_command::gateway_acknowledged(&autoship_workflow::default_path(), context, message)
+        autoship_discord_command::gateway_acknowledged(&wiki_autoship_db()?, context, message)
     }
-    fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {autoship_discord_command::ack_uncertain(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {autoship_discord_command::progress_uncertain(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {autoship_discord_command::progress_pending(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&autoship_workflow::default_path(),delivery)}
-    fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&autoship_workflow::default_path(),delivery,message)}
-    fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&autoship_workflow::default_path(),delivery,retry_after_ms)}
-    fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&autoship_workflow::default_path(),delivery)}
-    fn autoship_progress_status_lost(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<()> {autoship_discord_command::progress_status_lost(&autoship_workflow::default_path(),delivery)}
+    fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::ack_uncertain(&db,bot,owner)}
+    fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_uncertain(&db,bot,owner)}
+    fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_pending(&db,bot,owner)}
+    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&wiki_autoship_db()?,delivery,message)}
+    fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&wiki_autoship_db()?,delivery,retry_after_ms)}
+    fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_status_lost(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<()> {autoship_discord_command::progress_status_lost(&wiki_autoship_db()?,delivery)}
     fn autoship_pending(&self, bot: u64, owner: u64) -> anyhow::Result<Vec<augmentagent_approval_discord::autoship::Context>> {
-        autoship_discord_command::gateway_pending(&autoship_workflow::default_path(), bot, owner)
+        let Ok(db) = wiki_autoship_db() else { return Ok(Vec::new()) };
+        autoship_discord_command::gateway_pending(&db, bot, owner)
     }
     fn autoship_claim_ack(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
-        autoship_discord_command::gateway_claim_ack(&autoship_workflow::default_path(), context)
+        autoship_discord_command::gateway_claim_ack(&wiki_autoship_db()?, context)
     }
     fn attach_voice_tools(&self, service: Arc<augmentagent_approval_discord::voice_tool::VoiceToolService>) {
         let _ = self.voice_tools.set(service);

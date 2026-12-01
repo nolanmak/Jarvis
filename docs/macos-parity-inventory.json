@@ -1549,6 +1549,20 @@
     "evidence": null
   },
   {
+    "id": "installer:install-autoship-worker-host.sh",
+    "source": "scripts/install-autoship-worker-host.sh",
+    "linux_baseline": "Linux install-autoship-worker-host.sh installs the worker-only host's managed timers (worker updater, autopr-health, disk prune, stale-PR sweep, Discord relay) on the pinned build; it refuses unless the host role is worker-only.",
+    "macos_target": "Mac is not a worker-only host; the installer refuses off worker-only and a launchd equivalent is not implemented.",
+    "prerequisites": [
+      "feature-specific runtime",
+      "private test home"
+    ],
+    "owner_issue": "https://github.com/Ship-Systems/Jarvis/issues/3043",
+    "test_plan": "Run scripts/tests/install-autoship-worker-host.test.sh against stubbed systemd in a disposable home; implement a launchd schedule before claiming macOS parity.",
+    "status": "gap",
+    "evidence": null
+  },
+  {
     "id": "installer:install-autoupdate.sh",
     "source": "scripts/install-autoupdate.sh",
     "linux_baseline": "Linux install-autoupdate.sh installs or removes its matching component.",
@@ -4286,6 +4300,20 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET /web/turns/:id/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/activity:GET:/web/turns/:id/activity",
+    "source": "src/web/activity.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/activity with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/activity with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/activity in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },

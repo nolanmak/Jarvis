@@ -1,7 +1,6 @@
 //! Derived `index.md` (#642).
 //!
-//! The index is a *generated* catalog of every page under `people/`,
-//! `threads/`, and `projects/` — never hand-kept. Ingest used to ask the
+//! The index is a *generated* catalog of the core wiki directories — never hand-kept. Ingest used to ask the
 //! model to append an entry per new page (step 4 of the ingest workflow),
 //! which drifted structurally: failures were warn-only and coverage never
 //! converged. This module regenerates the whole file from the pages on
@@ -29,9 +28,10 @@ use crate::migrate::split_frontmatter;
 /// the safe direction, never fresh).
 pub type FirstSeenResolver<'a> = &'a (dyn Fn(&str) -> Option<i64> + 'a);
 
-/// Section order in the generated file. Matches `WikiLayout::bootstrap`.
-const SECTIONS: &[(&str, &str)] = &[
+/// Core directories whose navigation files this module owns.
+pub const SECTIONS: &[(&str, &str)] = &[
     ("People", "people"),
+    ("Organizations", "orgs"),
     ("Threads", "threads"),
     ("Projects", "projects"),
     ("Finance", "finance"),
@@ -50,6 +50,7 @@ const NO_SUMMARY: &str = "(no summary)";
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IndexStats {
     pub people: usize,
+    pub orgs: usize,
     pub threads: usize,
     pub projects: usize,
     pub finance: usize,
@@ -61,7 +62,7 @@ pub struct IndexStats {
 
 impl IndexStats {
     pub fn total(&self) -> usize {
-        self.people + self.threads + self.projects + self.finance
+        self.people + self.orgs + self.threads + self.projects + self.finance
     }
 }
 
@@ -72,54 +73,86 @@ impl IndexStats {
 /// write through each other's handle — last rename wins, each rename is
 /// whole. Names keep the `.tmp` suffix the wiki repo's `.gitignore` covers.
 pub fn rebuild_index(root: &Path, resolve: FirstSeenResolver) -> Result<IndexStats> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let (doc, stats) = render_index(root, resolve)?;
-    let tmp = root.join(format!(
-        "index.md.{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let dst = root.join("index.md");
-    std::fs::write(&tmp, &doc).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, &dst).map_err(|e| {
-        // Never leave a stray temp behind on failure — the wiki dir is
-        // the owner's browsable KB.
-        let _ = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("rename {} -> {}: {e}", tmp.display(), dst.display())
-    })?;
-    Ok(stats)
-}
-
-/// Render the full index document from the pages on disk without writing.
-pub fn render_index(root: &Path, resolve: FirstSeenResolver) -> Result<(String, IndexStats)> {
+    let current = match std::fs::read_to_string(root.join("index.md")) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut doc = match split_frontmatter(&current) {
+        Some((_, end)) => format!("{}\n\n", &current[..end + 3]),
+        None => String::new(),
+    };
+    doc.push_str("# Wiki Index\n\n");
     let mut stats = IndexStats::default();
-    let mut doc = String::from(
-        "# Wiki Index\n\n*Derived from the pages on disk by `augmentagent wiki index --rebuild`. \
-         Do not edit by hand — edits are overwritten on the next rebuild. \
-         `facts as of` = newest cited evidence (`emails.firstSeenAt`) or owner \
-         verification; `facts unknown` = no cited message resolved (never \
-         assume fresh).*\n",
-    );
-
-    for (title, dir) in SECTIONS {
+    for &(title, dir) in SECTIONS {
+        let path = root.join(dir);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
         let entries = collect_entries(root, dir, resolve, &mut stats.unreadable)?;
-        match *dir {
+        match dir {
             "people" => stats.people = entries.len(),
+            "orgs" => stats.orgs = entries.len(),
             "threads" => stats.threads = entries.len(),
             "projects" => stats.projects = entries.len(),
             "finance" => stats.finance = entries.len(),
             _ => unreachable!(),
         }
-        doc.push_str(&format!("\n## {title}\n\n"));
-        for (rel, summary) in entries {
-            doc.push_str(&format!("- [{rel}]({rel}) — {summary}\n"));
+        let mut section = format!("# {title}\n\n");
+        for (name, summary) in &entries {
+            section.push_str(&format!("- [{name}]({name}) — {summary}\n"));
         }
+        write_index(&path, &section)?;
+        doc.push_str(&format!(
+            "- [{title}]({dir}/index.md) — {} concepts\n",
+            entries.len()
+        ));
     }
 
-    Ok((doc, stats))
+    // These sections have independent producers. Link to their existing
+    // index, or to the directory when it has no dedicated index.
+    for (title, dir) in [
+        ("About the owner", "about"),
+        ("Deliverables", "deliverables"),
+        ("Preferences", "preferences"),
+        ("Journal", "journal"),
+        ("Scans", "scans"),
+    ] {
+        let path = root.join(dir);
+        if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            let target = if path
+                .join("index.md")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            {
+                format!("{dir}/index.md")
+            } else {
+                format!("{dir}/")
+            };
+            doc.push_str(&format!("- [{title}]({target})\n"));
+        }
+    }
+    write_index(root, &doc)?;
+    Ok(stats)
 }
 
-/// Walk `<root>/<dir>/*.md` and produce `(relative_path, summary · freshness)`
+fn write_index(dir: &Path, doc: &str) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        "index.md.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let dst = dir.join("index.md");
+    std::fs::write(&tmp, doc).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("rename {} -> {}: {e}", tmp.display(), dst.display())
+    })?;
+    Ok(())
+}
+
+/// Walk `<root>/<dir>/*.md` and produce `(filename, summary · freshness)`
 /// pairs, sorted by path for a deterministic, diff-friendly output.
 fn collect_entries(
     root: &Path,
@@ -138,19 +171,21 @@ fn collect_entries(
     for ent in rd {
         let ent = ent.with_context(|| format!("read_dir entry in {}", abs.display()))?;
         let path = ent.path();
-        if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+        if !ent.file_type()?.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             *unreadable += 1;
             continue;
         };
-        let rel = format!("{dir}/{name}");
+        if matches!(name, "index.md" | "log.md") {
+            continue;
+        }
         match std::fs::read_to_string(&path) {
             Ok(page) => {
                 let summary = derive_summary(&page).unwrap_or_else(|| NO_SUMMARY.to_string());
                 let marker = freshness_marker(&page, resolve);
-                entries.push((rel, format!("{summary} · {marker}")));
+                entries.push((name.to_owned(), format!("{summary} · {marker}")));
             }
             Err(_) => *unreadable += 1,
         }
@@ -304,16 +339,22 @@ mod tests {
         assert_eq!(stats.projects, 1);
         assert_eq!(stats.unreadable, 0);
 
-        let doc = std::fs::read_to_string(root.join("index.md")).unwrap();
-        let ada = doc.find("- [people/ada.md](people/ada.md) — ").unwrap();
-        let zed = doc.find("- [people/zed.md](people/zed.md) — ").unwrap();
+        let root_index = std::fs::read_to_string(root.join("index.md")).unwrap();
+        assert!(root_index.contains("[People](people/index.md)"));
+        assert!(!root_index.contains("ada.md"));
+        let doc = ["people", "threads", "projects"]
+            .iter()
+            .map(|dir| std::fs::read_to_string(root.join(dir).join("index.md")).unwrap())
+            .collect::<String>();
+        let ada = doc.find("- [ada.md](ada.md) — ").unwrap();
+        let zed = doc.find("- [zed.md](zed.md) — ").unwrap();
         assert!(ada < zed, "entries must be sorted by path");
         assert!(
-            doc.contains("- [people/ada.md](people/ada.md) — Ada Lovelace, mathematician at Analytical Engines Ltd. · facts as of 2026-04-18"),
+            doc.contains("- [ada.md](ada.md) — Ada Lovelace, mathematician at Analytical Engines Ltd. · facts as of 2026-04-18"),
             "resolved sources must stamp the freshness column: {doc}"
         );
-        assert!(doc.contains("- [threads/t1.md](threads/t1.md) — Re: contract · facts unknown"));
-        assert!(doc.contains("- [projects/q2.md](projects/q2.md) — Q2 launch. · facts unknown"));
+        assert!(doc.contains("- [t1.md](t1.md) — Re: contract · facts unknown"));
+        assert!(doc.contains("- [q2.md](q2.md) — Q2 launch. · facts unknown"));
         assert!(!doc.contains("notes.txt"));
         let leftover_tmp = std::fs::read_dir(root)
             .unwrap()
@@ -340,10 +381,33 @@ mod tests {
             !doc.contains("gone.md"),
             "stale entries must not survive a rebuild"
         );
-        assert!(doc.contains("here.md"));
-        // threads/ and projects/ don't exist — sections render empty.
-        assert!(doc.contains("## Threads"));
-        assert!(doc.contains("## Projects"));
+        assert!(doc.contains("people/index.md"));
+        assert!(!doc.contains("threads/index.md"));
+        let section = std::fs::read_to_string(root.join("people/index.md")).unwrap();
+        assert!(section.contains("here.md"));
+    }
+
+    #[test]
+    fn preserves_root_metadata_and_lists_organizations_in_their_own_index() {
+        let td = TempDir::new().unwrap();
+        let root = td.path();
+        let header = "---\nokf_version: \"0.3\"\nx-jarvis-label: test\n---";
+        write(root, "index.md", &format!("{header}\n# Old root\n"));
+        write(
+            root,
+            "orgs/example.md",
+            "---\ntype: Organization\nkind: org\n---\n# Example\n",
+        );
+        write(root, "orgs/log.md", "# History\n");
+
+        let stats = rebuild_index(root, &|_| None).unwrap();
+        assert_eq!(stats.orgs, 1);
+        let index = std::fs::read_to_string(root.join("index.md")).unwrap();
+        assert!(index.starts_with(header));
+        assert!(index.contains("[Organizations](orgs/index.md)"));
+        let section = std::fs::read_to_string(root.join("orgs/index.md")).unwrap();
+        assert!(section.contains("[example.md](example.md)"));
+        assert!(!section.contains("log.md"));
     }
 
     #[test]
@@ -352,9 +416,9 @@ mod tests {
         let root = td.path();
         write(root, "people/blank.md", "---\nkind: person\n---\n");
         rebuild_index(root, &|_| None).unwrap();
-        let doc = std::fs::read_to_string(root.join("index.md")).unwrap();
+        let doc = std::fs::read_to_string(root.join("people/index.md")).unwrap();
         assert!(doc.contains(&format!(
-            "- [people/blank.md](people/blank.md) — {NO_SUMMARY} · facts unknown"
+            "- [blank.md](blank.md) — {NO_SUMMARY} · facts unknown"
         )));
     }
 
@@ -368,8 +432,8 @@ mod tests {
             "---\nkind: project\nstatus: deprecated\nsources: [aa11]\n---\n\nRetired effort.\n",
         );
         rebuild_index(root, &|_| Some(1776549330000)).unwrap();
-        let doc = std::fs::read_to_string(root.join("index.md")).unwrap();
-        assert!(doc.contains("- [projects/old.md](projects/old.md) — Retired effort. · deprecated"));
+        let doc = std::fs::read_to_string(root.join("projects/index.md")).unwrap();
+        assert!(doc.contains("- [old.md](old.md) — Retired effort. · deprecated"));
     }
 }
 
@@ -384,7 +448,7 @@ mod finance_tests {
             "---\nkind: finance\nsources: [plaid/production/item]\n---\n# Finance\n",
         )
         .unwrap();
-        let (index, stats) = super::render_index(d.path(), &|id| {
+        let stats = super::rebuild_index(d.path(), &|id| {
             if id == "plaid/production/item" {
                 Some(1788912000000)
             } else {
@@ -392,7 +456,8 @@ mod finance_tests {
             }
         })
         .unwrap();
-        assert!(index.contains("finance/plaid-production.md"));
+        let index = std::fs::read_to_string(d.path().join("finance/index.md")).unwrap();
+        assert!(index.contains("plaid-production.md"));
         assert!(index.contains("facts as of 2026-09-09"));
         assert_eq!(stats.total(), 1);
     }
