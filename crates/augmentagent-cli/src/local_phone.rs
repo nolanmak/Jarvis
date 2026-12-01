@@ -255,7 +255,7 @@ mod tests {
     #[tokio::test]
     async fn private_daemon_commands_and_text_persist_without_number_history_or_redial() {
         // Unix socket paths must fit even when managed build TMPDIR is long.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("phone-").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
         let origin = origin().unwrap();

@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn pr_dependency_is_fenced_read_only_and_released_by_actual_input_changes() {
         use crate::autoship_workflow::{Binding,WorkflowStore};
-        let root=tempfile::Builder::new().prefix("pr-readiness-").tempdir_in("/tmp").unwrap();let path=root.path().join("workflow.db");
+        let root=augmentagent_test_support::canonical_tempdir("pr-readiness-").unwrap();let path=root.path().join("workflow.db");
         let pr=adopted();let id=pr.workflow_id().unwrap();
         assert!(pr_dependency_base_at(&path,&pr).unwrap().is_none());assert!(!path.exists());
         let binding=Binding{head:pr.head.clone(),contract:"pr-request".into(),evidence_hash:"source-evidence".into()};
@@ -765,7 +765,7 @@ mod tests {
     }
     #[test]
     fn unchanged_dependencies_are_free_across_restart_and_release_on_owner_or_main_edit() {
-        let dir=tempfile::Builder::new().prefix("readiness-fixture-").tempdir_in("/tmp").unwrap();let path=dir.path().join("workflow.db");
+        let dir=augmentagent_test_support::canonical_tempdir("readiness-fixture-").unwrap();let path=dir.path().join("workflow.db");
         let original=issue();
         assert!(!blocked_at(&path,"repo",&original,"base-a").unwrap());assert!(!path.exists());
         {let conn=db(&path).unwrap();conn.execute("INSERT INTO issue_readiness_dependencies VALUES(?1,?2,?3,?4,'external_decision','protected evidence')",rusqlite::params!["repo",original.number,request_hash(&original),"base-a"]).unwrap();}
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn dependency_reader_refuses_symlink_and_nonprivate_database() {
         use std::os::unix::fs::{symlink,PermissionsExt};
-        let dir=tempfile::Builder::new().prefix("readiness-private-").tempdir_in("/tmp").unwrap();let path=dir.path().join("db");
+        let dir=augmentagent_test_support::canonical_tempdir("readiness-private-").unwrap();let path=dir.path().join("db");
         drop(db(&path).unwrap());let link=dir.path().join("link");symlink(&path,&link).unwrap();
         assert!(blocked_at(&link,"repo",&issue(),"base").is_err());
         std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o644)).unwrap();

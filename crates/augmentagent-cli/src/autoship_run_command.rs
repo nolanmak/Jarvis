@@ -74,7 +74,7 @@ fn with_current_status(path: &Path, mut admission: Value) -> Value {
     admission["status_reason"] = status["reason"].clone();
     admission
 }
-async fn submit(repo: &Path, path: &Path, args: &RunArgs) -> (i32, Value) {
+pub(crate) async fn submit(repo: &Path, path: &Path, args: &RunArgs) -> (i32, Value) {
     let request = Request {
         repository: args.repo.clone(),
         target: match (args.issue, args.pr) {
@@ -95,7 +95,7 @@ async fn submit(repo: &Path, path: &Path, args: &RunArgs) -> (i32, Value) {
             Milestone::Merged
         },
     };
-    let request = match request.normalized() {
+    let request = match crate::self_improve::targeted::canonical_request(&request) {
         Ok(r) => r,
         Err(e) => return failure(2, "invalid-target", e),
     };

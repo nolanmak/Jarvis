@@ -218,6 +218,53 @@ test("Access mode: missing header is 401 for API/htmx/SSE and 302 to Access logi
   assert.equal(nav.redirect, `https://${TEAM}/cdn-cgi/access/login/dash.example.com`);
 });
 
+// A token Access issued but Jarvis refuses must not bounce back to the Access
+// login: Access would admit the browser again at once (ERR_TOO_MANY_REDIRECTS).
+function captureWarn(t) {
+  const lines = [];
+  const orig = console.warn;
+  console.warn = (...a) => lines.push(a.join(" "));
+  t.after(() => { console.warn = orig; });
+  security.resetAccessRejectLog();
+  return lines;
+}
+const nav = (h = {}) => request({ headers: { accept: "text/html", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", ...h } });
+
+test("Access mode: a refused token on a navigation gets a 403 page and a log line, not a redirect loop", async (t) => {
+  useAccessMode();
+  const lines = captureWarn(t);
+  const out = await run(nav({ "cf-access-jwt-assertion": sign(K1, { email: "Other@Example.com" }) }));
+  assert.equal(out.status, 403);
+  assert.equal(out.redirect, undefined);
+  assert.match(out.body, /other@example\.com/);
+  assert.match(out.body, /allow list/);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /Access token rejected: reason=email email=other@example\.com GET \//);
+  const aud = await run(nav({ "cf-access-jwt-assertion": sign(K1, { aud: ["other-app"] }) }));
+  assert.equal(aud.status, 403);
+  assert.match(lines[1], /reason=aud/);
+});
+
+test("Access mode: an expired token still redirects to the Access login, and is logged", async (t) => {
+  useAccessMode();
+  const lines = captureWarn(t);
+  const out = await run(nav({ "cf-access-jwt-assertion": sign(K1, { exp: 1 }) }));
+  assert.equal(out.status, 302);
+  assert.equal(out.redirect, `https://${TEAM}/cdn-cgi/access/login/dash.example.com`);
+  assert.match(lines[0], /reason=expired/);
+});
+
+test("Access mode: no token is not logged; repeats of one reason are throttled", async (t) => {
+  useAccessMode();
+  const lines = captureWarn(t);
+  await run(nav());
+  await run(request());
+  assert.deepEqual(lines, [], "a request without a token is the normal login path");
+  const bad = sign(K1, { email: "intruder@example.com" });
+  for (let i = 0; i < 5; i++) await run(request({ headers: { "cf-access-jwt-assertion": bad } }));
+  assert.equal(lines.length, 1, "one line per reason per window");
+});
+
 test("Access mode: API key is still admitted", async () => {
   useAccessMode();
   assert.equal((await run(request({ headers: { authorization: `Bearer ${API_KEY}` } }))).allowed, true);

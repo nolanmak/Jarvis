@@ -168,7 +168,7 @@ async fn disabled_service_returns_structured_denial_and_verified_close() {
     let root = tempfile::tempdir().unwrap();
     let service = ComputeService::start(service_config(root.path(), false))
         .await
-        .expect("private helper starts even without a VM when disabled");
+        .expect("a disabled task starts without a VM on any host");
     let result = service
         .execute(json!({"runtime":"python","dependencies":[],"code":"print(1)"}))
         .await
@@ -179,6 +179,25 @@ async fn disabled_service_returns_structured_denial_and_verified_close() {
     assert_eq!(finished["cleanupVerified"], true);
 }
 
+// Enabled compute needs pidfd ownership and /proc descriptor paths, so any
+// other host must refuse the task instead of running it unprotected.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn enabled_compute_fails_closed_off_linux() {
+    use augmentagent_channel_core::code_mode::compute::ComputeService;
+    let root = tempfile::tempdir().unwrap();
+    let error = ComputeService::start(service_config(root.path(), true))
+        .await
+        .err()
+        .expect("enabled compute must fail closed without Linux KVM");
+    assert!(
+        error.to_string().starts_with("sandbox_unavailable:"),
+        "{error}"
+    );
+}
+
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn service_imports_selected_files_as_opaque_ids() {
     use augmentagent_channel_core::code_mode::compute::ComputeService;
@@ -201,6 +220,8 @@ async fn service_imports_selected_files_as_opaque_ids() {
     service.finish().await.unwrap();
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn real_dispatcher_preserves_denial_and_redacts_compute_trace() {
     use augmentagent_channel_core::code_mode::{
@@ -229,6 +250,8 @@ async fn real_dispatcher_preserves_denial_and_redacts_compute_trace() {
     service.finish().await.unwrap();
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires JARVIS_TEST_VM_CONFIG and an isolated JARVIS_TEST_COMPUTE_SCRATCH; run explicitly in VM acceptance QA"]
 async fn real_deno_rust_vm_artifact_round_trip() {
@@ -277,6 +300,8 @@ async fn real_deno_rust_vm_artifact_round_trip() {
     assert_eq!(outcome.trace.len(), 2);
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires real isolated VM configuration; run explicitly in VM lifecycle QA"]
 async fn dropped_compute_future_cancels_vm_and_verifies_cleanup() {
@@ -364,6 +389,8 @@ async fn stderr_flood_is_bounded_and_aborts_program_promptly() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn invalid_compute_requests_keep_typed_errors_and_allow_repair() {
     use augmentagent_channel_core::code_mode::{
@@ -400,6 +427,8 @@ async fn invalid_compute_requests_keep_typed_errors_and_allow_repair() {
     assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires isolated real VM configuration; cancellation during an active RPC"]
 async fn orchestration_log_overflow_cancels_active_vm_rpc() {
@@ -660,6 +689,8 @@ async fn crash_recovery(kill_helper: bool) {
     );
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires real VM configuration; verifies deadline result and subsequent task call"]
 async fn real_call_timeout_returns_typed_result_and_preserves_remaining_task_budget() {
@@ -843,6 +874,8 @@ async fn stalled_helper_cleanup(drop_call: bool) {
     }
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn helper_files_live_in_managed_storage_and_cleanup_pins_the_original_directory() {
     use augmentagent_channel_core::code_mode::compute::ComputeService;
@@ -893,6 +926,8 @@ async fn helper_files_live_in_managed_storage_and_cleanup_pins_the_original_dire
     );
 }
 
+// pidfd and /proc process pinning are Linux-only; the VM compute backend is too.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn compute_orchestration_files_are_owned_by_task_storage() {
     use augmentagent_channel_core::code_mode::compute::ComputeService;

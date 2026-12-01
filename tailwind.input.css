@@ -211,6 +211,102 @@
   .j-chip:hover { background: rgb(var(--j-elev)); }
   .j-chip:active { transform: scale(.96); }
 
+  /* Live activity of a running turn, and "Show work" after (activity.ts, web.js) */
+  .j-still { animation: none !important; }
+  .j-turn-clock { font-size: 12px; color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; }
+  .j-live { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 12px 12px 6px;
+    border: 1px solid rgb(var(--j-line)); border-radius: 14px; background: rgb(var(--j-panel)); position: relative; overflow: hidden; }
+  .j-live:not(.j-live-static)::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px;
+    background: linear-gradient(90deg, transparent, rgb(var(--j-accent)), transparent); background-size: 40% 100%;
+    background-repeat: no-repeat; animation: j-scan 1.6s ease-in-out infinite; }
+  .j-live-static { margin: 0; border: 0; border-top: 1px solid rgb(var(--j-line)); border-radius: 0; background: none; padding: 10px 12px 6px; }
+  .j-live-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .j-live-phase { font-size: 14px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .j-shimmer { color: transparent; background: linear-gradient(90deg, rgb(var(--j-muted)) 0%, rgb(var(--j-fg)) 45%, rgb(var(--j-muted)) 90%);
+    background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; animation: j-shimmer 2.2s linear infinite; }
+  .j-live-stats { display: flex; flex-wrap: wrap; gap: 6px; }
+  .j-live-stats:empty { display: none; }
+  .j-live-chip { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    color: rgb(var(--j-muted)); background: rgb(var(--j-elev)); font-variant-numeric: tabular-nums; }
+  .j-live-chip.is-error { color: rgb(var(--j-danger)); background: rgb(var(--j-danger) / .12); }
+  .j-live-screen { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .j-live-frame { position: relative; border-radius: 10px; overflow: hidden; border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-elev));
+    aspect-ratio: 16 / 10; max-height: 300px; }
+  .j-live-frame img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; transition: opacity .25s; }
+  .j-live-badge { display: none; position: absolute; top: 8px; left: 8px; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: #fff; background: rgb(0 0 0 / .6); }
+  .j-live-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--j-danger)); animation: j-pulse 1.2s ease-in-out infinite; }
+  .j-live-screen.is-live .j-live-badge { display: inline-flex; }
+  .j-live-caption { font-size: 12px; color: rgb(var(--j-muted)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* #3090: the live stream panel; empty until a frame or a note arrives. */
+  .j-stream { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .j-stream:not(:has(> :not([hidden]))) { display: none; }
+  .j-stream-note { padding: 0; font-size: 12px; }
+  .j-steps { display: flex; flex-direction: column; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
+  .j-steps:empty { display: none; }
+  .j-step { display: grid; grid-template-columns: 22px 1fr; column-gap: 10px; position: relative; padding: 4px 0 8px; animation: j-fade .2s ease-out; }
+  .j-step::before { content: ""; position: absolute; left: 10.5px; top: 26px; bottom: -4px; width: 1px; background: rgb(var(--j-line)); }
+  .j-step:last-child::before { display: none; }
+  .j-step-icon { width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; line-height: 1;
+    color: rgb(var(--j-muted)); background: rgb(var(--j-elev)); border: 1px solid rgb(var(--j-line)); position: relative; z-index: 1; }
+  .j-step[data-group="browser"] .j-step-icon { color: rgb(var(--j-accent)); }
+  .j-step.is-ok.j-step-tool .j-step-icon { color: rgb(var(--j-ok)); }
+  .j-step.is-error .j-step-icon { color: rgb(var(--j-danger)); border-color: rgb(var(--j-danger) / .5); }
+  .j-step.is-running .j-step-icon { color: rgb(var(--j-accent)); border-color: transparent; }
+  .j-step.is-running .j-step-icon::after { content: ""; position: absolute; inset: -1px; border-radius: 50%;
+    border: 2px solid rgb(var(--j-accent) / .25); border-top-color: rgb(var(--j-accent)); animation: j-spin .8s linear infinite; }
+  .j-step-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; padding-top: 2px; }
+  .j-step-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .j-step-title { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .j-step-title:empty { display: none; }
+  .j-step-time { margin-left: auto; flex: none; font-size: 11px; color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; }
+  .j-step-detail { font-size: 12px; color: rgb(var(--j-muted)); overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .j-step-thought .j-step-title { font-weight: 500; color: rgb(var(--j-muted)); font-style: italic; }
+  .j-step-note .j-step-detail { font-family: inherit; font-size: 13px; color: rgb(var(--j-fg)); -webkit-line-clamp: 4; }
+  .j-step-result { font-size: 12px; }
+  .j-step-result > summary { cursor: pointer; width: max-content; color: rgb(var(--j-faint)); font-size: 11px; font-weight: 600; padding: 2px 0; }
+  .j-step-result > summary:hover { color: rgb(var(--j-fg)); }
+  .j-step-result pre { margin-top: 4px; max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: 8px; background: rgb(var(--j-bg));
+    border: 1px solid rgb(var(--j-line)); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px; color: rgb(var(--j-muted)); }
+  .j-trace { margin-top: 6px; border: 1px solid rgb(var(--j-line)); border-radius: 12px; background: rgb(var(--j-panel)); min-width: 0; max-width: 680px; }
+  .j-trace-summary { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; cursor: pointer; font-size: 12px; }
+  .j-trace-label { font-weight: 600; color: rgb(var(--j-muted)); }
+  .j-trace[open] .j-trace-label, .j-trace-summary:hover .j-trace-label { color: rgb(var(--j-fg)); }
+  .j-trace-meta { color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: reduce) {
+    .j-live::before, .j-shimmer, .j-step.is-running .j-step-icon::after { animation: none; }
+    .j-shimmer { color: rgb(var(--j-fg)); background: none; }
+  }
+
+  /* Browser replay of a turn (#2845) */
+  .j-replay-slot { min-height: 1px; margin: -8px 0 0 38px; display: flex; flex-direction: column; gap: 6px; }
+  .j-replay-slot:empty { margin-top: -14px; }
+  .j-replay { border: 1px solid rgb(var(--j-line)); border-radius: 12px; background: rgb(var(--j-panel)); min-width: 0; }
+  .j-replay-summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; cursor: pointer; font-size: 13px; }
+  .j-replay-title { font-weight: 600; }
+  .j-replay-meta { color: rgb(var(--j-muted)); font-variant-numeric: tabular-nums; }
+  .j-replay-note { font-size: 13px; color: rgb(var(--j-muted)); padding: 0 12px; }
+  .j-replay-slot > .j-replay-note { padding: 0; }
+  .j-replay[open] > .j-replay-note { margin-bottom: 8px; }
+  .j-replay-strip { display: flex; gap: 6px; overflow-x: auto; padding: 4px 12px 10px; }
+  .j-replay-thumb { flex: none; width: 96px; height: 60px; border-radius: 6px; overflow: hidden; border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-elev)); }
+  .j-replay-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
+  .j-replay-player { padding: 0 12px 10px; min-width: 0; }
+  .j-replay-player:empty { display: none; }
+  .j-replay-steps { max-height: 320px; overflow-y: auto; padding: 0 6px 8px; border-top: 1px solid rgb(var(--j-line)); }
+  .j-replay-step { display: grid; grid-template-columns: 28px 1fr auto; column-gap: 8px; align-items: baseline; width: 100%; min-height: 36px;
+    padding: 6px; border-radius: 8px; text-align: left; font-size: 13px; }
+  .j-replay-step:hover { background: rgb(var(--j-elev)); }
+  .j-replay-seq { color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; text-align: right; }
+  .j-replay-what { min-width: 0; overflow-wrap: anywhere; }
+  .j-replay-tool { font-weight: 550; }
+  .j-replay-where, .j-replay-detail { color: rgb(var(--j-muted)); }
+  .j-replay-outcome { font-size: 12px; font-weight: 600; color: rgb(var(--j-muted)); }
+  .j-replay-ok { color: rgb(var(--j-ok)); }
+  .j-replay-error, .j-replay-denied { color: rgb(var(--j-danger)); }
+  .j-replay-time { grid-column: 2 / 4; font-size: 11px; color: rgb(var(--j-faint)); font-variant-numeric: tabular-nums; }
+
   /* Markdown answers: everything wraps or scrolls inside its own box. */
   .j-prose { overflow-wrap: anywhere; line-height: 1.6; }
   .j-prose > * + * { margin-top: .7em; }
@@ -223,6 +319,18 @@
   .j-prose pre { overflow-x: auto; padding: 12px 14px; border-radius: 10px; background: rgb(var(--j-panel)); border: 1px solid rgb(var(--j-line)); }
   .j-prose pre code { padding: 0; background: none; white-space: pre; overflow-wrap: normal; }
   .j-prose .attachment { font-size: 14px; color: rgb(var(--j-muted)); font-style: italic; }
+  .j-prose h3, .j-prose h4, .j-prose h5, .j-prose h6 { font-weight: 650; line-height: 1.3; }
+  .j-prose h3 { font-size: 1.2em; } .j-prose h4 { font-size: 1.1em; } .j-prose h5 { font-size: 1em; }
+  .j-prose h6 { font-size: .9em; color: rgb(var(--j-muted)); }
+  .j-prose * + :is(h3, h4, h5, h6) { margin-top: 1.1em; }
+  .j-prose .j-table { max-width: 100%; overflow-x: auto; border: 1px solid rgb(var(--j-line)); border-radius: 10px; }
+  .j-prose table { border-collapse: collapse; font-size: .94em; width: max-content; min-width: 100%; overflow-wrap: break-word; }
+  .j-prose th, .j-prose td { padding: 6px 12px; text-align: left; vertical-align: top; overflow-wrap: normal; border-bottom: 1px solid rgb(var(--j-line)); }
+  .j-prose th { font-weight: 650; background: rgb(var(--j-panel)); white-space: nowrap; }
+  .j-prose td { min-width: 6em; max-width: 20em; }
+  .j-prose tbody tr:last-child td { border-bottom: 0; }
+  .j-prose th + th, .j-prose td + td { border-left: 1px solid rgb(var(--j-line)); }
+  .j-prose .align-center { text-align: center; } .j-prose .align-right { text-align: right; }
 
   /* Composer: pinned to the bottom of the chat pane inside the dvh layout. */
   .j-composer-wrap { flex: none; padding: 8px 12px 10px; background: linear-gradient(to bottom, rgb(var(--j-bg) / 0), rgb(var(--j-bg)) 30%); }
@@ -254,7 +362,7 @@
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); animation: j-fade .2s ease-out; }
   .j-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; color: rgb(var(--j-muted)); }
   .j-tag { flex: none; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; background: rgb(var(--j-elev)); color: rgb(var(--j-fg)); }
-  .j-card-to { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .j-card-to { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .j-card-time { flex: none; font-size: 12px; color: rgb(var(--j-faint)); }
   .j-card-subject { font-weight: 600; overflow-wrap: anywhere; }
   .j-card-preview { position: relative; max-height: 9.6em; overflow: hidden; padding: 10px 12px; border-radius: 10px; cursor: pointer;
@@ -268,12 +376,32 @@
   .j-revise { display: flex; flex-direction: column; gap: 8px; }
   .j-revise[hidden] { display: none; }
   .j-revise .j-btn-text { justify-content: center; }
+  /* #2816 — Schedule picker, proposed send time, Scheduled section */
+  .j-schedule { display: flex; flex-direction: column; gap: 8px; }
+  .j-schedule[hidden] { display: none; }
+  .j-schedule-label { font-size: 13px; color: rgb(var(--j-muted)); }
+  .j-schedule-presets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .j-schedule-presets .j-chip { justify-content: center; border-radius: 10px; }
+  .j-schedule-custom { display: flex; gap: 8px; }
+  .j-schedule-custom .j-input { flex: 1; min-width: 0; }
+  .j-card-sends, .j-card-when { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 550; color: rgb(var(--j-warn)); }
+  .j-card-when { font-size: 15px; color: rgb(var(--j-fg)); }
+  .j-card-sends .j-icon, .j-card-when .j-icon { width: 16px; height: 16px; flex: none; }
+  .j-scheduled { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; }
+  .j-scheduled .j-section { padding: 6px 2px 0; }
+  .j-card-scheduled { border-style: dashed; }
+  .j-badge.j-badge-quiet { background: rgb(var(--j-elev)); color: rgb(var(--j-muted)); }
+  .j-card-scheduled .j-card-actions .j-btn-solid { flex-basis: 100%; }
+  .j-btn-danger { color: rgb(var(--j-danger)); }
   .j-body .j-input:focus-visible, .j-body .j-search input:focus-visible { outline: none; }
   .j-note, .j-copy-text { height: auto; padding: 10px 12px; resize: vertical; line-height: 1.5; }
   .j-badge { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px;
     font-size: 11px; font-weight: 700; vertical-align: middle; background: rgb(var(--j-solid)); color: #fff; }
   .j-badge:empty { display: none; }
   .j-rail .j-rail-toggle { font-size: 22px; }
+  .j-rail-toggle { position: relative; }
+  .j-toggle-badge { position: absolute; top: 2px; right: 0; pointer-events: none; }
+  .j-rail-backdrop { display: none; position: fixed; inset: 0; z-index: 39; background: rgb(0 0 0 / .45); animation: j-dim .16s ease-out; }
   .j-tabbar .j-badge { position: absolute; top: 6px; left: calc(50% + 6px); }
   .j-outcome { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 14px; overflow-wrap: anywhere;
     background: rgb(var(--j-bg)); border: 1px solid rgb(var(--j-line)); border-left: 3px solid rgb(var(--j-ok)); animation: j-pop .16s ease-out; }
@@ -297,9 +425,15 @@
     .j-composer-wrap { padding: 8px 24px 14px; }
     .j-log { padding: 28px 24px 8px; gap: 16px; }
   }
+  /* Small laptops, split screen, tablets in landscape: the sidebar narrows and
+     the rail becomes an overlay drawer, closed until the header toggle opens
+     it, so the chat column keeps at least 480 px. Esc or the backdrop closes it. */
   @media (min-width: 768px) and (max-width: 1199px) {
-    [data-rail="auto"] .j-rail { display: none; }
-    [data-rail="open"] .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; box-shadow: var(--j-shadow); }
+    .j-app { grid-template-columns: clamp(220px, 24vw, 280px) minmax(0, 1fr); }
+    .j-rail { position: fixed; z-index: 40; top: 0; right: 0; bottom: 0; display: none; width: min(360px, calc(100vw - 64px));
+      box-shadow: var(--j-shadow); animation: j-drawer .16s ease-out; }
+    [data-rail="open"] .j-rail { display: flex; }
+    [data-rail="open"] .j-rail-backdrop { display: block; }
   }
   @media (max-width: 767px) { .j-rail-toggle { display: none; } }
   @media (hover: hover) and (pointer: fine) {
@@ -310,7 +444,7 @@
     .j-body { font-size: 14px; }
     .j-composer-hint { display: block; }
     .j-chip { min-height: 32px; padding: 0 12px; font-size: 13px; }
-    .j-card-actions .j-btn-text, .j-revise .j-btn-text { min-height: 34px; font-size: 13px; }
+    .j-card-actions .j-btn-text, .j-revise .j-btn-text, .j-schedule .j-btn-text { min-height: 34px; font-size: 13px; }
     .j-menu-panel > *, .j-option, .j-link-btn { min-height: 38px; font-size: 14px; }
   }
   @media (prefers-reduced-motion: reduce) {
@@ -319,4 +453,9 @@
 }
 @keyframes j-pop { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
 @keyframes j-pulse { 50% { opacity: .35; } }
+@keyframes j-dim { from { opacity: 0; } }
+@keyframes j-drawer { from { transform: translateX(24px); opacity: 0; } }
 @keyframes j-fade { from { opacity: 0; transform: translateY(4px); } }
+@keyframes j-scan { from { background-position: -40% 0; } to { background-position: 140% 0; } }
+@keyframes j-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@keyframes j-spin { to { transform: rotate(360deg); } }
