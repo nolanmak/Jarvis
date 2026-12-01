@@ -39,6 +39,27 @@ check "no pin, nothing to bootstrap from: nothing"           "$(autoship_pin_dec
 check "unpinned while a pinned build is installed: unpin"    "$(autoship_pin_decision main "$A" 1 "$B")" unpin
 check "unpinned and already following main: nothing"         "$(autoship_pin_decision main main 1 "$B")" none
 
+# #3037 — a daemon-only host builds no pinned worker; an invalid host role
+# refuses (even over AUGMENTAGENT_AUTOSHIP_PIN=on); absent/combined/worker-only
+# keep today's switch.
+echo "autoship pin host role (#3037):"
+ROLE_HOME=$(mktemp -d)
+pin_enabled() {
+  # $1 role file content ('-' = no file), then extra env for the switch.
+  local content="$1"; shift
+  rm -rf "$ROLE_HOME/augmentagent"
+  if [ "$content" != - ]; then mkdir -p "$ROLE_HOME/augmentagent"; printf '%s' "$content" > "$ROLE_HOME/augmentagent/autopr-host-role"; fi
+  env -u AUGMENTAGENT_AUTOSHIP_PIN XDG_CONFIG_HOME="$ROLE_HOME" "$@" \
+    bash -c '. "$0"; if autoship_pin_enabled; then echo on; else echo off; fi' "$REPO_ROOT/scripts/lib/autoship-pin.sh" 2>&1
+}
+check "absent role: pinning follows the switch"              "$(pin_enabled - AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "combined role: pinning follows the switch"            "$(pin_enabled $'combined\n' AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "worker-only role: pinning follows the switch"         "$(pin_enabled worker-only AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "absent role, switch off: off"                         "$(pin_enabled - AUGMENTAGENT_AUTOSHIP_PIN=off)" off
+check "daemon-only role: no pinned build, even when on"      "$(pin_enabled $'daemon-only\n' AUGMENTAGENT_AUTOSHIP_PIN=on)" off
+check "invalid role: refused"                                "$(pin_enabled bogus AUGMENTAGENT_AUTOSHIP_PIN=on | cut -d: -f1 | tr '\n' ' ')" 'autopr-host-role-invalid off '
+rm -rf "$ROLE_HOME"
+
 # --- the GitHub lookup's curl fallback (#2580) ------------------------------
 # gh is preferred, so a stub that fails sends every case down the fallback,
 # where the credential is handed to curl on stdin: the curl stub prints the
@@ -70,7 +91,7 @@ make_case() {
   cp "$REPO_ROOT/scripts/check-for-updates.sh" "$REPO_ROOT/scripts/autoship-pin.sh" \
      "$REPO_ROOT/scripts/recover-autopr-worker.py" "$REPO_ROOT/scripts/secure-release-executables.py" "$TMP/work/scripts/"
   cp "$REPO_ROOT/scripts/lib/service-restart.sh" "$REPO_ROOT/scripts/lib/update-build.sh" \
-     "$REPO_ROOT/scripts/lib/autoship-pin.sh" "$TMP/work/scripts/lib/"
+     "$REPO_ROOT/scripts/lib/autoship-pin.sh" "$REPO_ROOT/scripts/lib/autopr-host-role.sh" "$TMP/work/scripts/lib/"
   printf 'import sys; sys.exit(0)\n' > "$TMP/work/scripts/pdf-runtime.py"
   printf '#!/bin/sh\nexec ./target/release/augmentagent "$@"\n' > "$TMP/work/scripts/run-rs.sh"
   # Provisioning is tested on its own (autopr_worker_install_test.py); here
