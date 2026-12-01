@@ -405,6 +405,8 @@ class LauncherUserNamespaceTests(Fixture):
         for gid in (0, GID):
             self.users[SANDBOX_UID] = ('/nonexistent', gid)
             self.assertRefused(['run', str(self.bundle), ID])
+        del self.users[SANDBOX_UID]  # the configured user was removed from the host
+        self.assertRefused(['run', str(self.bundle), ID])
 
     def test_caller_cannot_supply_a_user_namespace_or_mappings(self):
         cfg = self.build_config()

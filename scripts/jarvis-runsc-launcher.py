@@ -387,7 +387,10 @@ def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_
             teardown(root, mounted_fn, umount_fn)
             check(not os.path.lexists(root), 'state remains')
             return 0
-        caller, sandbox_user = passwd(uid), passwd(sandbox_uid)
+        try:
+            caller, sandbox_user = passwd(uid), passwd(sandbox_uid)
+        except KeyError:
+            raise Refused('passwd') from None
         check(sandbox_uid != uid and sandbox_user.pw_gid not in (0, caller.pw_gid), 'sandbox uid')
         uid_maps, gid_maps = id_maps(uid, caller.pw_gid, sandbox_uid, sandbox_user.pw_gid)
         sandbox = os.path.join(clean_abs(caller.pw_dir, 'home'), SANDBOX_REL)
