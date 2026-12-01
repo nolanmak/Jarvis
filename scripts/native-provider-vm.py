@@ -388,8 +388,10 @@ def short_channel_endpoint():
 
 
 class Channel:
-    def __init__(self, connection):
-        self.connection = connection
+    """JSON-line frames over a (reader, writer) pair of binary file objects."""
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
         self.lock = threading.Lock()
 
     def send(self, frame):
@@ -397,20 +399,27 @@ class Channel:
         if len(data) > MAX_FRAME:
             raise ValueError('native VM frame exceeds limit')
         with self.lock:
-            self.connection.sendall(data)
+            self.writer.write(data)
+            self.writer.flush()
 
     def receive(self):
-        with self.connection.makefile('rb') as stream:
-            while True:
-                raw = stream.readline(MAX_FRAME + 1)
-                if not raw:
-                    return
-                if len(raw) > MAX_FRAME or not raw.endswith(b'\n'):
-                    raise ValueError('invalid native VM frame')
-                frame = json.loads(raw)
-                if not isinstance(frame, dict) or not isinstance(frame.get('type'), str):
-                    raise ValueError('invalid native VM frame type')
-                yield frame
+        while True:
+            raw = self.reader.readline(MAX_FRAME + 1)
+            if not raw:
+                return
+            if len(raw) > MAX_FRAME or not raw.endswith(b'\n'):
+                raise ValueError('invalid native VM frame')
+            frame = json.loads(raw)
+            if not isinstance(frame, dict) or not isinstance(frame.get('type'), str):
+                raise ValueError('invalid native VM frame type')
+            yield frame
+
+    def close(self):
+        for stream in (self.reader, self.writer):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 def jwt_identity(token):
@@ -951,19 +960,17 @@ def main(spec_path):
                'gateway': guest_config, 'mcp': bool(spec.get('mcp_argv')), 'auth_relative': spec['auth_relative']}
         entries = boot_entries(config, job, seed, Path(__file__).with_name('native-provider-vm-guest.py'),
                                Path(__file__).with_name('native-provider-gateway.py'), certificates)
-        image = private / 'initrd.gz'
-        write_boot_image(image, entries, vm.initrd)
-        command = vm.qemu_command(config, image, [('runtime', Path(spec['guest_runtime']), True), ('provider', binary, True)], None)
-        command[command.index('-serial') + 1] = 'null'
-        command.extend(['-device', 'virtio-serial-pci', '-chardev',
-                        f'socket,id=native,path={endpoint},server=on,wait=off', '-device',
-                        'virtserialport,chardev=native,name=org.jarvis.native.control'])
-        environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir']}
-        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sandbox = vm.sandbox
+        launch = sandbox.prepare(sandbox.Spec(
+            runtime=config, mode='native', entries=entries, memory_mb=config['memory_mb'], private_dir=private,
+            mounts=[('runtime', Path(spec['guest_runtime']), True), ('provider', binary, True)],
+            stdio={'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL},
+            write_image=lambda path, items: write_boot_image(path, items, vm.initrd),
+            qemu_argv=vm.qemu_command, environment={'PATH': os.defpath}, channel_endpoint=endpoint))
+        process = sandbox.start(launch)
         bridge = None
         gateway = None
-        channel_socket = socket.socket(socket.AF_UNIX)
+        channel = None
         phase = 'channel_startup'
         frame_counts = {}
         admitted = False
@@ -973,18 +980,7 @@ def main(spec_path):
         quiescence = None
         exit_code = None
         try:
-            deadline = time.monotonic() + 30
-            while True:
-                if process.poll() is not None:
-                    raise RuntimeError('native VM could not boot')
-                try:
-                    channel_socket.connect(str(endpoint))
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    if time.monotonic() > deadline:
-                        raise TimeoutError('native VM channel admission timed out')
-                    time.sleep(0.02)
-            channel = Channel(channel_socket)
+            channel = Channel(*sandbox.channel(launch, process))
             diagnostic_path = Path(spec_path).parent / 'gateway-route-denials.jsonl' if spec.get('probe_route_diagnostics') is True else None
             gateway = gateway_module.HostGateway(spec['gateway'], channel.send, diagnostic_path=diagnostic_path,
                 refresh_checkpoint=refresh_checkpoint)
@@ -997,10 +993,7 @@ def main(spec_path):
                     channel.send({'type': 'mcp_end'})
                 threading.Thread(target=bridge_output, daemon=True).start()
                 def bridge_failed():
-                    try:
-                        channel_socket.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                    sandbox.abort_channel(channel.reader, channel.writer)
                 def bridge_write(data):
                     bridge.stdin.write(data)
                     bridge.stdin.flush()
@@ -1172,7 +1165,8 @@ def main(spec_path):
         finally:
             if gateway is not None:
                 gateway.close()
-            channel_socket.close()
+            if channel is not None:
+                channel.close()
             os.close(lock_fd)
             if bridge is not None:
                 bridge.terminate()
