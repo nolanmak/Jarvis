@@ -16,11 +16,17 @@ fn declaration() -> String {
                 "steps":[{"command_id":"autoship-fixture/arithmetic/0"}]}}}}})).expect("compiled fixture contract")
 }
 
+/// The disposable root in canonical form: `/tmp` is a symlink to `/private/tmp`
+/// on macOS, where a canonical fixture path never starts with the literal.
+fn disposable_root() -> Result<PathBuf> {
+    Ok(std::fs::canonicalize("/tmp")?)
+}
+
 /// Controller fixture construction, before the baseline commit. The file is not
 /// a way to select authority: production and unscoped tests ignore it entirely.
 pub(in crate::self_improve) fn install(root: &Path) -> Result<()> {
     ensure!(
-        root.canonicalize()?.starts_with("/tmp"),
+        root.canonicalize()?.starts_with(disposable_root()?),
         "disposable fixture must be under /tmp"
     );
     let path = root.join(WORKFLOW_PATH);
@@ -40,7 +46,7 @@ pub(in crate::self_improve) async fn scope<F: std::future::Future>(
 ) -> Result<F::Output> {
     let root = root.canonicalize()?;
     ensure!(
-        root.starts_with("/tmp"),
+        root.starts_with(disposable_root()?),
         "CI fixture scope cannot authorize a production checkout"
     );
     let common = git(&root, &["rev-parse", "--git-common-dir"]).await?;
@@ -80,13 +86,14 @@ pub(in crate::self_improve) fn selected(root: &Path) -> Result<Option<String>> {
 
 #[tokio::test]
 async fn fixture_authority_is_compiled_scoped_and_cannot_be_selected_by_candidate_files() {
-    let directory = tempfile::Builder::new()
-        .prefix("ci-fixture-authority-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = augmentagent_test_support::canonical_tempdir("ci-fixture-authority-").unwrap();
     let root = directory.path();
     git(root, &["init", "-q"]).await.unwrap();
     install(root).unwrap();
+    assert!(
+        install(Path::new("/")).is_err(),
+        "a root outside the disposable temporary directory cannot host the fixture"
+    );
     assert_eq!(contract_for(root).unwrap(), CONTRACT);
     let sibling = root.to_path_buf();
     scope(root, async {
