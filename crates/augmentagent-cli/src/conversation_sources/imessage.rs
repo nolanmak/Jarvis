@@ -21,6 +21,9 @@ pub fn register(sources: &mut ConversationSources, _ctx: &SourceContext) {
     };
     sources.register(
         PLATFORM,
-        Arc::new(BundleConversationSource::new(config.repo_dir, BundleFlavor::IMESSAGE)),
+        Arc::new(BundleConversationSource::new(
+            config.repo_dir,
+            BundleFlavor::IMESSAGE,
+        )),
     );
 }

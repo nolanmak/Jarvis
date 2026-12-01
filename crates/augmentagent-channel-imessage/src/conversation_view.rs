@@ -118,7 +118,10 @@ impl ConversationSource for BundleConversationSource {
 
 fn stamp(path: &Path) -> Result<Stamp> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()))
+    Ok((
+        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        meta.len(),
+    ))
 }
 
 fn read_conversation(
@@ -205,9 +208,11 @@ fn load_index(root: &Path, cache: &Mutex<Cache>) -> Result<Arc<BTreeMap<String, 
             return Ok(Arc::clone(index));
         }
     }
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let index: Arc<BTreeMap<String, Conversation>> =
-        Arc::new(serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?);
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let index: Arc<BTreeMap<String, Conversation>> = Arc::new(
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?,
+    );
     cache.lock().unwrap().index = Some((current, Arc::clone(&index)));
     Ok(index)
 }
@@ -217,7 +222,10 @@ fn load_index(root: &Path, cache: &Mutex<Cache>) -> Result<Arc<BTreeMap<String, 
 fn messages_path(root: &Path, conv: &Conversation) -> Result<PathBuf> {
     let dir = Path::new(&conv.dir);
     let mut parts = dir.components();
-    if !matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None)) {
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
         bail!("invalid conversation directory");
     }
     let base = root.join("conversations").canonicalize()?;
@@ -228,23 +236,34 @@ fn messages_path(root: &Path, conv: &Conversation) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn load_entries(root: &Path, conv: &Conversation, cache: &Mutex<Cache>) -> Result<Arc<Vec<MessageEntry>>> {
+fn load_entries(
+    root: &Path,
+    conv: &Conversation,
+    cache: &Mutex<Cache>,
+) -> Result<Arc<Vec<MessageEntry>>> {
     let path = messages_path(root, conv)?;
     let current = stamp(&path)?;
     {
         let mut guard = cache.lock().unwrap();
-        if let Some(pos) = guard.entries.iter().position(|(p, s, _)| *p == path && *s == current) {
+        if let Some(pos) = guard
+            .entries
+            .iter()
+            .position(|(p, s, _)| *p == path && *s == current)
+        {
             let hit = guard.entries.remove(pos).expect("position is in range");
             let entries = Arc::clone(&hit.2);
             guard.entries.push_back(hit);
             return Ok(entries);
         }
     }
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let entries = Arc::new(parse_entries(&raw));
     let mut guard = cache.lock().unwrap();
     guard.entries.retain(|(p, _, _)| *p != path);
-    guard.entries.push_back((path, current, Arc::clone(&entries)));
+    guard
+        .entries
+        .push_back((path, current, Arc::clone(&entries)));
     while guard.entries.len() > CACHED_CONVERSATIONS {
         guard.entries.pop_front();
     }
@@ -323,7 +342,10 @@ mod tests {
     async fn full_dm_with_owner_side_oldest_first() {
         let dir = TempDir::new().unwrap();
         write_bundle(&dir);
-        let got = source(&dir).fetch(&request(DM, i64::MAX, 50)).await.unwrap();
+        let got = source(&dir)
+            .fetch(&request(DM, i64::MAX, 50))
+            .await
+            .unwrap();
         let ids: Vec<_> = got.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -334,7 +356,10 @@ mod tests {
                 "imessage:+15555550100:3"
             ]
         );
-        assert_eq!(got.iter().map(|m| m.from_me).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(
+            got.iter().map(|m| m.from_me).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
         assert_eq!(got[1].sender, "me");
         assert_eq!(got[0].sender, DM);
         assert_eq!(got[2].body, "[photo]", "attachment location never leaks");
@@ -358,7 +383,10 @@ mod tests {
     async fn group_names_members_the_exporter_knows() {
         let dir = TempDir::new().unwrap();
         write_bundle(&dir);
-        let got = source(&dir).fetch(&request(GROUP, i64::MAX, 50)).await.unwrap();
+        let got = source(&dir)
+            .fetch(&request(GROUP, i64::MAX, 50))
+            .await
+            .unwrap();
         let senders: Vec<_> = got.iter().map(|m| m.sender.as_str()).collect();
         assert_eq!(senders, ["Avery <+15555550101>", "+15555550102", "me"]);
     }
@@ -367,7 +395,10 @@ mod tests {
     async fn sms_chats_are_included() {
         let dir = TempDir::new().unwrap();
         write_bundle(&dir);
-        let got = source(&dir).fetch(&request(SMS, i64::MAX, 50)).await.unwrap();
+        let got = source(&dir)
+            .fetch(&request(SMS, i64::MAX, 50))
+            .await
+            .unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body, "code is ready");
     }
@@ -383,21 +414,31 @@ mod tests {
         let mut other_prefix = request(DM, i64::MAX, 50);
         other_prefix.thread_id = DM.into();
         assert!(src.fetch(&other_prefix).await.unwrap().is_empty());
-        assert!(src.fetch(&request("+15555550000", i64::MAX, 50)).await.unwrap().is_empty());
+        assert!(src
+            .fetch(&request("+15555550000", i64::MAX, 50))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
     async fn a_directory_outside_the_bundle_is_refused() {
         let dir = TempDir::new().unwrap();
         write_bundle(&dir);
-        let err = source(&dir).fetch(&request("evil", i64::MAX, 50)).await.unwrap_err();
+        let err = source(&dir)
+            .fetch(&request("evil", i64::MAX, 50))
+            .await
+            .unwrap_err();
         assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn missing_bundle_is_unavailable_not_a_panic() {
         let dir = TempDir::new().unwrap();
-        let err = source(&dir).fetch(&request(DM, i64::MAX, 50)).await.unwrap_err();
+        let err = source(&dir)
+            .fetch(&request(DM, i64::MAX, 50))
+            .await
+            .unwrap_err();
         assert!(matches!(err, SourceError::Unavailable(_)), "{err:?}");
     }
 
@@ -406,9 +447,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         write_bundle(&dir);
         let src = source(&dir);
-        assert_eq!(src.fetch(&request(SMS, i64::MAX, 50)).await.unwrap().len(), 1);
+        assert_eq!(
+            src.fetch(&request(SMS, i64::MAX, 50)).await.unwrap().len(),
+            1
+        );
         assert_eq!(cached_conversations(&src), 1);
-        assert_eq!(src.fetch(&request(SMS, i64::MAX, 50)).await.unwrap().len(), 1);
+        assert_eq!(
+            src.fetch(&request(SMS, i64::MAX, 50)).await.unwrap().len(),
+            1
+        );
         assert_eq!(cached_conversations(&src), 1);
         // The exporter appends; the new size invalidates the cached parse.
         let path = dir.path().join("conversations/Sms/messages.md");

@@ -143,9 +143,13 @@ fn view_message(m: WaMessage) -> Option<ViewMessage> {
 
 fn source_error(e: WaError) -> SourceError {
     match e {
-        WaError::NotConnected { .. } => SourceError::Unavailable("WhatsApp sidecar is not running".into()),
+        WaError::NotConnected { .. } => {
+            SourceError::Unavailable("WhatsApp sidecar is not running".into())
+        }
         WaError::Timeout => SourceError::Unavailable("WhatsApp sidecar timed out".into()),
-        WaError::ChannelClosed => SourceError::Unavailable("WhatsApp sidecar closed the connection".into()),
+        WaError::ChannelClosed => {
+            SourceError::Unavailable("WhatsApp sidecar closed the connection".into())
+        }
         WaError::Sidecar { kind, message } => match kind.as_str() {
             "NotPaired" => SourceError::AuthExpired,
             "NotConnected" | "Unavailable" => SourceError::Unavailable(message),
@@ -170,7 +174,11 @@ mod tests {
             id: id.into(),
             chat: Jid::new(chat),
             sender: Jid::new(if from_me { OWNER } else { chat }),
-            push_name: if from_me { String::new() } else { "Robin".into() },
+            push_name: if from_me {
+                String::new()
+            } else {
+                "Robin".into()
+            },
             text: text.into(),
             timestamp: ts,
             from_me,
@@ -196,7 +204,11 @@ mod tests {
     impl ChatHistory for &Fake {
         async fn history(&self, chat_jid: &str, limit: u32) -> Result<Vec<WaMessage>, WaError> {
             self.calls.lock().unwrap().push((chat_jid.into(), limit));
-            self.reply.lock().unwrap().take().expect("one call per fetch")
+            self.reply
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one call per fetch")
         }
     }
 
@@ -229,14 +241,23 @@ mod tests {
             msg("m2", CHAT, true, "sure", 1_800_000_020),
             photo,
             revoked,
-            msg("x1", "15555550999@s.whatsapp.net", false, "other chat", 1_800_000_015),
+            msg(
+                "x1",
+                "15555550999@s.whatsapp.net",
+                false,
+                "other chat",
+                1_800_000_015,
+            ),
         ]
     }
 
     #[tokio::test]
     async fn full_chat_oldest_first_with_owner_side() {
         let fake = Fake::new(Ok(history()));
-        let got = WhatsappConversationSource::new(&fake).fetch(&request(i64::MAX, 50)).await.unwrap();
+        let got = WhatsappConversationSource::new(&fake)
+            .fetch(&request(i64::MAX, 50))
+            .await
+            .unwrap();
         let ids: Vec<_> = got.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(
             ids,
@@ -247,19 +268,28 @@ mod tests {
                 "wa:15555550100@s.whatsapp.net:m4"
             ]
         );
-        assert_eq!(got.iter().map(|m| m.from_me).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(
+            got.iter().map(|m| m.from_me).collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
         assert_eq!(got[0].sender, "Robin <whatsapp:15555550100@s.whatsapp.net>");
         assert_eq!(got[1].sender, "me");
         assert_eq!(got[2].body, "[photo]");
         assert_eq!(got[0].timestamp_ms, 1_800_000_010_000);
-        assert_eq!(*fake.calls.lock().unwrap(), [(CHAT.to_string(), HISTORY_WINDOW)]);
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            [(CHAT.to_string(), HISTORY_WINDOW)]
+        );
     }
 
     #[tokio::test]
     async fn ids_and_senders_match_the_stored_rows() {
         let stored = msg("m1", CHAT, false, "lunch?", 1_800_000_010).into_email("15555550111");
         let fake = Fake::new(Ok(history()));
-        let got = WhatsappConversationSource::new(&fake).fetch(&request(i64::MAX, 50)).await.unwrap();
+        let got = WhatsappConversationSource::new(&fake)
+            .fetch(&request(i64::MAX, 50))
+            .await
+            .unwrap();
         assert_eq!(got[0].message_id, stored.message_id);
         assert_eq!(got[0].sender, stored.from);
     }
@@ -315,7 +345,10 @@ mod tests {
         ];
         for (error, want) in cases {
             let fake = Fake::new(Err(error));
-            let got = WhatsappConversationSource::new(&fake).fetch(&request(i64::MAX, 50)).await.unwrap_err();
+            let got = WhatsappConversationSource::new(&fake)
+                .fetch(&request(i64::MAX, 50))
+                .await
+                .unwrap_err();
             match want {
                 "auth" => assert_eq!(got, SourceError::AuthExpired),
                 _ => assert!(matches!(got, SourceError::Unavailable(_)), "{got:?}"),

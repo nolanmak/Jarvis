@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use augmentagent_channel_core::conversation_view::{
     ConversationSource, ConversationSources, SourceError, SourceRequest,
 };
-use augmentagent_channel_whatsapp::conversation_view::{is_device_account, WhatsappConversationSource};
+use augmentagent_channel_whatsapp::conversation_view::{
+    is_device_account, WhatsappConversationSource,
+};
 use augmentagent_store::conversation_context::ViewMessage;
 
 use super::SourceContext;
@@ -20,9 +22,9 @@ pub const PLATFORM: &str = augmentagent_channel_whatsapp::PLATFORM;
 
 pub fn register(sources: &mut ConversationSources, _ctx: &SourceContext) {
     let archive = match augmentagent_channel_whatsapp_history::Config::load() {
-        Ok(Some(config)) => Some(Arc::new(augmentagent_channel_whatsapp_history::conversation_source(
-            config.directory,
-        )) as Arc<dyn ConversationSource>),
+        Ok(Some(config)) => Some(Arc::new(
+            augmentagent_channel_whatsapp_history::conversation_source(config.directory),
+        ) as Arc<dyn ConversationSource>),
         Ok(None) => None,
         Err(error) => {
             tracing::warn!(%error, "conversation view: WhatsApp archive unavailable");
@@ -104,7 +106,12 @@ mod tests {
     }
 
     async fn routed(by: &ByAccount, account: Option<&str>) -> Vec<String> {
-        by.fetch(&request(account)).await.unwrap().into_iter().map(|m| m.message_id).collect()
+        by.fetch(&request(account))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.message_id)
+            .collect()
     }
 
     #[tokio::test]
@@ -114,10 +121,18 @@ mod tests {
             live: Some(Arc::new(Tagged("live"))),
         };
         assert_eq!(routed(&by, Some("whatsapp-history")).await, ["archive"]);
-        assert_eq!(routed(&by, Some("whatsapp:device:15555550111")).await, ["live"]);
+        assert_eq!(
+            routed(&by, Some("whatsapp:device:15555550111")).await,
+            ["live"]
+        );
         assert!(routed(&by, Some("other")).await.is_empty());
         assert!(routed(&by, None).await.is_empty());
-        let archive_only = ByAccount { archive: Some(Arc::new(Tagged("archive"))), live: None };
-        assert!(routed(&archive_only, Some("whatsapp:device:15555550111")).await.is_empty());
+        let archive_only = ByAccount {
+            archive: Some(Arc::new(Tagged("archive"))),
+            live: None,
+        };
+        assert!(routed(&archive_only, Some("whatsapp:device:15555550111"))
+            .await
+            .is_empty());
     }
 }
