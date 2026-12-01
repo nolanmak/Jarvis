@@ -234,6 +234,10 @@ impl PhoneService {
         let now = self.clock.now_ms();
         let relative = note_path(call, now);
         write_note(&draft.wiki_root, &relative, call, &parsed.summary).map_err(|_| "wiki_write_failed")?;
+        // #3094 — best-effort wiki touch for the Brain view; never fails the job.
+        if let Err(error) = self.store.record_wiki_touch(&relative, "write", "phone_memory") {
+            tracing::debug!(target: "phone.memory", %error, "wiki touch not recorded");
+        }
         self.store
             .phone_complete_call_summary(&call.id, &parsed.summary, &relative, &parsed.facts, now)
             .map_err(|_| "store_failed")

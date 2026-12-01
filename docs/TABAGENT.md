@@ -157,6 +157,32 @@ tabagent token auto-captcha jarvis on    # already on
 `http://127.0.0.1:47625/tabagent/handoff/<secret>`. TabAgent reads its
 config on every handoff, so no restart is needed.
 
+## Live view in the dashboard
+
+While a dashboard turn runs, its turn view shows the browser live (#3090,
+TabAgent `docs/live-view.md`). `GET /web/turns/:id/live` is a server-sent
+event proxy behind the dashboard's normal auth: the dashboard server opens
+TabAgent's `GET /v1/live?run=web:<turn_id>&fps=2&format=jpeg` with the same
+URL and token file as `tabagent-tool` (above), so the browser never sees the
+token or the bridge. TabAgent lets a token watch its own sessions, and the
+turn's sessions were opened with this token, so no viewer token is needed.
+
+- Relayed: `frame` as TabAgent sent it, `step` and `status` and `end` with
+  their documented fields only, and the `: ping` / `: unchanged` comments.
+  Frames are never logged or stored.
+- The panel (`public/web-live.js`) draws each frame into one `<img>` through
+  an object URL and revokes the previous one, with the page, the last step and
+  the status below it and a "Live · 2 fps" badge. On `end`, or when the turn
+  is no longer running (the proxy checks every 2 s and sends
+  `end {reason: "turn-finished"}`), it swaps itself for the turn's replay.
+- Problems show as one muted line: live view off in TabAgent (403; turn it on
+  with `tabagent config live.enabled on`), the extension too old (501), too
+  many viewers (429, retried), the browser offline (retried), or TabAgent not
+  set up on this server. Nothing appears for a turn that never uses the
+  browser.
+- The CSP allows `blob:` images for the panel; scripts and connections stay
+  `'self'`.
+
 ## Approvals and the kill switch
 
 TabAgent asks for approval in its Chrome side panel. These prompts appear on

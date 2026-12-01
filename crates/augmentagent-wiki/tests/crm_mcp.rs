@@ -263,3 +263,22 @@ fn roles_show_in_results_and_filter_search_people() {
     assert!(is_error(&r));
     assert!(text(&r).contains("unknown role"), "{r}");
 }
+
+// #3094 — reads, writes and search hits are reported as wiki touches.
+#[test]
+fn reports_page_touches() {
+    use augmentagent_wiki::touch::{TouchEvent, TouchKind};
+    use std::sync::{Arc, Mutex};
+    let (_d, s) = server(Audience::Owner);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let s = s.with_touch_sink(move |e| sink.lock().unwrap().push(e));
+    call(&s, "search_people", json!({"query": "robin"}));
+    call(&s, "get_person", json!({"slug": "robin-fixture"}));
+    call(&s, "add_note", json!({"slug": "robin-fixture", "text": "met for coffee"}));
+    let touch = |kind| TouchEvent::new("people/robin-fixture.md", kind, "crm_mcp");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [touch(TouchKind::SearchHit), touch(TouchKind::Read), touch(TouchKind::Write)]
+    );
+}
