@@ -131,7 +131,7 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn store(kind: &str) -> (Arc<Store>, tempfile::NamedTempFile) {
+    fn seeded(kind: &str) -> (Arc<Store>, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Arc::new(Store::open(file.path()).unwrap());
         store
@@ -181,7 +181,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (store, _file) = store("dm");
+        let (store, _file) = seeded("dm");
         let rows = source(&server, store).fetch(&request()).await.unwrap();
         let got: Vec<_> = rows
             .iter()
@@ -211,7 +211,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let (store, _file) = store("dm");
+            let (store, _file) = seeded("dm");
             assert_eq!(source(&server, store).fetch(&request()).await, Err(want));
         }
     }
@@ -220,10 +220,10 @@ mod tests {
     async fn comment_cards_and_bad_ids_make_no_request() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
-        let (store, _file) = store(work_item_kind::OWN_POST_COMMENT);
+        let (store, _file) = seeded(work_item_kind::OWN_POST_COMMENT);
         assert_eq!(source(&server, store).fetch(&request()).await, Ok(Vec::new()));
 
-        let (store, _file) = store("dm");
+        let (store, _file) = seeded("dm");
         let mut bad = request();
         bad.thread_id = "conv_1/../../accounts".into();
         assert!(source(&server, store).fetch(&bad).await.is_err());

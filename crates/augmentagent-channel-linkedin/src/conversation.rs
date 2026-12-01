@@ -221,7 +221,7 @@ mod tests {
         }
     }
 
-    fn store() -> (Arc<Store>, tempfile::NamedTempFile) {
+    fn temp_store() -> (Arc<Store>, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
         (Arc::new(Store::open(file.path()).unwrap()), file)
     }
@@ -265,7 +265,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let (store, _file) = store();
+        let (store, _file) = temp_store();
         let reader = ArchiveReader::for_test(auth(), server.uri()).unwrap();
         let source = LinkedInConversationSource::new(reader, Some(store.clone()));
         let rows = source.fetch(&request(i64::MAX, 50)).await.unwrap();
@@ -331,7 +331,7 @@ mod tests {
     async fn deferred_account_and_other_accounts_make_no_request() {
         let server = MockServer::start().await;
         Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
-        let (store, _file) = store();
+        let (store, _file) = temp_store();
         store
             .with_conn(|c| {
                 c.execute(
