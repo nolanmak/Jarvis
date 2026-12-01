@@ -111,6 +111,28 @@ impl DiscordClient {
         self.get_json(&path).await
     }
 
+    /// #3112 — `GET /channels/{id}/messages?before=` — the newest `limit`
+    /// messages strictly older than the `before` snowflake (newest first).
+    /// `None` reads from the newest message.
+    pub async fn fetch_messages_before(
+        &self,
+        channel_id: &str,
+        before: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Message>, DiscordError> {
+        let limit = limit.clamp(1, 100);
+        let path = match before {
+            Some(b) => format!("/channels/{channel_id}/messages?limit={limit}&before={b}"),
+            None => format!("/channels/{channel_id}/messages?limit={limit}"),
+        };
+        self.get_json(&path).await
+    }
+
+    /// The signed-in user's Discord id: the owner's own messages carry it.
+    pub fn user_id(&self) -> &str {
+        &self.auth.user_id
+    }
+
     /// Download an attachment by its CDN URL. Discord's `attachments[].url`
     /// is pre-signed and does NOT take auth headers; we just GET it. Caps the
     /// download at `max_bytes` to keep a hostile/oversized payload from

@@ -160,6 +160,48 @@ impl SlackClient {
         Ok(out)
     }
 
+    /// #3112 — one page of a conversation older than `latest` (exclusive):
+    /// a thread's replies (`SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION`,
+    /// parent first) when `thread_ts` names one, else the conversation's
+    /// history (`SLACK_FETCH_CONVERSATION_HISTORY`, newest first). Returns
+    /// the page and the cursor of the next one, if Slack reported more.
+    pub async fn fetch_conversation_page(
+        &self,
+        channel_id: &str,
+        thread_ts: Option<&str>,
+        latest: Option<&str>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<SlackMessage>, Option<String>), SlackError> {
+        let mut args = json!({
+            "channel": channel_id,
+            "limit": limit.clamp(1, 200),
+        });
+        let action = match thread_ts {
+            Some(ts) => {
+                args["ts"] = json!(ts);
+                "SLACK_FETCH_MESSAGE_THREAD_FROM_A_CONVERSATION"
+            }
+            None => "SLACK_FETCH_CONVERSATION_HISTORY",
+        };
+        if let Some(latest) = latest {
+            args["latest"] = json!(latest);
+            args["inclusive"] = json!(false);
+        }
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let resp = self.execute(action, args).await?;
+        let messages = find_array(&resp, &["messages"])
+            .ok_or_else(|| SlackError::Slack(format!("no messages array in {action} response")))?;
+        let page = messages
+            .iter()
+            .filter_map(|raw| serde_json::from_value::<SlackMessage>(raw.clone()).ok())
+            .collect();
+        let next = find_string(&resp, &["next_cursor"]).filter(|c| !c.is_empty());
+        Ok((page, next))
+    }
+
     /// `SLACK_FETCH_TEAM_INFO` — workspace metadata (team id, name, domain).
     /// Used at OAuth time to learn which workspace a freshly-connected
     /// account belongs to. Drills specifically into `data.team.{id,name,domain}`
