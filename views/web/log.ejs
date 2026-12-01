@@ -30,10 +30,10 @@
     <span class="j-mark j-avatar" aria-hidden="true">J</span>
     <div class="j-turn-body">
       <div class="j-turn-line">
-        <span class="j-pill <%= pills[r.turn.status] %>"><span class="j-pill-dot"></span><%= labels[r.turn.status] %></span>
+        <span class="j-pill <%= pills[r.turn.status] %>"><span class="j-pill-dot"></span><span data-turn-label><%= labels[r.turn.status] %></span></span>
         <% if (r.cancellable) { %><span class="j-turn-clock" data-since="<%= r.turn.created_at %>" aria-label="Elapsed"></span><% } %>
         <% if (r.cancellable) { %>
-        <button type="button" class="j-chip" hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/cancel" hx-vals="<%= JSON.stringify({ thread_id: thread.id }) %>" hx-target="#log" hx-swap="outerHTML">Cancel</button>
+        <button type="button" class="j-chip" data-turn-cancel hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/cancel" hx-vals="<%= JSON.stringify({ thread_id: thread.id }) %>" hx-target="#log" hx-swap="outerHTML">Cancel</button>
         <% } %>
         <% if (r.resettable) { %>
         <button type="button" class="j-chip" hx-post="/web/threads/<%= encodeURIComponent(thread.id) %>/reset-session" hx-target="#log" hx-swap="outerHTML">Reset session</button>
@@ -44,7 +44,7 @@
       <%# Live activity (filled by web.js from /activity). hx-preserve keeps it, and
           its open results and loaded frame, across log refreshes while the turn runs. %>
       <section id="live-<%= r.turnId %>" class="j-live" hx-preserve data-activity="/web/turns/<%= encodeURIComponent(r.turnId) %>/activity" data-live aria-live="polite" aria-label="What Jarvis is doing">
-        <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Waiting for its turn' : 'Starting' %></span></div>
+        <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Your message will run when Jarvis is ready' : 'Starting' %></span></div>
         <div class="j-live-stats"></div>
         <figure class="j-live-screen" hidden>
           <div class="j-live-frame"><img alt="Jarvis's browser right now" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Live</span></div>

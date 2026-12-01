@@ -170,14 +170,14 @@ function resultText(content: unknown): string {
 /**
  * The index of the line that starts the turn: the first owner prompt (a
  * `user` line whose content is a plain string) written at or after the turn
- * was created. -1 while the turn has not reached the model.
+ * was claimed. -1 while the turn has not reached the model.
  */
-export function turnStart(lines: Json[], createdAt: number): number {
+export function turnStart(lines: Json[], startedAt: number): number {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     if (l.type !== "user" || l.isSidechain === true) continue;
     const ts = parseTs(l.timestamp);
-    if (ts === null || ts < createdAt - SKEW_MS) continue;
+    if (ts === null || ts < startedAt) continue;
     const content = obj(l.message)?.content;
     if (typeof content === "string") return i;
   }
@@ -186,11 +186,11 @@ export function turnStart(lines: Json[], createdAt: number): number {
 
 /**
  * The steps of one turn from parsed transcript lines (oldest first).
- * `createdAt`/`finishedAt` bound the window; a tool call still without a
+ * `startedAt`/`finishedAt` bound the window; a tool call still without a
  * result is `running` while the turn runs, and `error` once it has ended.
  */
-export function transcriptActivity(lines: Json[], createdAt: number, finishedAt: number | null): TurnActivity {
-  const start = turnStart(lines, createdAt);
+export function transcriptActivity(lines: Json[], startedAt: number, finishedAt: number | null): TurnActivity {
+  const start = turnStart(lines, startedAt);
   if (start < 0) return { source: "transcript", model: null, steps: [], usage: null };
   const end = finishedAt === null ? Infinity : finishedAt + SKEW_MS;
   const steps: ActivityStep[] = [];
@@ -332,9 +332,10 @@ export function auditActivity(records: Json[], threadId: string, turnId: string)
 
 /** The headline the loader shows: what the agent is doing right now. */
 export function phase(status: string, activity: TurnActivity): string {
-  if (status === "queued") return "Waiting for its turn";
+  if (status === "queued") return "Your message will run when Jarvis is ready";
   if (status !== "running") return status === "done" ? "Done" : status === "failed" ? "Failed" : "Cancelled";
   const running = [...activity.steps].reverse().find((s) => s.kind === "tool" && s.status === "running");
+  if (running?.title === "Browser · auth handoff") return "Waiting for you to finish in the browser";
   if (running) return running.title;
   const last = activity.steps[activity.steps.length - 1];
   if (!last) return activity.source === "none" ? "Working" : "Reading your message";

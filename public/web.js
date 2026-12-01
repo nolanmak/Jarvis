@@ -334,13 +334,18 @@
       var img = fig.querySelector("img");
       if (img.dataset.src !== b.frameUrl) {
         var next = new Image();
-        next.onload = function () { img.src = b.frameUrl; fig.hidden = false; };
+        next.onload = function () {
+          if (img.dataset.src === b.frameUrl) { img.src = b.frameUrl; fig.hidden = false; }
+        };
         next.src = b.frameUrl;
         img.dataset.src = b.frameUrl;
       }
       var cap = fig.querySelector(".j-live-caption");
       cap.textContent = [b.label, b.where].filter(Boolean).join(" · ");
       fig.classList.toggle("is-live", live && b.recording);
+    } else if (fig) {
+      fig.hidden = true;
+      delete fig.querySelector("img").dataset.src;
     }
     if (!live) {
       var meta = panel.closest(".j-trace");
@@ -356,34 +361,65 @@
     return grew;
   }
   function loadActivity(panel) {
-    return fetch(panel.dataset.activity, { credentials: "same-origin", headers: { Accept: "application/json" } })
-      .then(function (r) {
-        if (r.status === 401) { location.reload(); return null; }
-        return r.ok ? r.json() : null;
-      })
-      .catch(function () { return null; });
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 10000);
+    return fetch(panel.dataset.activity, {
+      credentials: "same-origin", headers: { Accept: "application/json" }, signal: controller.signal
+    }).then(function (r) {
+      if (r.status === 401) { location.reload(); return null; }
+      return r.ok ? r.json() : null;
+    }).catch(function () { return null; })
+      .finally(function () { clearTimeout(timeout); });
   }
   var POLL_MS = 1500;
+  var turnLabels = { queued: "Queued", running: "Working", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+  function syncTurnStatus(panel, status) {
+    var row = panel.closest(".j-turn");
+    if (!row || row.dataset.status === status) return;
+    var pill = row.querySelector(".j-pill");
+    pill.classList.remove("j-pill-" + row.dataset.status);
+    pill.classList.add("j-pill-" + status);
+    pill.querySelector("[data-turn-label]").textContent = turnLabels[status];
+    row.dataset.status = status;
+    if (status !== "queued" && status !== "running") {
+      row.querySelectorAll("[data-turn-cancel], .j-turn-clock").forEach(function (el) { el.remove(); });
+      panel.querySelector(".j-live-phase").classList.remove("j-shimmer");
+    }
+  }
   function pollLive(panel) {
     if (panel.dataset.polling) return;
     panel.dataset.polling = "1";
     var misses = 0;
+    function settle(status) {
+      if (!panel.isConnected) return;
+      syncTurnStatus(panel, status);
+      refresh("#log");
+      // A missed SSE event or failed fragment refresh must not strand the reply.
+      setTimeout(function () { settle(status); }, 5000);
+    }
     (function tick() {
       if (!panel.isConnected) return;
       var wasStuck = chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
       loadActivity(panel).then(function (a) {
         if (!panel.isConnected) return;
-        if (!a) { misses++; setTimeout(tick, Math.min(POLL_MS * Math.pow(2, misses), 15000)); return; }
+        if (!a) {
+          misses++;
+          if (misses >= 2) panel.querySelector(".j-live-phase").textContent = "Reconnecting to Jarvis";
+          setTimeout(tick, Math.min(POLL_MS * Math.pow(2, misses), 15000));
+          return;
+        }
         misses = 0;
+        syncTurnStatus(panel, a.status);
         if (renderActivity(panel, a) && wasStuck) scrollToEnd();
         if (a.status === "queued" || a.status === "running") setTimeout(tick, document.hidden ? POLL_MS * 4 : POLL_MS);
-        else refresh("#log"); // ended: the log brings the answer (in case the SSE event was missed)
+        else settle(a.status);
       });
     })();
   }
   function startLive() { document.querySelectorAll("[data-live]").forEach(pollLive); }
   startLive();
-  body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") startLive(); });
+  body.addEventListener("htmx:afterSwap", function (e) { if (e.detail.target.id === "log") startLive(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) refresh("#log"); });
   document.addEventListener("toggle", function (e) {
     var d = e.target;
     if (!d.classList || !d.classList.contains("j-trace") || !d.open || d.dataset.loaded) return;
