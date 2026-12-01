@@ -178,11 +178,36 @@
     if (e.detail.target.id === "log" && stick) scrollToEnd();
   });
 
+  // A log refetch that returns the same HTML is not swapped: redrawing an
+  // unchanged log restarts its animations and reloads its lazy slots, which
+  // read as a flash. Registered before the replay handler below, which skips
+  // a cancelled swap.
+  var lastLog = null;
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap || e.detail.isError) return;
+    var html = e.detail.serverResponse;
+    if (typeof html === "string" && html === lastLog && document.getElementById("log")) e.detail.shouldSwap = false;
+    lastLog = html;
+  });
+
+  // Rows already on screen do not fade in again when the log is redrawn.
+  var shownKeys = null;
+  body.addEventListener("htmx:beforeSwap", function (e) {
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap) return;
+    shownKeys = {};
+    document.querySelectorAll("#log [data-key]").forEach(function (n) { shownKeys[n.dataset.key] = true; });
+  });
+  body.addEventListener("htmx:afterSwap", function (e) {
+    if (!shownKeys || !document.getElementById("log")) return;
+    document.querySelectorAll("#log [data-key]").forEach(function (n) { if (shownKeys[n.dataset.key]) n.classList.add("j-still"); });
+    shownKeys = null;
+  });
+
   // Browser replay (#2845). A log refresh keeps only settled replay slots
   // (data-final; the slots in log.ejs are hx-preserve), so an open player
   // survives and the other slots load again.
   body.addEventListener("htmx:beforeSwap", function (e) {
-    if (e.detail.target.id !== "log") return;
+    if (e.detail.target.id !== "log" || !e.detail.shouldSwap) return;
     document.querySelectorAll(".j-replay-slot:not([data-final])").forEach(function (s) { s.removeAttribute("id"); });
   });
   // The player mounts when a replay is first opened.
@@ -219,6 +244,170 @@
       if (view.scrollIntoView) view.scrollIntoView({ block: "nearest", behavior: "smooth" });
     });
   }
+
+  // Live activity (the loader while a turn runs, "Show work" after). Each
+  // panel polls its turn's /activity JSON and patches its step list in place,
+  // keyed by step id, so nothing already shown is redrawn. A new browser
+  // frame is decoded off-screen before it replaces the old one.
+  var GLYPHS = { browser: "◎", memory: "◇", file: "≡", shell: "›", web: "◍", mail: "✉", agent: "✦", tool: "◆" };
+  function fmtK(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 1e4 ? 0 : 1) + "k" : String(n); }
+  function fmtDur(ms) {
+    var s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return s + "s";
+    return Math.floor(s / 60) + "m " + (s % 60 < 10 ? "0" : "") + (s % 60) + "s";
+  }
+  function stepMs(st, now) { return (st.endAt || now) - st.at; }
+  // Tool calls are often sub-second: tenths under 10 s ("0.4s"), else as fmtDur.
+  function fmtStep(ms) { return ms < 10000 ? (Math.max(0, ms) / 1000).toFixed(1) + "s" : fmtDur(ms); }
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function stepNode(st) {
+    var li = el("li", "j-step");
+    li.dataset.id = st.id;
+    li.appendChild(el("span", "j-step-icon")).setAttribute("aria-hidden", "true");
+    var main = li.appendChild(el("div", "j-step-main"));
+    var line = main.appendChild(el("div", "j-step-line"));
+    line.appendChild(el("span", "j-step-title"));
+    line.appendChild(el("span", "j-step-time"));
+    main.appendChild(el("div", "j-step-detail"));
+    var res = main.appendChild(el("details", "j-step-result"));
+    res.appendChild(el("summary", null, "Result"));
+    res.appendChild(el("pre"));
+    return li;
+  }
+  function patchStep(li, st, now) {
+    li.className = "j-step j-step-" + st.kind + " is-" + st.status;
+    li.dataset.group = st.group || st.kind;
+    li.dataset.at = st.at;
+    li.dataset.end = st.endAt || "";
+    li.querySelector(".j-step-icon").textContent =
+      st.kind === "thought" ? "…" : st.kind === "note" ? "“" : GLYPHS[st.group] || GLYPHS.tool;
+    li.querySelector(".j-step-title").textContent = st.kind === "note" ? "" : st.title;
+    li.querySelector(".j-step-time").textContent = st.kind === "tool" ? fmtStep(stepMs(st, now)) : "";
+    var detail = li.querySelector(".j-step-detail");
+    detail.textContent = st.detail || "";
+    detail.hidden = !st.detail;
+    var res = li.querySelector(".j-step-result");
+    res.hidden = !st.result;
+    if (st.result && res.lastChild.textContent !== st.result) res.lastChild.textContent = st.result;
+  }
+  function chip(text, title) {
+    var c = el("span", "j-live-chip", text);
+    if (title) c.title = title;
+    return c;
+  }
+  function renderActivity(panel, a) {
+    var now = Date.now();
+    var list = panel.querySelector(".j-steps");
+    var byId = {};
+    Array.prototype.forEach.call(list.children, function (li) { byId[li.dataset.id] = li; });
+    var grew = false;
+    a.steps.forEach(function (st) {
+      var li = byId[st.id];
+      if (!li) { li = stepNode(st); list.appendChild(li); grew = true; }
+      patchStep(li, st, now);
+    });
+    var phaseEl = panel.querySelector(".j-live-phase");
+    var live = a.status === "queued" || a.status === "running";
+    if (phaseEl) phaseEl.textContent = a.phase;
+    var tools = a.steps.filter(function (s) { return s.kind === "tool"; });
+    var stats = panel.querySelector(".j-live-stats");
+    stats.textContent = "";
+    if (a.model) stats.appendChild(chip(a.model.replace(/^claude-/, ""), "Model"));
+    if (tools.length) stats.appendChild(chip(tools.length + " tool call" + (tools.length === 1 ? "" : "s")));
+    var failed = tools.filter(function (s) { return s.status === "error"; }).length;
+    if (failed) stats.appendChild(chip(failed + " failed")).classList.add("is-error");
+    if (a.usage) {
+      stats.appendChild(chip(fmtK(a.usage.output) + " tokens out", a.usage.calls + " model calls"));
+      if (a.usage.context) stats.appendChild(chip(fmtK(a.usage.context) + " context", "Prompt size of the latest model call"));
+    }
+    if (!live && a.finishedAt) stats.appendChild(chip("took " + fmtDur(a.finishedAt - a.createdAt)));
+    if (!a.steps.length && !live) stats.appendChild(chip("No activity recorded for this turn"));
+    // The browser, as of its latest frame.
+    var fig = panel.querySelector(".j-live-screen");
+    var b = a.browser;
+    if (fig && b && b.frameUrl) {
+      var img = fig.querySelector("img");
+      if (img.dataset.src !== b.frameUrl) {
+        var next = new Image();
+        next.onload = function () { img.src = b.frameUrl; fig.hidden = false; };
+        next.src = b.frameUrl;
+        img.dataset.src = b.frameUrl;
+      }
+      var cap = fig.querySelector(".j-live-caption");
+      cap.textContent = [b.label, b.where].filter(Boolean).join(" · ");
+      fig.classList.toggle("is-live", live && b.recording);
+    }
+    if (!live) {
+      var meta = panel.closest(".j-trace");
+      meta = meta && meta.querySelector(".j-trace-meta");
+      if (meta) {
+        var parts = [];
+        if (a.finishedAt) parts.push(fmtDur(a.finishedAt - a.createdAt));
+        if (tools.length) parts.push(tools.length + " tool" + (tools.length === 1 ? "" : "s"));
+        if (b && b.steps) parts.push("browser");
+        meta.textContent = parts.join(" · ");
+      }
+    }
+    return grew;
+  }
+  function loadActivity(panel) {
+    return fetch(panel.dataset.activity, { credentials: "same-origin", headers: { Accept: "application/json" } })
+      .then(function (r) {
+        if (r.status === 401) { location.reload(); return null; }
+        return r.ok ? r.json() : null;
+      })
+      .catch(function () { return null; });
+  }
+  var POLL_MS = 1500;
+  function pollLive(panel) {
+    if (panel.dataset.polling) return;
+    panel.dataset.polling = "1";
+    var misses = 0;
+    (function tick() {
+      if (!panel.isConnected) return;
+      var wasStuck = chat && chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80;
+      loadActivity(panel).then(function (a) {
+        if (!panel.isConnected) return;
+        if (!a) { misses++; setTimeout(tick, Math.min(POLL_MS * Math.pow(2, misses), 15000)); return; }
+        misses = 0;
+        if (renderActivity(panel, a) && wasStuck) scrollToEnd();
+        if (a.status === "queued" || a.status === "running") setTimeout(tick, document.hidden ? POLL_MS * 4 : POLL_MS);
+        else refresh("#log"); // ended: the log brings the answer (in case the SSE event was missed)
+      });
+    })();
+  }
+  function startLive() { document.querySelectorAll("[data-live]").forEach(pollLive); }
+  startLive();
+  body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") startLive(); });
+  document.addEventListener("toggle", function (e) {
+    var d = e.target;
+    if (!d.classList || !d.classList.contains("j-trace") || !d.open || d.dataset.loaded) return;
+    d.dataset.loaded = "1";
+    var panel = d.querySelector(".j-live");
+    panel.dataset.activity = d.dataset.activity;
+    loadActivity(panel).then(function (a) {
+      if (a) renderActivity(panel, a);
+      else { delete d.dataset.loaded; d.querySelector(".j-trace-meta").textContent = "could not load"; }
+    });
+  }, true);
+  // One clock for every running timer: the turn's elapsed time and each running tool's.
+  function tickClocks() {
+    var now = Date.now();
+    document.querySelectorAll(".j-turn-clock[data-since]").forEach(function (c) {
+      c.textContent = fmtDur(now - Number(c.dataset.since));
+    });
+    document.querySelectorAll(".j-live .j-step.is-running").forEach(function (li) {
+      li.querySelector(".j-step-time").textContent = fmtStep(now - Number(li.dataset.at));
+    });
+  }
+  tickClocks();
+  setInterval(tickClocks, 1000);
+  body.addEventListener("htmx:afterSettle", function (e) { if (e.detail.target.id === "log") tickClocks(); });
 
   body.addEventListener("htmx:afterRequest", function (e) {
     var xhr = e.detail.xhr;
