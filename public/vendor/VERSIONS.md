@@ -44,3 +44,37 @@ To update: build TabAgent (`npm run build -w @nolmak/tabagent`), copy the file
 here with the header comment updated, recompute the hash
 (`openssl dgst -sha384 -binary <file> | base64`), and update this section and
 `views/web/app.ejs`.
+
+## Brain graph renderer (keepos)
+
+`brain-graph/` holds the canvas brain renderer from keepos (#3096, epic #3100):
+a plain-canvas force layout folded over a cortex, with no dependencies and no
+build step. It is not on the npm registry and is not listed in `package.json`.
+`test/webBrainRender.test.js` checks the hashes below.
+
+- Source: https://github.com/edwardjones7/keepos at commit `4de70c1cf12a47e4d2ab1f076d5f47ffe053fb7e`,
+  files `brain-graph/web/graph.js`, `brain-graph/web/graph.css` and `LICENSE`
+- License: MIT (`brain-graph/LICENSE`)
+- `graph.css` is unmodified. SRI: `sha384-s03tOo4zTpyEAblcUSPP/6bnTVqFrk1qZBwx3brAKvCYrU7myfP9oGTVp265v1Oq`
+- `graph.js` is patched (below). SRI: `sha384-IybelFu7j6MEvrq3GumAvuqznu2NK7WsC3xtN90XxcEN634vdMJlCKvosxQQKML3`
+
+The page script `public/js/brain.js` (the `window.Brain` API) and `public/brain.css`
+(the CSS variables upstream's page defined inline) carry the rest of the adaptation.
+
+Jarvis patches to `graph.js`, each marked `jarvis:` in the file:
+
+1. A header comment naming the source.
+2. `noteHref` asks `window.BRAIN.noteHref(id)` when the page supplies it, so notes
+   link to dashboard routes instead of `obsidian://`.
+3. `gSetData` takes an explicit group index (`note.group`) before falling back to
+   prefix matching, keeps `ring` and `fade` per note, and keeps the edge style
+   index (`edge[2]`).
+4. `gDraw` strokes links in one batch per `window.BRAIN.edgeStyles` entry
+   (`{width, alpha}`), so link, org and cosource edges look different.
+5. `gDraw` multiplies a note's glow and core alpha by `fade` (unknown freshness)
+   and strokes a `ring` around it (stale pages).
+
+To update: download the three files at the new commit, re-apply the patches
+(diff the vendored `graph.js` against upstream at the pinned commit to see them), run
+`node --test test/webBrainRender.test.js`, recompute the hashes
+(`openssl dgst -sha384 -binary <file> | base64`) and update this section.
