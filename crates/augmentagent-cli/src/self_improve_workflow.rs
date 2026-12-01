@@ -3164,8 +3164,7 @@ mod tests {
     use super::*;
 
     fn plan_repo()->tempfile::TempDir {
-        let tmp=std::fs::canonicalize("/tmp").unwrap();
-        let root=tempfile::tempdir_in(&tmp).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("workflow-plan-repo-").unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/phone.rs"),"pub fn format(n:&str)->String {n.into()}\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","main"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
@@ -3412,24 +3411,31 @@ mod tests {
     /// #2989 AC: every autoship acceptance and workflow fixture below either
     /// holds a `SQLITE_OPEN_NOFOLLOW` database or is compared against its own
     /// canonicalization, so none of them may root at the literal `/tmp`, which
-    /// is a symlink on macOS. `canonical_tempdir` is the only admitted root.
+    /// is a symlink on macOS. `canonical_tempdir` is the only admitted root:
+    /// resolving `/tmp` by hand instead skips the descriptive prefix, the 0700
+    /// mode and the short path the helper guarantees. Only the CI fixture may
+    /// resolve `/tmp`, because its trusted root is what fixtures are compared
+    /// against.
     #[test]
     fn autoship_acceptance_fixtures_root_at_the_canonical_tmp() {
         // Split so this guard does not match its own source text.
         const LITERAL: &str = concat!("tempdir_in(\"/", "tmp\")");
-        for (file, source) in [
-            ("self_improve_workflow.rs", include_str!("self_improve_workflow.rs")),
-            ("self_improve_contract.rs", include_str!("self_improve_contract.rs")),
-            ("self_improve_scope.rs", include_str!("self_improve_scope.rs")),
-            ("self_improve_review.rs", include_str!("self_improve_review.rs")),
-            ("self_improve_readiness.rs", include_str!("self_improve_readiness.rs")),
-            ("self_improve_hosted_ci.rs", include_str!("self_improve_hosted_ci.rs")),
-            ("self_improve_baseline_witness.rs", include_str!("self_improve_baseline_witness.rs")),
-            ("self_improve_ci_fixture.rs", include_str!("self_improve_ci_fixture.rs")),
-            ("self_improve_amendment_source.rs", include_str!("self_improve_amendment_source.rs")),
-            ("self_improve_amendment.rs", include_str!("self_improve_amendment.rs")),
+        const BY_HAND: &str = concat!("canonicalize(\"/", "tmp\")");
+        for (file, source, owns_trusted_root) in [
+            ("self_improve_workflow.rs", include_str!("self_improve_workflow.rs"), false),
+            ("self_improve_contract.rs", include_str!("self_improve_contract.rs"), false),
+            ("self_improve_scope.rs", include_str!("self_improve_scope.rs"), false),
+            ("self_improve_review.rs", include_str!("self_improve_review.rs"), false),
+            ("self_improve_readiness.rs", include_str!("self_improve_readiness.rs"), false),
+            ("self_improve_hosted_ci.rs", include_str!("self_improve_hosted_ci.rs"), false),
+            ("self_improve_baseline_witness.rs", include_str!("self_improve_baseline_witness.rs"), false),
+            ("self_improve_ci_fixture.rs", include_str!("self_improve_ci_fixture.rs"), true),
+            ("self_improve_amendment_source.rs", include_str!("self_improve_amendment_source.rs"), false),
+            ("self_improve_amendment.rs", include_str!("self_improve_amendment.rs"), false),
         ] {
             assert!(!source.contains(LITERAL), "{file} roots a fixture at the symlinked {LITERAL}");
+            assert!(owns_trusted_root || !source.contains(BY_HAND),
+                "{file} resolves {BY_HAND} by hand; root fixtures at augmentagent_test_support::canonical_tempdir");
         }
     }
 

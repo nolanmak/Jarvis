@@ -916,9 +916,7 @@ mod tests {
     use super::*;
     pub(super) fn fixture()->(tempfile::TempDir,tempfile::TempDir,PreparedAcceptance) {fixture_for_source(AcceptanceSource::PullRequest(840))}
     fn fixture_for_source(source:AcceptanceSource)->(tempfile::TempDir,tempfile::TempDir,PreparedAcceptance) {
-        // Canonical, so the fixture also runs where /tmp is a symlink (macOS).
-        let tmp=std::fs::canonicalize("/tmp").unwrap();
-        let root=tempfile::tempdir_in(&tmp).unwrap();let control=tempfile::tempdir_in(&tmp).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("witness-root-").unwrap();let control=augmentagent_test_support::canonical_tempdir("witness-control-").unwrap();
         std::fs::write(root.path().join("behavior.py"),"READY = False\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","baseline"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
             let out=std::process::Command::new("/usr/bin/git").args(args).current_dir(root.path()).env_clear().env("PATH","/usr/bin:/bin").output().unwrap();assert!(out.status.success());
