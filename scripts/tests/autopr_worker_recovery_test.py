@@ -68,7 +68,7 @@ class WorkerRecoveryTests(unittest.TestCase):
         script=subprocess.run([sys.executable,str(ROOT/'scripts/recover-autopr-worker.py'),'--repository',str(self.repository),
             '--state',str(self.state)],capture_output=True,text=True,timeout=30)
         self.assertEqual((script.returncode,json.loads(script.stdout)),(0,{'state':'remote'}),script.stderr)
-    def test_invalid_role_starts_nothing_and_worker_only_recovers_as_combined(self):
+    def test_invalid_role_starts_nothing_and_unpinned_worker_only_is_held(self):
         for content in ('','worker\n','combined'+' '*64):
             with self.subTest(content=content):
                 self.write_role(content)
@@ -77,8 +77,10 @@ class WorkerRecoveryTests(unittest.TestCase):
         path=self.write_role('daemon-only\n');target=self.root/'linked-role';target.write_text('combined\n')
         path.unlink();path.symlink_to(target)
         self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
+        # #3043: a worker-only host recovers only a managed pinned worker (covered by
+        # the worker-only recovery tests); this fixture's unpinned unit is held.
         path.unlink();self.write_role('worker-only\n')
-        self.assertEqual(self.run_recovery()['state'],'recovered');self.assertEqual(self.starts,['start'])
+        self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
     def test_pinned_worker_launcher_and_build_are_recovery_proof(self):
         # #2468 — the worker runs its pinned build through its own launcher.
         pinned=self.root/'pinned/bin/augmentagent';pinned.parent.mkdir(parents=True)
