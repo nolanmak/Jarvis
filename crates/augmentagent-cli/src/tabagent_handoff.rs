@@ -312,7 +312,7 @@ pub fn web_message(start: &Start) -> String {
             ));
         }
         None => text.push_str(
-            "Finish it in the browser on the Legion, then press **Done** in its side panel.",
+            "Finish it in the browser on the Legion, then press Done in its side panel.",
         ),
     }
     text.push_str(
