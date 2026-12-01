@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use crate::autopr_host_role::HostRole;
 const HELPER: &str = include_str!("../../../scripts/autoship-deployment-readiness.py");
 fn receipts() -> Result<PathBuf> {
     Ok(crate::build_storage::state_dir()?.join("autoship-effective-config"))
@@ -112,58 +113,6 @@ fn combined_role() -> String {
     HostRole::Combined.as_str().into()
 }
 
-/// Where this host stands in the autoship split (#3036).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostRole {
-    Combined,
-    DaemonOnly,
-    WorkerOnly,
-}
-impl HostRole {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Combined => "combined",
-            Self::DaemonOnly => "daemon-only",
-            Self::WorkerOnly => "worker-only",
-        }
-    }
-}
-fn config_home() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
-}
-/// Minimal private reader for `augmentagent/autopr-host-role`, with the
-/// semantics #3037 specifies for `autopr_host_role::current()`; consolidate
-/// onto that reader once it lands. Read on every call, never cached. Absent
-/// is `combined`; anything that is not one known word fails closed.
-fn read_host_role(path: &Path) -> Result<HostRole> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    const INVALID: &str = "autopr-host-role-invalid";
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-    {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HostRole::Combined),
-        result => result.context(INVALID)?,
-    };
-    let metadata = file.metadata().context(INVALID)?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() } && metadata.len() <= 64,
-        INVALID
-    );
-    let mut text = String::new();
-    file.take(65).read_to_string(&mut text).context(INVALID)?;
-    anyhow::ensure!(text.len() <= 64, INVALID);
-    match text.trim() {
-        "combined" => Ok(HostRole::Combined),
-        "daemon-only" => Ok(HostRole::DaemonOnly),
-        "worker-only" => Ok(HostRole::WorkerOnly),
-        _ => anyhow::bail!(INVALID),
-    }
-}
 /// A worker-only host runs its pinned build, so it never names the
 /// repository's `target/release` binary, which may not exist there.
 fn helper_args(repo: &Path, config: &Path, receipts: &Path, role: HostRole) -> Vec<std::ffi::OsString> {
@@ -207,13 +156,19 @@ pub async fn inspect(repo: &Path) -> Report {
     if !cfg!(target_os = "linux") {
         return Report::unavailable("platform-unverified");
     }
+    // #3037 — a daemon-only host reports its worker as remote; an invalid
+    // role file fails closed before anything is inspected.
+    let Ok(role) = crate::autopr_host_role::current() else {
+        return Report::unavailable(crate::autopr_host_role::INVALID);
+    };
     let Ok(receipts) = receipts() else {
         return Report::unavailable("state-directory-unavailable");
     };
-    let config = config_home();
-    let Ok(role) = read_host_role(&config.join("augmentagent/autopr-host-role")) else {
-        return Report::unavailable("autopr-host-role-invalid");
-    };
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
     let mut command = command();
     command
         .env_clear()
@@ -267,30 +222,6 @@ mod tests {
             "live_verified":false,"worker_running":true,"expected_active":true,"services":{}})).unwrap();
         assert_eq!(report.host_role,"combined");
         assert_eq!(Report::unavailable("x").host_role,"combined");
-    }
-    #[test]
-    fn host_role_reader_absent_is_combined_and_bad_content_fails_closed() {
-        use std::os::unix::fs::PermissionsExt;
-        let root=tempfile::tempdir().unwrap();
-        let path=root.path().join("autopr-host-role");
-        assert_eq!(read_host_role(&path).unwrap(),HostRole::Combined);
-        for (content,role) in [("combined",HostRole::Combined),(" daemon-only\n",HostRole::DaemonOnly),("worker-only\n",HostRole::WorkerOnly)] {
-            std::fs::write(&path,content).unwrap();
-            assert_eq!(read_host_role(&path).unwrap(),role,"{content:?}");
-        }
-        for content in ["","  \n","worker","worker-only extra",&"w".repeat(65)] {
-            std::fs::write(&path,content).unwrap();
-            assert!(read_host_role(&path).is_err(),"{content:?}");
-        }
-        std::fs::remove_file(&path).unwrap();
-        let target=root.path().join("target");std::fs::write(&target,"worker-only").unwrap();
-        std::os::unix::fs::symlink(&target,&path).unwrap();
-        assert!(read_host_role(&path).is_err(),"symlink");
-        std::fs::remove_file(&path).unwrap();std::fs::create_dir(&path).unwrap();
-        assert!(read_host_role(&path).is_err(),"directory");
-        std::fs::remove_dir(&path).unwrap();
-        std::fs::write(&path,"worker-only").unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(read_host_role(&path).is_err() || unsafe{libc::geteuid()}==0,"unreadable");
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]

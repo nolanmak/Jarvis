@@ -12,13 +12,119 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+ROLE_FIXTURE_SYSTEMCTL='''#!/usr/bin/env python3
+import os,sys
+with open(os.environ['CALLS'],'a') as f:f.write(' '.join(sys.argv[1:])+'\\n')
+if 'show' in sys.argv:
+ key=sys.argv[sys.argv.index('-p')+1]
+ print({'Environment':'PATH=/usr/bin SYNTHETIC=fixture','EnvironmentFiles':'/fixture/config (ignore_errors=yes)',
+ 'ExecStart':'{ argv[]=/fixture/bin serve --dry-run false ; }'}.get(key,''))
+'''
+
 class InstallTests(unittest.TestCase):
+    # #3037 — ${XDG_CONFIG_HOME}/augmentagent/autopr-host-role selects what
+    # this host runs. Absent means combined, today's single-host install.
+    def role_fixture(self,base,role=None):
+        repo=base/'repo';(repo/'scripts/systemd').mkdir(parents=True);(repo/'scripts/lib').mkdir()
+        for name in ('ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service',
+                     'systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autoship-pin.sh','lib/autopr-host-role.sh'):
+            shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
+        release=repo/'target/release';release.mkdir(parents=True)
+        for name in ('augmentagent','augmentagent-mcp-memory'):
+            (release/name).write_text('#!/bin/sh\nexit 0\n');(release/name).chmod(0o755)
+        tools=base/'bin';tools.mkdir()
+        (tools/'systemctl').write_text(ROLE_FIXTURE_SYSTEMCTL);(tools/'systemctl').chmod(0o700)
+        (tools/'uname').write_text('#!/bin/sh\necho Linux\n');(tools/'uname').chmod(0o700)
+        config=base/'config'
+        if role is not None:
+            (config/'augmentagent').mkdir(parents=True);(config/'augmentagent/autopr-host-role').write_text(role)
+        env=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ['PATH'],XDG_CONFIG_HOME=str(config),
+                 XDG_STATE_HOME=str(base/'state'),CALLS=str(base/'calls'),AUGMENTAGENT_AUTOSHIP_PIN_ROOT=str(base/'pinned'))
+        for key in ('AUGMENTAGENT_AUTOSHIP_PIN','AUGMENTAGENT_AUTOSTART_DRY_RUN','AUGMENTAGENT_NATIVE_VM_POLICY'):env.pop(key,None)
+        return repo,env,config/'systemd/user'
+    def ensure(self,repo,env):
+        return subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],env=env,capture_output=True,text=True)
+    def installed(self,base,units):
+        files={str(p.relative_to(units)):p.read_text() for p in sorted(units.rglob('*')) if p.is_file()} if units.exists() else {}
+        calls=(base/'calls').read_text() if (base/'calls').exists() else ''
+        return files,calls
+
+    def test_absent_role_installs_exactly_as_before(self):
+        results=[]
+        for role in (None,'combined\n','  combined  \n'):
+            with self.subTest(role=role),tempfile.TemporaryDirectory() as temporary:
+                base=Path(temporary);repo,env,units=self.role_fixture(base,role)
+                result=self.ensure(repo,env)
+                self.assertEqual(result.returncode,0,result.stderr)
+                files,calls=self.installed(base,units)
+                self.assertIn('Wants=augmentagent-autopr.service',files['augmentagent.service.d/autoship-worker.conf'])
+                self.assertIn('augmentagent-autopr.service',files)
+                self.assertIn('enable augmentagent-autopr.service',calls)
+                self.assertNotIn('disable',calls)
+                self.assertNotIn('hosted remotely',result.stdout+result.stderr)
+                results.append(({k:v.replace(str(base),'BASE') for k,v in files.items()},calls.replace(str(base),'BASE'),result.stdout.replace(str(base),'BASE'),result.stderr.replace(str(base),'BASE')))
+        # combined (however padded) renders byte-for-byte what an absent file does; worker-only is #3042's.
+        self.assertEqual(results[1],results[0]);self.assertEqual(results[2],results[0])
+
+    def test_daemon_only_role_removes_wants_and_disables_worker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary);repo,env,units=self.role_fixture(base)
+            self.assertEqual(self.ensure(repo,env).returncode,0)
+            worker_before=(units/'augmentagent-autopr.service').read_text()
+            role=base/'config/augmentagent/autopr-host-role';role.parent.mkdir(parents=True,exist_ok=True)
+            role.write_text('daemon-only\n');(base/'calls').unlink()
+            result=self.ensure(repo,env)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn('auto-ship worker hosted remotely (daemon-only)',result.stdout)
+            dropin=(units/'augmentagent.service.d/autoship-worker.conf').read_text()
+            self.assertTrue(dropin.startswith('# Managed by ensure-autopr-worker.sh'))
+            self.assertNotIn('Wants=',dropin)
+            self.assertIn('Slice=augmentagent-runtime.slice',dropin)
+            self.assertIn('EnvironmentFile=-',dropin)
+            calls=(base/'calls').read_text()
+            self.assertIn('--user disable --now augmentagent-autopr.service',calls)
+            self.assertNotIn('enable augmentagent-autopr.service',calls)
+            self.assertNotIn(' start',calls)
+            self.assertEqual((units/'augmentagent-autopr.service').read_text(),worker_before,'the worker unit is not rewritten')
+        # A daemon-only host never renders a worker unit at all.
+        with tempfile.TemporaryDirectory() as fresh:
+            base=Path(fresh);repo,env,units=self.role_fixture(base,'daemon-only')
+            result=self.ensure(repo,env)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertFalse((units/'augmentagent-autopr.service').exists())
+            self.assertNotIn('Wants=',(units/'augmentagent.service.d/autoship-worker.conf').read_text())
+            self.assertNotIn('enable augmentagent-autopr.service',(base/'calls').read_text())
+
+    def test_invalid_role_changes_no_unit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary);repo,env,units=self.role_fixture(base)
+            self.assertEqual(self.ensure(repo,env).returncode,0)
+            role=base/'config/augmentagent/autopr-host-role';role.parent.mkdir(parents=True,exist_ok=True)
+            target=base/'elsewhere';target.write_text('daemon-only\n')
+            cases={'empty':'','whitespace':' \n','other word':'worker\n','two words':'daemon-only combined\n',
+                   'inner space':'daemon -only\n','oversized':'combined'+' '*64,'symlink':None,'directory':None}
+            for name,content in cases.items():
+                with self.subTest(case=name):
+                    if role.is_dir() and not role.is_symlink():role.rmdir()
+                    else:role.unlink(missing_ok=True)
+                    if name=='symlink':role.symlink_to(target)
+                    elif name=='directory':role.mkdir()
+                    else:role.write_text(content)
+                    before=self.installed(base,units)[0]
+                    (base/'calls').unlink(missing_ok=True)
+                    result=self.ensure(repo,env)
+                    self.assertEqual(result.returncode,1,result.stderr)
+                    self.assertIn('autopr-host-role-invalid',result.stderr)
+                    self.assertEqual(self.installed(base,units)[0],before)
+                    self.assertFalse((base/'calls').exists(),'an invalid role must not reach the service manager')
+
     def test_preserves_configuration_and_orders_first_migration(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)
             repo = base / 'repo fixture'
             (repo / 'scripts/systemd').mkdir(parents=True)
-            for name in ('ensure-autopr-worker.sh','secure-release-executables.py', 'systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer'):
+            (repo / 'scripts/lib').mkdir()
+            for name in ('ensure-autopr-worker.sh','secure-release-executables.py', 'systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autopr-host-role.sh'):
                 shutil.copy(ROOT / 'scripts' / name, repo / 'scripts' / name)
             runner=repo/'scripts/run-rs.sh'
             runner.write_text('#!/bin/sh\nexit 0\n');runner.chmod(0o700)
@@ -187,7 +293,7 @@ if 'show' in sys.argv:
         with tempfile.TemporaryDirectory() as temporary:
             base=Path(temporary);repo=base/'repo'
             (repo/'scripts/systemd').mkdir(parents=True);(repo/'scripts/lib').mkdir()
-            for name in ('ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autoship-pin.sh'):
+            for name in ('ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autoship-pin.sh','lib/autopr-host-role.sh'):
                 shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
             release=repo/'target/release';release.mkdir(parents=True)
             for name in ('augmentagent','augmentagent-mcp-memory'):
@@ -232,6 +338,123 @@ if 'show' in sys.argv:
             env['AUGMENTAGENT_AUTOSHIP_PIN']='off'
             self.assertNotIn('AUGMENTAGENT_AUTOSHIP',render())
 
+    def worker_only_fixture(self,base):
+        """#3042: a worker-only host. Its systemctl fails the test if the
+        daemon unit is ever queried; the pin is installed and ready."""
+        repo=base/'repo';(repo/'scripts/systemd').mkdir(parents=True);(repo/'scripts/lib').mkdir()
+        names=['ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service',
+               'systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer','lib/autoship-pin.sh']
+        if (ROOT/'scripts/lib/autopr-host-role.sh').exists():names.append('lib/autopr-host-role.sh')
+        for name in names:shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
+        tools=base/'bin';tools.mkdir()
+        (tools/'systemctl').write_text('#!/usr/bin/env python3\nimport os,sys\n'
+            "open(os.environ['CALLS'],'a').write(' '.join(sys.argv[1:])+'\\n')\n"
+            "if 'show' in sys.argv and 'augmentagent.service' in sys.argv:\n"
+            " open(os.environ['DAEMON_QUERIED'],'w').write(' '.join(sys.argv));sys.exit(1)\n")
+        (tools/'uname').write_text('#!/bin/sh\necho Linux\n')
+        for tool in tools.iterdir():tool.chmod(0o700)
+        config=base/'config';(config/'augmentagent').mkdir(parents=True)
+        (config/'augmentagent/autopr-host-role').write_text('worker-only\n')
+        sha='a'*40;pin_root=base/'pinned'
+        (config/'augmentagent/autoship-pin').write_text(sha+'\n')
+        (base/'state/augmentagent').mkdir(parents=True)
+        (base/'state/augmentagent/autoship-pinned-built').write_text(sha+'\n')
+        (pin_root/'bin').mkdir(parents=True)
+        (pin_root/'bin/augmentagent').write_text('#!/bin/sh\nexit 0\n');(pin_root/'bin/augmentagent').chmod(0o755)
+        worker_env=config/'augmentagent/autoship-worker.env'
+        worker_env.write_text('GH_BIN=/fixture/gh\n');worker_env.chmod(0o600)
+        env=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ['PATH'],XDG_CONFIG_HOME=str(config),
+                 XDG_STATE_HOME=str(base/'state'),AUGMENTAGENT_AUTOSHIP_PIN_ROOT=str(pin_root),
+                 CALLS=str(base/'calls'),DAEMON_QUERIED=str(base/'daemon-queried'),
+                 AUGMENTAGENT_AUTOSTART_DRY_RUN='false')
+        for name in ('AUGMENTAGENT_AUTOSHIP_PIN','AUGMENTAGENT_NATIVE_VM_POLICY','AUGMENTAGENT_UNIT_MEMORY_HIGH',
+                     'AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA'):
+            env.pop(name,None)
+        return repo,env,config/'systemd/user',worker_env,pin_root
+
+    def test_worker_only_unit_uses_worker_env_explicit_limits_and_delegation_without_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary)
+            repo,env,units,worker_env,pin_root=self.worker_only_fixture(base)
+            env.update(AUGMENTAGENT_UNIT_MEMORY_HIGH='6G',AUGMENTAGENT_UNIT_MEMORY_MAX='7G',
+                       AUGMENTAGENT_UNIT_TASKS_MAX='1024',AUGMENTAGENT_UNIT_CPU_QUOTA='300%')
+            result=subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],env=env,capture_output=True,text=True)
+            self.assertFalse((base/'daemon-queried').exists(),'worker-only must never query augmentagent.service')
+            self.assertEqual(result.returncode,0,result.stderr)
+            worker=(units/'augmentagent-autopr.service').read_text()
+            self.assertIn(f'ExecStart="{repo}/scripts/run-autoship-pinned.sh" auto-pr-worker --dry-run false',worker)
+            self.assertIn(f'Environment="AUGMENTAGENT_AUTOSHIP_PINNED_BINARY={pin_root}/bin/augmentagent"',worker)
+            lines=worker.splitlines()
+            files=[line for line in lines if line.startswith('EnvironmentFile=')]
+            self.assertEqual(files[0],f'EnvironmentFile={worker_env}','the worker env file is required and first')
+            self.assertIn('autoship-native.env',files[-1],'the shared selection follows the worker env')
+            self.assertEqual(len(files),2)
+            self.assertNotIn('Environment="SYNTHETIC',worker)
+            for line in ('MemoryHigh=6G','MemoryMax=7G','TasksMax=1024','CPUQuota=300%',
+                         'Delegate=cpu memory pids','DelegateSubgroup=daemon','Slice=augmentagent-runtime.slice'):
+                self.assertIn(line,lines)
+            slice_unit=(units/'augmentagent-runtime.slice').read_text()
+            self.assertIn('MemoryMax=7G',slice_unit)
+            self.assertFalse((units/'augmentagent.service.d').exists(),'no daemon drop-in on worker-only')
+            self.assertFalse((units/'augmentagent-liveness.timer').exists(),'no liveness timer on worker-only')
+            calls=(base/'calls').read_text()
+            self.assertIn('enable augmentagent-autopr.service',calls)
+            self.assertNotIn('liveness',calls)
+            # Defaults without explicit limits; no CPU quota unless asked.
+            for name in ('AUGMENTAGENT_UNIT_MEMORY_HIGH','AUGMENTAGENT_UNIT_MEMORY_MAX','AUGMENTAGENT_UNIT_TASKS_MAX','AUGMENTAGENT_UNIT_CPU_QUOTA'):
+                env.pop(name)
+            subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],env=env,check=True,capture_output=True)
+            lines=(units/'augmentagent-autopr.service').read_text().splitlines()
+            for line in ('MemoryHigh=8G','MemoryMax=10G','TasksMax=2048','Delegate=cpu memory pids'):
+                self.assertIn(line,lines)
+            self.assertFalse([line for line in lines if line.startswith('CPUQuota=')])
+            self.assertFalse((base/'daemon-queried').exists())
+            rejected=subprocess.run(['bash',str(repo/'scripts/ensure-autopr-worker.sh')],
+                env=dict(env,AUGMENTAGENT_UNIT_CPU_QUOTA='lots'),capture_output=True,text=True)
+            self.assertNotEqual(rejected.returncode,0)
+
+    def test_worker_only_refuses_missing_env_dry_run_or_pin(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base=Path(temporary)
+            repo,env,units,worker_env,pin_root=self.worker_only_fixture(base)
+            command=['bash',str(repo/'scripts/ensure-autopr-worker.sh')]
+            def snapshot():
+                return {p:p.read_bytes() for p in units.rglob('*') if p.is_file()} if units.exists() else {}
+            def refuses(reason,**changes):
+                before=snapshot()
+                run_env=dict(env,**{k:v for k,v in changes.items() if v is not None})
+                for k,v in changes.items():
+                    if v is None:run_env.pop(k,None)
+                result=subprocess.run(command,env=run_env,capture_output=True,text=True)
+                self.assertEqual(result.returncode,1,f'{reason}: {result.stderr}')
+                self.assertIn(reason,result.stderr)
+                self.assertEqual(before,snapshot(),f'{reason}: no unit may change')
+                self.assertFalse((base/'daemon-queried').exists())
+            def env_cases():
+                worker_env.unlink()
+                refuses('worker-env-missing')
+                worker_env.write_text('A=1\n');worker_env.chmod(0o644)
+                refuses('worker-env-missing')
+                worker_env.unlink();(base/'elsewhere.env').write_text('A=1\n');(base/'elsewhere.env').chmod(0o600)
+                worker_env.symlink_to(base/'elsewhere.env')
+                refuses('worker-env-missing')
+                worker_env.unlink();worker_env.mkdir()
+                refuses('worker-env-missing')
+                worker_env.rmdir();worker_env.write_text('A=1\n');worker_env.chmod(0o600)
+            # On a fresh host nothing is created; after an install nothing changes.
+            for installed in (False,True):
+                if installed:
+                    subprocess.run(command,env=env,check=True,capture_output=True)
+                    self.assertTrue((units/'augmentagent-autopr.service').exists())
+                env_cases()
+                refuses('worker-dry-run-unset',AUGMENTAGENT_AUTOSTART_DRY_RUN=None)
+                refuses('worker-dry-run-unset',AUGMENTAGENT_AUTOSTART_DRY_RUN='maybe')
+                (pin_root/'bin/augmentagent').chmod(0o644)
+                refuses('worker-only-requires-pin')
+                (pin_root/'bin/augmentagent').chmod(0o755)
+                refuses('worker-only-requires-pin',AUGMENTAGENT_AUTOSHIP_PIN='off')
+                if not installed:self.assertEqual(snapshot(),{})
+
 WORKER_LABEL='com.nolanmak.augmentagent.autopr'
 DAEMON_LABEL='com.nolanmak.augmentagent'
 
@@ -244,7 +467,7 @@ class MacInstallTests(unittest.TestCase):
         self.repo=repo=base/'repo & <fixture>'
         (repo/'scripts/lib').mkdir(parents=True)
         for name in ('ensure-autopr-worker.sh','secure-release-executables.py','uninstall-autostart.sh',
-                     'lib/launchd-install.sh','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer'):
+                     'lib/launchd-install.sh','lib/autopr-host-role.sh','systemd/augmentagent-autopr.service','systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer'):
             (repo/'scripts'/name).parent.mkdir(parents=True,exist_ok=True)
             shutil.copy(ROOT/'scripts'/name,repo/'scripts'/name)
         runner=repo/'scripts/run-rs.sh';runner.write_text('#!/bin/sh\nexit 0\n');runner.chmod(0o755)
@@ -269,6 +492,7 @@ class MacInstallTests(unittest.TestCase):
             LAUNCHCTL_LOADED=str(base/'loaded'),SYSTEMCTL_LOG=str(self.systemctl))
         self.env.pop('AUGMENTAGENT_AUTOSTART_DRY_RUN',None)
         self.env.pop('AUGMENTAGENT_NATIVE_VM_POLICY',None)
+        self.env.pop('XDG_CONFIG_HOME',None)
         # The worker mirrors the installed daemon's environment and dry-run,
         # as the Linux unit mirrors augmentagent.service.
         (self.agents/f'{DAEMON_LABEL}.plist').write_bytes(plistlib.dumps({

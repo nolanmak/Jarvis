@@ -196,6 +196,8 @@ def inspect_once(binary, selection, receipts, pid_for):
     except Exception:report['status']='deployment-inspection-unavailable'
     return report
 
+HOST_ROLES=('combined','daemon-only','worker-only')
+
 def inspect_worker_only(selection, receipts, pid_for):
     """#3038 — a worker host has no local daemon; it proves only its own worker.
 
@@ -228,6 +230,11 @@ def inspect_worker_only(selection, receipts, pid_for):
     return report
 
 def inspect(binary, selection, receipts, pid_for=service_pid, host_role='combined'):
+    if host_role=='daemon-only':
+        # #3037 — the worker runs on another host: no local pair to compare,
+        # so take no snapshots and never expect a local worker to be active.
+        return {'status':'worker-remote','matches':False,'live_verified':False,'services':{},
+                'worker_running':False,'expected_active':False}
     if host_role=='worker-only':return inspect_worker_only(selection, receipts, pid_for)
     report = inspect_once(binary, selection, receipts, pid_for)
     if report['status'] == 'effective-configuration-mismatch':
@@ -303,8 +310,8 @@ def main():
     parser.add_argument('--activation-needed',action='store_true')
     parser.add_argument('--workflow-store',action='store_true')
     parser.add_argument('--dry-run',action='store_true');parser.add_argument('--external',action='store_true')
-    # #3038 — worker-only ignores --binary; combined and daemon-only are unchanged here.
-    parser.add_argument('--host-role',choices=('combined','daemon-only','worker-only'),default='combined')
+    # #3038 — worker-only ignores --binary.
+    parser.add_argument('--host-role',choices=HOST_ROLES,default='combined')
     args=parser.parse_args()
     if args.workflow_store:
         try:print(json.dumps(workflow_store_configuration(args.receipts),sort_keys=True));return 0
