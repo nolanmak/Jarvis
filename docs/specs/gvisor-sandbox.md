@@ -1,6 +1,6 @@
 # Spec: gVisor sandbox backend for Jarvis (no nested virtualization)
 
-Status: **v5**, 2026-11-30. **Owner decision (v4): gVisor replaces KVM entirely, with no second backend.**
+Status: **v6**, 2026-12-01. **Stage 0 results:** `stage0.md`. **Owner decision (v6): runsc runs rootful through a single root launcher (D3).** **Owner decision (v4): gVisor replaces KVM entirely, with no second backend.**
 - **What changed:** v2 resolves audits A and C (`audit-A.md`, `audit-C.md`), and v3 resolves audit A2 (`audit-A2.md`). See §14.
 - **Sources:**
   - facts: `~/lanes/gvisor-sandbox/facts.md` (origin/main `dbac425a`);
@@ -77,9 +77,8 @@ and diagnostics.
 | I1 | No network except the declared channel | The `command()` argv always contains `--network=none`. Builds reach packages through the same PROXY file mailbox; native reaches the network only through the same GW frames over the control channel (D4). | structural: argv test plus a conformance probe |
 | I2 | No host secrets visible | Only §6 mounts exist. The worker env is built by the guest runner exactly as today. The OCI `process.env` holds only `PATH` and `LANG` (D5). No host `$HOME`. Sentry `/proc` and `/dev` are synthetic. The worker is a non-root sandbox uid and can't read sandbox-root-only paths (D3). | structural: bundle tests plus a conformance probe |
 | I3 | Source isolation | BVM: the same snapshot copy, read-write at `/workspace`, with the same `snapshot.sync()`. Dependencies read-only. NVM: no source. Its `/workspace` is an empty tmpfs, as in its initrd today. | same |
-| I4 | Resource limits | Guest processes live **inside** the gVisor sentry, not on the host, so host pid limits don't apply to them. Limits are: guest memory `runsc --total-memory=<memory_mb>M`, the equivalent of KVM `-m`; guest CPUs 2, the equivalent of `-smp 2`, flag to verify (T8); guest RLIMITs set by the same GUEST code (native) and checked in Stage 0. The host processes (sentry, gofer, wrapper) stay inside whatever run-resource scope the caller already has. No new cgroup is created. | structural: runsc flags in `command()` argv, plus a conformance probe |
-| I5 | Disposal plus cleanup proof | SUP stays the subreaper and writes `all-descendants-reaped
-` after every host process is gone. The sentry and gofer are host processes and SUP descendants (verified in Stage 0, T5), so SUP's receipt already covers them. On top of that, the wrapper's `runsc delete` leaves no runsc state, proven by the `sandbox-proof` file (D7). The **Rust side**, which already checks SUP's receipt after SUP exits, also checks `sandbox-proof`. A missing proof raises the existing `CleanupUnverified` (BVM) or maps to `native_vm_failure: cleanup_unverified` (NVM). | structural |
+| I4 | Resource limits | OCI `linux.resources` (memory, cpu, pids) enforced by rootful runsc cgroups (D6). Guest RLIMITs are set by the same GUEST code and enforced by the sentry (Stage 0 PASS). | structural: launcher-written config, plus a conformance probe |
+| I5 | Disposal plus cleanup proof | SUP stays the subreaper and writes its receipt. The sentry and gofer run in their **own sessions** (A7), so SUP's `killpg` doesn't reach them directly, but they die when their runsc parent dies (Stage 0, T5). The launcher's `delete` also kills the whole sandbox cgroup. The wrapper's `sandbox-proof` (D7) needs `--root` empty **except the known `null-netns` file**, which `delete` unmounts and removes (A6). Rust checks both proofs, as in D7. | structural |
 | I6 | Output caps | Builds keep the live 8 MiB cap in BVM `GUEST_RUNNER` plus the host checks. Native keeps its 2 MiB frames and 64 MiB export. | same code |
 | I7 | No model dispatch before verified ready; no fallback | Same ready, admit, start handshake. Any gVisor failure maps to the existing failure paths. There's never a host fallback (D2). | structural |
 | I8 | Credential refresh integrity | Unchanged: NVM host code. | same |
@@ -125,38 +124,33 @@ and diagnostics.
     gVisor-only.
   - **Why:** KISS. One isolation mechanism, one test suite, one config schema, and no fleet drift.
 
-- **D3. Identity: rootless single-uid `runsc`; worker separation enforced by the gVisor sentry.**
-  - `runsc --rootless` maps the service user to sandbox uid 0. There's no `newuidmap`, so nothing new is
-    installed on the host.
-  - The guest runner still creates `worker` and drops to it with `no_new_privs`, as BVM:150-155 and
-    BVM:204-207 do today. Under gVisor the worker is **sandbox uid 1000** (no longer "the host uid"),
-    and it runs with **umask 000**. Everything it creates is reachable only through the private 0700
-    host parent, so the open umask doesn't widen host access. It does keep the worker able to write
-    the dirs it creates, even if the gofer reports them as sandbox-root-owned. The sentry enforces its own user model, so the worker can't read
-    sandbox-root-only files, `/proc/<root-pid>/*`, or signal root.
-  - **Host-backed mounts:** every file the gofer creates on the host belongs to the service user, so
-    snapshot sync, `rmtree` and cache handling keep working.
-  - **Writable host mounts:** the worker must write `/workspace`, `/build-cache` and `/ci-runtime`. Before
-    launch, BVM `run()` applies `chmod -R a+rwX` to each one. That makes every dir 0777 and gives every
-    file group and other read and write, keeping the execute bit only where the owner had it. The
-    bridge's `BuildSnapshot` still creates the copy, but BVM owns this step.
-  - **Why that's safe on the host:** every writable mount sits **inside a private 0700 parent** (the
-    existing private dir or the per-session scratch), so no other host user can reach it.
-  - **`chown` in the guest runner:** calls that target host-backed mounts (`seed_build_cache` and
-    friends) are always skipped under gVisor, because the files are already writable and a
-    single mapped uid can't chown. Chowns on tmpfs and overlay paths stay. Stage 0's P5 checks this.
-  - The control share (`/root/control`) is created 0700 and stays sandbox-root-only.
-  - **Properties P1–P4, each a Stage 0 test, load-bearing:**
-    - P1: the worker can't read or write a 0700 file owned by sandbox root;
-    - P2: the worker can write the 0777 workspace, **create nested dirs and keep writing inside them**
-      (for example `target/debug/deps`), and created files are owned by the service user on the host;
-    - P3: the host can sync and delete everything the worker created;
-    - P4: the worker can't read `/proc/1/environ`, `/proc/1/fd/*`, or signal pid 1;
-    - P5: sandbox root's `chown` on a host-backed mount fails cleanly, and skipping it leaves a cargo
-      build working.
-  - **Why not `newuidmap` or a rootful launcher:** both add a setuid-root component (`newuidmap` is
-    itself setuid root), and multi-uid mapping makes host ownership of worker files differ from today.
-    If P1–P4 fail, see T1.
+- **D3. Identity: rootful `runsc` through one fixed root launcher; the worker is the host service uid.**
+  - **Why not rootless:** Stage 0 showed rootless single-uid runsc can't give a non-root worker write
+    access to host mounts (P2 fails with EINVAL) and ignores every resource limit (A1, A4).
+  - **The launcher, `scripts/jarvis-runsc-launcher.py`:** installed root-owned, mode 0755, at
+    `/usr/local/libexec/jarvis-runsc`, and runnable through **one** sudoers rule:
+    `<service user> ALL=(root) NOPASSWD: /usr/local/libexec/jarvis-runsc`.
+  - **It accepts exactly three verbs:**
+    - `run <bundle-dir> <id>`;
+    - `kill <id>`;
+    - `delete <id>`.
+  - **It refuses:**
+    - any bundle dir that isn't a non-symlink path under the caller's
+      `~/.local/state/augmentagent/sandbox/` and owned by the calling uid (from `SUDO_UID`);
+    - any `config.json` that fails the D5 schema check, which it re-validates itself, so it never
+      trusts the caller;
+    - any id that isn't 16 hex characters.
+  - **Fixed state:** it sets every runsc flag itself (§4 I1, D6, D9). It uses `--root /run/jarvis-runsc/<uid>/`, never a caller path, and has no shell, no env passthrough and no other verbs.
+  - **Identities:**
+    - The worker is **the host service uid** (the same as today's KVM guest, BVM:150-155). Files it
+      creates on host mounts are owned by the service user, so `snapshot.sync`, `rmtree` and the cache
+      work unchanged.
+    - Sandbox root is root inside the sandbox only.
+    - The guest runner drops to the worker with `no_new_privs`, as today.
+  - **Stage 0 rootful results:** P1, P2 and P4 pass (`stage0.md`). P5 is reworded: the guest runner's
+    chown on host-backed mounts is **not needed** (files are already worker-owned), so it's skipped.
+  - **Writable host mounts:** the v5 `a+rwX` and umask-000 workaround is removed. Modes stay as today.
+
 - **D4. The native control channel is the gVisor init's stdin and stdout.**
   - The OCI process is the native guest runner, running as sandbox root. Its stdin and stdout carry the
     existing JSON-line frames.
@@ -176,7 +170,7 @@ and diagnostics.
   - `oci_bundle(entries, mounts, mode) -> (config_path, rootfs_dir)` is pure apart from writing into the
     private dir.
   - **Rootfs:** a dir with mode 0755 inside the 0700 private dir. It holds the initrd entries except
-    those dropped below. It's mounted read-only with a gVisor in-memory overlay (`--overlay2=root:memory`),
+    those dropped below. It sets OCI `root.readonly=false` with a gVisor in-memory overlay (`--overlay2=root:memory`). Stage 0 showed `readonly=true` turns the overlay off (A3), and the overlay never writes back to the host copy,
     so the guest runner's writes to `/etc/passwd`, `/etc/group`, `/etc/hosts` and `chown('/cargo')`
     succeed in memory and vanish at exit.
   - **Dropped entries:** `dev/console`, busybox and its applets, kernel modules, `/init`.
@@ -184,28 +178,27 @@ and diagnostics.
     run as uid 0. `process.env` is `PATH=/usr/bin:/bin` and `LANG=C.UTF-8` only; the runner builds the
     worker env exactly as today.
   - **Mounts:** exactly §6. Read-only shares use `["ro","nosuid","nodev","bind"]`.
-- **D6. Limits: runsc's own flags. No new cgroups.**
-  - **Guest memory:** `--total-memory=<memory_mb>M`.
-  - **Guest CPUs:** 2. The exact flag is chosen in Stage 0 (T8); `--cpu-num-from-quota` only works under
-    a CPU quota.
-  - **Host processes:** the sentry, gofer and wrapper inherit the caller's cgroup. That's the
-    run-resource scope for protected workflows (outer composed budget unchanged) and the caller's own
-    cgroup otherwise, the same as QEMU today.
-  - **Why:** v3's per-launch child cgroup needed controllers enabled in a cgroup that holds processes,
-    which cgroup v2 forbids. Its names collided between concurrent launches, and it was unavailable to
-    the bridge, compute, the smoke test and CI, which run outside `run-*`. gVisor already confines guest
-    processes inside the sentry.
+- **D6. Limits: OCI `linux.resources`, enforced by rootful runsc through cgroups.**
+  - `memory.limit = (memory_mb + 64) MiB`. The 64 is the sentry and gofer overhead, about 61 MiB
+    measured in Stage 0, T3.
+  - `cpu.quota = 200000`, `cpu.period = 100000` (2 CPUs, matching KVM `-smp 2`).
+  - `pids.limit = 512`.
+  - The launcher writes these. They aren't caller-controlled beyond `memory_mb` from the validated
+    `runtime.json`.
+  - At the cap, the guest is OOM-killed inside its own cgroup, with the same effect as a KVM guest
+    running out of `-m`.
+  - **Still to verify (T8):** whether `runsc --cgroup-parent` can sit under the caller's run-resource
+    scope; if not, under a fixed `jarvis-sandbox.slice`.
 
 - **D7. Cleanup: the wrapper deletes the sandbox and writes a proof. Rust checks it next to SUP's receipt.**
   - **Process trees:**
     - build and compute: `caller → SUP → wrapper → runsc (+ sentry, gofer)`;
     - native: `SUP → NVM → wrapper → runsc (+ sentry, gofer)`.
   - **The wrapper (`scripts/gvisor-wrapper.py`):**
-    1. Creates `<private dir>/runsc-root/` (0700).
-    2. Forks `runsc --root <that> run --bundle <b> <id>`, where `<id>` is a random 16-hex per launch.
-    3. Forwards SIGTERM as `runsc kill <id> TERM`, and waits.
-    4. Runs `runsc kill --all <id> KILL` (ignoring "not running") and `runsc delete --force <id>`.
-    5. Checks `runsc-root/` holds no container state, then writes `<private dir>/sandbox-proof`, mode 0600,
+    2. Forks `sudo -n /usr/local/libexec/jarvis-runsc run <b> <id>`, where `<id>` is a random 16-hex per launch.
+    3. Forwards SIGTERM as `jarvis-runsc kill <id>`, and waits.
+    4. Runs `jarvis-runsc delete <id>`, which kills everything, unmounts the namespace mount and removes the state.
+    5. Asks the launcher (`delete` exit 0) and checks `/run/jarvis-runsc/<uid>/<id>` is gone, then writes `<private dir>/sandbox-proof`, mode 0600,
        holding exactly `sandbox-deleted
 `.
     6. Exits with runsc's exit status, unchanged.
@@ -227,7 +220,8 @@ and diagnostics.
     `autopr readiness --json` and `doctor`.
     - The statuses, in order, are:
       - `unsupported-os`, on non-Linux;
-      - `config-invalid`, wrapping any D9 `build-config-*` status, including a runsc hash mismatch;
+      - `config-invalid`, wrapping any D9 `build-config-*` status;
+      - `launcher-unavailable`: `sudo -n /usr/local/libexec/jarvis-runsc` isn't permitted, or isn't root-owned;
       - `smoke-failed`;
       - `ready`.
     - **Smoke test:** `python3 -I <embedded sandbox_backend.py> --smoke <runtime.json>`.
@@ -244,8 +238,11 @@ and diagnostics.
 - **D9. `runtime.json` schema v2: the gVisor keys replace the QEMU keys, the same in both validators.**
   The validators are `Runtime.load` (BVM:83-114) and Rust `verify_build_config`
   (native_runtime_readiness.rs:128-182).
-  - **Required:** `"version": 2`, `runsc` (absolute path), `runsc_sha256`, `memory_mb`.
-  - `runsc` must be owned by root or the service user, with no group or other write bit (the same rule
+  - **Required:** `"version": 2`, `gvisor_dir` (absolute; holds `runsc` plus `gvisor-bin/`),
+    `gvisor_manifest` (sha256 of **every** file in `gvisor_dir`, because the sentry runs from
+    `gvisor-bin/gvisor_sentry`, A5), `launcher_sha256` (of `/usr/local/libexec/jarvis-runsc`), and
+    `memory_mb`.
+  - Every pinned file must be owned by root, with no group or other write bit (the same rule
     as QEMU's artifacts today, BVM:107-111). It's hashed at readiness and by `Runtime.load` on every
     launch.
   - **Dropped:** `data_dir`, which was QEMU firmware-only.
@@ -253,7 +250,8 @@ and diagnostics.
   - **Forbidden:** `qemu kernel busybox firmware library_dir module_dir modules`.
   - **Version 1 (QEMU) is rejected** with `build-config-version-unsupported` after Stage 9. During
     migration (Stages 1–8) both versions load.
-  - **New status strings:** `build-config-runsc-mismatch`, `build-config-version-unsupported`. D8
+  - **New status strings:** `build-config-gvisor-mismatch`, `build-config-launcher-mismatch`,
+    `build-config-version-unsupported`. D8
     reports them as `config-invalid`.
   - **Rollout:** deploy the code that accepts v2, then switch each host's config, then delete v1
     support (Stage 9).
@@ -303,6 +301,7 @@ and diagnostics.
 |---|---|---|---|
 | `/` | rootfs dir (D5) + in-memory overlay | ro base | build, native |
 | `/usr` | BVM: host `/usr`; NVM: manifest-pinned `guest_runtime` | ro, nosuid, nodev | build, native |
+| `/etc/alternatives` | host `/etc/alternatives` | ro | build (A2: without it `cc` isn't found) |
 | `/workspace` | BVM snapshot copy (0777, D3) / NVM: tmpfs | rw | build / native |
 | `/root/control` | private control dir, 0700 | rw, noexec | build |
 | `/toolchain`, `/cargo/registry`, `/cargo/git`, `/ort-cache` | `runtime.json` paths | ro | build |
@@ -330,6 +329,16 @@ No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a 
     - the per-launch scope limits (D6).
   - **Ends when:** never by default. This is the owner's accepted trade (v4). Revisit by amendment if a
     sandbox escape or a CVE in pinned runsc makes it unacceptable.
+- **R4. One privileged component (the root launcher, D3).**
+  - **Compensating controls:**
+    - fixed verbs;
+    - its own validation of path, owner and schema;
+    - fixed flags and `--root`;
+    - no shell or env;
+    - a single sudoers line;
+    - hash pinned in `runtime.json` (D9);
+    - unit tests for every refusal.
+  - **Ends when:** gVisor supports multi-uid rootless gofer mounts.
 - **R2. Unpinned build userland:** host `/usr`, the same as today (N7).
 - **R3. No in-run disk cap on the gVisor build cache.** One build can fill the disk until it ends.
   - **Compensating controls:** the pre-launch budget plus the free-space rule, the post-run reset,
@@ -349,14 +358,14 @@ No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a 
 
 | # | Question | Blocks | Resolved by |
 |---|---|---|---|
-| T1 ★ | Do P1–P4 hold with rootless single-uid runsc? If **not**, the fallback is rootful runsc through a fixed root-owned launcher with one sudoers rule. That's a spec amendment, owned by the owner. | Stage 2 onward | Stage 0 |
+| T1 | **Closed (v6):** rootless failed P2; rootful passes P1, P2 and P4. The owner chose the root launcher. Formerly: do P1–P4 hold with rootless single-uid runsc? If **not**, the fallback is rootful runsc through a fixed root-owned launcher with one sudoers rule. That's a spec amendment, owned by the owner. | Stage 2 onward | Stage 0 |
 | T2 ★ | systrap speed. Measure `cargo build` of a medium crate under gVisor against host-native on the **same host**. Acceptance is ≤ 2.5×. Worse results are recorded, and the owner decides whether gVisor is usable for builds there. | Stage 9a cutover of **each** host. If it fails, that host stays on its v1 KVM config and 9b waits, and the owner decides by amendment. | Stage 0, plus Stage 9a on the Legion |
 | T3 | The sentry and gofer memory overhead behind D6's 256 MiB. | D6 value | Stage 0 |
 | T4 | Do sub-second mtimes survive on bind-mounted dirs (directfs/gofer)? If not, the cache dir lives on the in-memory overlay per session, which is slower but correct. | D10 | Stage 0 |
 | T5 | The exact pinned runsc version; whether `kill --all`/`delete --force` behave as D7 needs under `--rootless`; and **whether the sentry and gofer stay descendants of the wrapper**, with no double-fork daemonizing. I5 depends on this. | D7, D9, I5 | Stage 0 |
 | T6 | *(Closed in v5: there's no per-launch cgroup.)* | — | — |
 | T7 | *(Closed in v5: there's no per-launch `pids.max`.)* | — | — |
-| T8 | The flag that pins guest CPUs to 2 (`--cpu-num-from-quota` under a quota, or another flag), and whether the sentry enforces guest RLIMITs. | D6, I4 | Stage 0 |
+| T8 | Rootful re-check of D6: the memory, cpu and pids limits are enforced, and `--cgroup-parent` placement works. Formerly: the flag that pins guest CPUs to 2 (`--cpu-num-from-quota` under a quota, or another flag), and whether the sentry enforces guest RLIMITs. | D6, I4 | Stage 0 |
 
 ## 10. Build order (each stage has a testable exit)
 
@@ -380,6 +389,9 @@ No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a 
      - memory overhead (T3);
      - `cargo build` time against host-native (T2).
    - **Exit:** the file exists, and every load-bearing check is PASS or has an owner decision written in it.
+0b. **Stage 0 rootful re-run, owner-run.** Install the launcher by hand from Stage 3's code, or a
+    prototype, plus the sudoers rule. Then re-run P1–P5, I1, D6 limits (T8) and T5 rootful cleanup,
+    with the namespace mount removed. **Exit:** `stage0.md` has a rootful section with all PASS.
 1. **Sandbox module plus the launch refactor, with QEMU still behind it during migration.** The
    wrapper isn't embedded yet; Stage 3 adds it to the embed lists. BVM `run()` is split into building entries and mounts,
    then `sandbox.prepare`/`start`; NVM uses `sandbox.start`/`channel`; `Channel` wraps a reader/writer
@@ -454,7 +466,7 @@ No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a 
 |---|---|
 | 1 | `scripts/codex-build-vm.py`, `scripts/native-provider-vm.py`, new `scripts/sandbox_backend.py`, `crates/augmentagent-channel-core/src/codex_tools.rs`, `crates/augmentagent-channel-core/src/native_vm.rs`, `crates/augmentagent-channel-core/src/code_mode/compute/service.rs` (embed list), `crates/augmentagent-cli/src/self_improve_ci_vm.rs`, tests |
 | 2 | `scripts/sandbox_backend.py`, new test |
-| 3 | new `scripts/gvisor-wrapper.py`, `scripts/sandbox_backend.py`, `scripts/codex-build-vm.py`, new `scripts/tests/sandbox_conformance_test.py` |
+| 3 | new `scripts/jarvis-runsc-launcher.py` (plus its tests and an install doc), new `scripts/gvisor-wrapper.py`, `scripts/sandbox_backend.py`, `scripts/codex-build-vm.py`, new `scripts/tests/sandbox_conformance_test.py` |
 | 4 | `scripts/codex-tool-bridge.py`, `scripts/codex-build-vm.py`, `scripts/ci-build-vm.py`, tests |
 | 5 | `scripts/native-provider-vm.py` (including the guest runner), `scripts/sandbox_backend.py`, native test scripts |
 | 6 | `scripts/code-mode-compute.py`, `scripts/code-mode-compute-guest.py`, tests |
@@ -534,3 +546,17 @@ No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a 
   fallbacks or extensions; T8 is added; T6 and T7 are closed.
 - **Readiness and schema:** D8 gets `unsupported-os` and a better smoke-cache key. D9 drops `data_dir`
   and adds the hash timing and ownership rule. The glossary and stale v1–v3 text are fixed.
+
+### v6 (Stage 0 results, owner decision: root launcher)
+- **Identity (D3):** rootless runsc failed P2 and ignores limits, so runsc now runs rootful through one
+  fixed root launcher (R4). The worker is the host service uid, as on KVM, and the v5 `a+rwX`/umask
+  workaround is removed.
+- **Limits (D6):** set through OCI `linux.resources` cgroups, with 64 MiB measured overhead.
+- **Spike corrections:**
+  - A2: an `/etc/alternatives` mount;
+  - A3: an overlay with `readonly=false`;
+  - A5: pin the whole gVisor dir plus the launcher;
+  - A6: the `null-netns` file;
+  - A7: sessions and descendants;
+  - A8: P5 reworded.
+- **Stage 0b** added for the rootful re-run. T1 closed; T8 retargeted.
