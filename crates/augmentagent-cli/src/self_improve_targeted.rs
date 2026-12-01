@@ -1045,6 +1045,9 @@ else:raise Exception('unexpected request '+repr(a))
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::targeted::tests::explicit_targets_are_authorized_and_bound_before_execution","--nocapture"])
+            // The child runs the whole command and Discord flow on the test
+            // thread; its futures outgrow the default 2 MiB stack.
+            .env("RUST_MIN_STACK","16777216")
             .env_remove("AUGMENTAGENT_NATIVE_VM_POLICY")
             .env(CHILD,root).env("GH_BIN",gh).env("AUGMENTAGENT_SELFIMPROVE_TRUSTED_AUTHORS","owner,autoship-app[bot]")
             .env("XDG_STATE_HOME",root.join("state")).env("AUGMENTAGENT_AUTOPR_WORKFLOW_DB",root.join("state/workflow.db"))
