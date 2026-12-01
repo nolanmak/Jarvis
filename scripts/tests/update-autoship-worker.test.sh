@@ -5,8 +5,8 @@
 # cargo stubbed and the pin, restart and build libraries faked, and asserts:
 #   - it refuses (exit 2) unless the host role is worker-only;
 #   - it refuses a dirty deploy checkout before fetching anything;
-#   - it fast-forwards, reconciles the pin, runs ensure and trims the gate
-#     cache, in that order;
+#   - it fast-forwards, reconciles the pin, runs ensure, recovers a
+#     start-limited worker (#3043) and trims the gate cache, in that order;
 #   - it never builds target/release and never touches augmentagent.service.
 set -uo pipefail
 
@@ -53,6 +53,8 @@ cat > "$FIX/scripts/lib/update-build.sh" <<EOF
 run_update_build() { echo "run_update_build \$*" >> "$CALLS"; }
 EOF
 printf '#!/bin/sh\necho ensure >> "%s"\n' "$CALLS" > "$FIX/scripts/ensure-autopr-worker.sh"
+printf 'import sys\nopen("%s","a").write(" ".join(["recover"]+sys.argv[1:])+"\\n")\nprint("{}")\n' "$CALLS" \
+  > "$FIX/scripts/recover-autopr-worker.py"
 
 run() {
   : > "$CALLS"
@@ -84,13 +86,14 @@ rm -f "$TMP/dirty"
 
 echo "worker-only tick:"
 run; check "clean tick: exit 0" "$?" 0
-steps=$(grep -E '^(git fetch|git merge|reconcile|ensure|trim)' "$CALLS" | sed 's/ --quiet//')
+steps=$(grep -E '^(git fetch|git merge|reconcile|ensure|recover|trim)' "$CALLS" | sed 's/ --quiet//')
 expected="git fetch origin main
 git merge --ff-only origin/main
 reconcile $HEAD_SHA $HEAD_SHA
 ensure
+recover --repository $FIX --state $TMP/state/augmentagent --worker-binary $TMP/pinned/bin/augmentagent
 trim $TMP/pinned/bin/augmentagent"
-check "fast-forward, pin reconcile, ensure, trim, in order" "$steps" "$expected"
+check "fast-forward, pin reconcile, ensure, recover, trim, in order" "$steps" "$expected"
 check "never touches augmentagent.service" "$(grep -c 'augmentagent\.service' "$CALLS")" 0
 check "never restarts anything" "$(grep -c -E '^restart|systemctl.*restart' "$CALLS")" 0
 check "never runs cargo" "$(grep -c '^cargo' "$CALLS")" 0
