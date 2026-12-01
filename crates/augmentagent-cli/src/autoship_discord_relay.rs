@@ -7,7 +7,7 @@
 //! private cursor and hands owner-authored `!autoship` commands to the
 //! gateway's own `dispatch`. Replays are safe: ingress is keyed by message id.
 use crate::autoship_discord_command as command;
-use crate::host_role_compat::{self, HostRole};
+use crate::autopr_host_role::HostRole;
 use anyhow::Result;
 use augmentagent_approval_discord::autoship::{self, Context, DiscordTransport, ProgressDelivery, Reply, UncertainAcknowledgement, UncertainProgress};
 use augmentagent_approval_discord::{AuditCtx, QueryHandler};
@@ -173,7 +173,7 @@ pub(crate) async fn run(_args: &Args) -> i32 {
         Err(error) => { println!("{}", json!({"schema_version":1,"reason":"discord-relay-failed","error":error.to_string()})); return 1; }
     };
     let pass = Pass {
-        role: host_role_compat::current(),
+        role: crate::autoship_host_role(),
         token: std::env::var("DISCORD_BOT_TOKEN").ok(),
         owner: std::env::var("DISCORD_ALLOWED_USER_ID").ok(),
         api: None,
@@ -209,7 +209,7 @@ mod tests {
     fn role(root: &std::path::Path, content: Option<&str>) -> Result<HostRole> {
         let path = root.join("autopr-host-role");
         if let Some(content) = content { std::fs::write(&path, content).unwrap(); }
-        host_role_compat::read_at(&path)
+        crate::autopr_host_role::read(&path)
     }
     fn pass<'a>(fixture: &'a Fixture, api: &'a str, role_content: Option<&str>) -> Pass<'a> {
         Pass { role: role(fixture.root.path(), role_content), token: Some("test-only-token".into()), owner: Some("22".into()), api: Some(api), handler: &fixture.handler,
