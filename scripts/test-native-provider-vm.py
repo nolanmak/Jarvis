@@ -263,6 +263,65 @@ ready.with_name('actual-model-dispatch').write_text('called')
             with self.assertRaises(OSError):
                 vm.runtime_seed(root, None, '.codex/auth.json')
 
+    def test_channel_wraps_reader_writer_pair(self):
+        host_read, guest_write = os.pipe()
+        guest_read, host_write = os.pipe()
+        with os.fdopen(host_read, 'rb') as reader, os.fdopen(host_write, 'wb') as writer, \
+                os.fdopen(guest_read, 'rb') as guest_in, os.fdopen(guest_write, 'wb') as guest_out:
+            channel = native.Channel(reader, writer)
+            channel.send({'type': 'admit', 'value': 1})
+            self.assertEqual(guest_in.readline(), b'{"type":"admit","value":1}\n')
+            guest_out.write(b'{"type":"ready"}\n{"type":"exit","code":0}\n'); guest_out.close()
+            self.assertEqual(list(channel.receive()), [{'type': 'ready'}, {'type': 'exit', 'code': 0}])
+            with self.assertRaises(ValueError):
+                channel.send({'type': 'output', 'data': 'x' * native.MAX_FRAME})
+
+    def test_launch_goes_through_sandbox_start_and_channel(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            codec_spec = importlib.util.spec_from_file_location('launch_codec', HERE / 'codex-build-vm.py')
+            codec = importlib.util.module_from_spec(codec_spec); codec_spec.loader.exec_module(codec)
+            binary = root / 'cli'; binary.write_bytes(b'synthetic'); binary.chmod(0o755)
+            state = root / 'session'; state.mkdir(mode=0o700)
+            config = {'busybox': str(binary), 'modules': [], 'library_dir': '/synthetic/lib', 'module_dir': '/synthetic/modules'}
+            request = {'version': 1, 'guest_runtime': str(root / 'runtime'), 'runtime_config': 'fixture',
+                       'memory_mb': 1024, 'session_directory': str(state), 'auth_relative': 'auth.json',
+                       'executable': str(binary), 'gateway': {}, 'argv': ['synthetic'], 'environment': {}}
+            gateway = mock.Mock(); gateway.guest_failures = []; gateway.host_failures = []
+            gateway_module = SimpleNamespace(provision=lambda *a: ({}, []), HostGateway=lambda *a, **kw: gateway)
+            process = mock.Mock(); process.poll.return_value = None
+            calls = []
+            start = codec.sandbox.start
+            def recording_start(launch):
+                calls.append(('start', launch.spec.mode))
+                return start(launch)
+            def recording_channel(launch, started):
+                calls.append(('channel', started))
+                return io.BytesIO(b''), io.BytesIO()
+            def popen(argv, **kwargs):
+                calls.append(('popen', argv))
+                return process
+            with mock.patch.object(native, 'module', side_effect=lambda name, filename: codec if filename == 'codex-build-vm.py' else gateway_module), \
+                 mock.patch.object(native, 'private_json', return_value=request), \
+                 mock.patch.object(native, 'validate_runtime'), \
+                 mock.patch.object(codec.Runtime, 'load', return_value=SimpleNamespace(config=config)), \
+                 mock.patch.object(codec, 'qemu_command', return_value=['synthetic-qemu', '-serial', 'stdio']), \
+                 mock.patch.object(native, 'credential_use', return_value=None), \
+                 mock.patch.object(native, 'runtime_seed', return_value=([], None)), \
+                 mock.patch.object(native, 'stage_native_companions'), \
+                 mock.patch.object(codec.sandbox, 'start', side_effect=recording_start), \
+                 mock.patch.object(codec.sandbox, 'channel', side_effect=recording_channel), \
+                 mock.patch.object(native.subprocess, 'Popen', side_effect=popen), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'disconnected without completion'):
+                    native.main(root / 'spec')
+            self.assertEqual([call[0] for call in calls], ['start', 'popen', 'channel'])
+            self.assertEqual(calls[0][1], 'native')
+            argv = calls[1][1]
+            self.assertEqual(argv[:3], ['synthetic-qemu', '-serial', 'null'])
+            self.assertIn('virtserialport,chardev=native,name=org.jarvis.native.control', argv)
+            self.assertIs(calls[2][1], process)
+
 
 class NativeStagingTests(unittest.TestCase):
     LIMIT = 8192
