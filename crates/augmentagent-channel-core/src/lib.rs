@@ -35,6 +35,7 @@ pub mod governor;
 pub mod handoff;
 mod handoff_outcome;
 mod review_history;
+mod process_identity;
 mod process_tree;
 pub mod images;
 pub mod link_context;
