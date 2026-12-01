@@ -589,6 +589,7 @@ poweroff -f
                         break
                     except subprocess.TimeoutExpired:
                         continue
+                sandbox.recover(launch)
                 if not (cleanup_verified(cleanup) and sandbox.cleanup_proven(launch)):
                     raise CleanupUnverified('VM command cleanup could not be verified')
                 if status:
@@ -618,5 +619,9 @@ poweroff -f
                 finally:
                     # Signal/wait errors cannot bypass proof or delete live
                     # resources. Valid proof retains the original error type.
+                    try:
+                        sandbox.recover(launch)
+                    except Exception:
+                        pass  # Recovery never replaces the original error; the proof check decides.
                     if not (cleanup_verified(cleanup) and sandbox.cleanup_proven(launch)):
                         raise CleanupUnverified('VM command cleanup could not be verified')

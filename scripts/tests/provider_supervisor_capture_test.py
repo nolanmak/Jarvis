@@ -170,5 +170,52 @@ sys.exit(module.supervise(receipt, sys.argv[3:]))
                 pass
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the supervisor needs a Linux subreaper')
+class UnsignallableDescendantTests(unittest.TestCase):
+    """gVisor: a root-owned descendant (sudo, runsc) can't be signalled by the service user."""
+
+    def test_permission_denied_descendant_is_awaited_not_fatal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receipt = root / 'cleanup-complete'
+            # Every SIGKILL the supervisor sends is refused, as for a root-owned process;
+            # the detached grandchild then exits by itself and waitpid still reaps it.
+            driver = ("import os,runpy,signal,sys\n"
+                      "real_kill,real_killpg=os.kill,os.killpg\n"
+                      "def refuse(real):\n"
+                      "    def call(pid,sig):\n"
+                      "        if sig==signal.SIGKILL: raise PermissionError(1,'Operation not permitted')\n"
+                      "        return real(pid,sig)\n"
+                      "    return call\n"
+                      "os.kill,os.killpg=refuse(real_kill),refuse(real_killpg)\n"
+                      "sys.argv=sys.argv[1:]\n"
+                      "runpy.run_path(sys.argv[0],run_name='__main__')\n")
+            for lifetime, reaped in [(0.3, True), (6, False)]:
+                with self.subTest(descendant_lifetime=lifetime):
+                    receipt.unlink(missing_ok=True)
+                    marker = root / f'descendant-{lifetime}'
+                    grandchild = f"import os,time; open({str(marker)!r},'w').write(str(os.getpid())); time.sleep({lifetime})"
+                    child = ("import os,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
+                             f"{grandchild!r}],start_new_session=True)\n"
+                             f"while not os.path.exists({str(marker)!r}): time.sleep(0.01)")
+                    result = subprocess.run([sys.executable, '-I', '-c', driver, str(SUPERVISOR), str(receipt),
+                                             sys.executable, '-I', '-c', child],
+                                            env={'PATH': '/usr/bin:/bin'}, capture_output=True, timeout=20)
+                    if reaped:
+                        self.assertEqual(result.returncode, 0, result.stderr.decode())
+                        self.assertEqual(receipt.read_bytes(), b'all-descendants-reaped\n')
+                    else:
+                        # A descendant still alive at the deadline: never a receipt.
+                        pid = int(marker.read_text())
+                        alive = Path(f'/proc/{pid}').exists()
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        self.assertTrue(alive, 'the fixture descendant ended before the deadline')
+                        self.assertEqual(result.returncode, 125, result.stderr.decode())
+                        self.assertFalse(receipt.exists(), 'a receipt was written while a descendant lived')
+
+
 if __name__ == '__main__':
     unittest.main()
