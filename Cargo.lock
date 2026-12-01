@@ -1367,6 +1367,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "augmentagent-trust"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "augmentagent-messages",
+ "augmentagent-store",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "augmentagent-wiki"
 version = "0.1.0"
 dependencies = [

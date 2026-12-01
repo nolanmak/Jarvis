@@ -1,0 +1,22 @@
+[package]
+name = "augmentagent-trust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inbound trust: classify iMessage/Gmail senders and gate what models see (docs/INBOUND-TRUST.md)."
+
+[dependencies]
+augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-messages = { path = "../augmentagent-messages" }
+
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
