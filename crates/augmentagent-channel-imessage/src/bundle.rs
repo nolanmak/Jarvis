@@ -67,10 +67,15 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    /// DMs have a single participant; groups have several (or a `chatNNN…`
-    /// identifier when membership metadata is missing).
+    /// Modern groups can use UUID identifiers. Membership and the group
+    /// marker in the source chat GUID identify those as well as older chats.
     pub fn is_group(&self) -> bool {
-        self.identifier.starts_with("chat") || self.participants.len() > 1
+        self.identifier.starts_with("chat")
+            || self.participants.len() > 1
+            || self
+                .chat_guid
+                .as_deref()
+                .is_some_and(|guid| guid.split(';').nth(1) == Some("+"))
     }
 }
 
@@ -210,7 +215,7 @@ pub fn synthetic_imessage_email(conv: &Conversation, idx: usize, entry: &Message
         date: entry.timestamp.clone(),
         account_entity_id: Some("imessage".into()),
         platform: "imessage".into(),
-        kind: "dm".into(),
+        kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
 }
 
