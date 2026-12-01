@@ -159,6 +159,59 @@ mod build_relocation;
 // against one lock namespace and one CI cleanup fence.
 pub use augmentagent_channel_core::{storage_leases, storage_reservations};
 mod autoship_worker;
+#[cfg(test)]
+mod autoship_role_tests;
+/// #3036 host role, read on every call and never cached. A private stand-in
+/// for the shared `autopr_host_role` reader (#3037) with the same file and
+/// semantics: `${XDG_CONFIG_HOME:-$HOME/.config}/augmentagent/autopr-host-role`
+/// holds `combined`, `daemon-only` or `worker-only`; an absent file is
+/// `combined` (today's behaviour) and anything else fails closed.
+pub(crate) mod host_role_compat {
+    use anyhow::{bail, ensure, Context as _, Result};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum HostRole { Combined, DaemonOnly, WorkerOnly }
+    pub(crate) fn path() -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = crate::autoship_role_override::role_path() { return Ok(path); }
+        let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())
+                .context("autopr-host-role-invalid: HOME unset")?).join(".config"),
+        };
+        Ok(config.join("augmentagent/autopr-host-role"))
+    }
+    pub(crate) fn current() -> Result<HostRole> { read_at(&path()?) }
+    pub(crate) fn read_at(path: &Path) -> Result<HostRole> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HostRole::Combined),
+            other => other.context("autopr-host-role-invalid")?,
+        };
+        ensure!(meta.file_type().is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.len() <= 64,
+            "autopr-host-role-invalid: not a small regular file owned by this user");
+        let text = std::fs::read(path).context("autopr-host-role-invalid")?;
+        ensure!(text.len() <= 64, "autopr-host-role-invalid: oversized");
+        Ok(match std::str::from_utf8(&text).unwrap_or("").trim() {
+            "combined" => HostRole::Combined,
+            "daemon-only" => HostRole::DaemonOnly,
+            "worker-only" => HostRole::WorkerOnly,
+            _ => bail!("autopr-host-role-invalid: unknown role"),
+        })
+    }
+}
+/// Test-only per-thread override of the role file and workflow DB paths, so
+/// tests never mutate the process environment.
+#[cfg(test)]
+mod autoship_role_override {
+    use std::{cell::RefCell, path::PathBuf};
+    thread_local!(static PATHS: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) });
+    pub(crate) struct Guard;
+    impl Drop for Guard { fn drop(&mut self) { PATHS.with(|p| *p.borrow_mut() = None); } }
+    pub(crate) fn set(role: PathBuf, db: PathBuf) -> Guard { PATHS.with(|p| *p.borrow_mut() = Some((role, db))); Guard }
+    pub(crate) fn role_path() -> Option<PathBuf> { PATHS.with(|p| p.borrow().as_ref().map(|(r, _)| r.clone())) }
+    pub(crate) fn db_path() -> Option<PathBuf> { PATHS.with(|p| p.borrow().as_ref().map(|(_, d)| d.clone())) }
+}
 mod doctor;
 mod env_cfg;
 mod gmail_attach;
@@ -12103,6 +12156,24 @@ fn extract_md_section<'a>(md: &'a str, heading: &str) -> Option<&'a str> {
     start.map(|s| &md[s..])
 }
 
+/// #3039: the workflow DB the daemon's autoship Discord path may use. On a
+/// `daemon-only` host that DB is a frozen copy and the worker host's relay
+/// owns Discord, so every autoship method is inert there. The role is read
+/// on every call; an unreadable role fails closed the same way.
+fn wiki_autoship_db() -> anyhow::Result<PathBuf> {
+    match host_role_compat::current() {
+        Ok(host_role_compat::HostRole::DaemonOnly) => anyhow::bail!("autoship-hosted-remotely"),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "autopr-host-role-invalid: autoship Discord path inert");
+            anyhow::bail!("autoship-hosted-remotely");
+        }
+    }
+    #[cfg(test)]
+    if let Some(path) = autoship_role_override::db_path() { return Ok(path); }
+    Ok(autoship_workflow::default_path())
+}
+
 #[async_trait]
 impl QueryHandler for WikiQuerier {
     fn turn_cancellation(&self,session:&str)->Option<CancellationToken> {
@@ -12112,28 +12183,31 @@ impl QueryHandler for WikiQuerier {
         imessage_owner::owner_command(self,ctx,text).await
     }
     fn autoship_bound(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<bool> {
-        autoship_discord_command::gateway_bound(&autoship_workflow::default_path(), context)
+        let Ok(db) = wiki_autoship_db() else { return Ok(false) };
+        autoship_discord_command::gateway_bound(&db, context)
     }
     async fn autoship_command(&self, context: &augmentagent_approval_discord::autoship::Context, text: &str)
         -> anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
-        autoship_discord_command::gateway_command(&self.repo_root, &autoship_workflow::default_path(), context, text).await
+        let Ok(db) = wiki_autoship_db() else { return Ok(None) };
+        autoship_discord_command::gateway_command(&self.repo_root, &db, context, text).await
     }
     fn autoship_acknowledged(&self, context: &augmentagent_approval_discord::autoship::Context, message: u64) -> anyhow::Result<()> {
-        autoship_discord_command::gateway_acknowledged(&autoship_workflow::default_path(), context, message)
+        autoship_discord_command::gateway_acknowledged(&wiki_autoship_db()?, context, message)
     }
-    fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {autoship_discord_command::ack_uncertain(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {autoship_discord_command::progress_uncertain(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {autoship_discord_command::progress_pending(&autoship_workflow::default_path(),bot,owner)}
-    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&autoship_workflow::default_path(),delivery)}
-    fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&autoship_workflow::default_path(),delivery,message)}
-    fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&autoship_workflow::default_path(),delivery,retry_after_ms)}
-    fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&autoship_workflow::default_path(),delivery)}
-    fn autoship_progress_status_lost(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<()> {autoship_discord_command::progress_status_lost(&autoship_workflow::default_path(),delivery)}
+    fn autoship_ack_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainAcknowledgement>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::ack_uncertain(&db,bot,owner)}
+    fn autoship_progress_uncertain(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::UncertainProgress>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_uncertain(&db,bot,owner)}
+    fn autoship_progress_pending(&self,bot:u64,owner:u64)->anyhow::Result<Vec<augmentagent_approval_discord::autoship::ProgressDelivery>> {let Ok(db)=wiki_autoship_db() else {return Ok(Vec::new())};autoship_discord_command::progress_pending(&db,bot,owner)}
+    fn autoship_progress_claim(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {autoship_discord_command::progress_claim(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_confirm(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,message:u64)->anyhow::Result<()> {autoship_discord_command::progress_confirm(&wiki_autoship_db()?,delivery,message)}
+    fn autoship_progress_defer(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery,retry_after_ms:Option<i64>)->anyhow::Result<()> {autoship_discord_command::progress_defer(&wiki_autoship_db()?,delivery,retry_after_ms)}
+    fn autoship_progress_edit_target(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<Option<u64>> {autoship_discord_command::progress_edit_target(&wiki_autoship_db()?,delivery)}
+    fn autoship_progress_status_lost(&self,delivery:&augmentagent_approval_discord::autoship::ProgressDelivery)->anyhow::Result<()> {autoship_discord_command::progress_status_lost(&wiki_autoship_db()?,delivery)}
     fn autoship_pending(&self, bot: u64, owner: u64) -> anyhow::Result<Vec<augmentagent_approval_discord::autoship::Context>> {
-        autoship_discord_command::gateway_pending(&autoship_workflow::default_path(), bot, owner)
+        let Ok(db) = wiki_autoship_db() else { return Ok(Vec::new()) };
+        autoship_discord_command::gateway_pending(&db, bot, owner)
     }
     fn autoship_claim_ack(&self, context: &augmentagent_approval_discord::autoship::Context) -> anyhow::Result<Option<augmentagent_approval_discord::autoship::Reply>> {
-        autoship_discord_command::gateway_claim_ack(&autoship_workflow::default_path(), context)
+        autoship_discord_command::gateway_claim_ack(&wiki_autoship_db()?, context)
     }
     fn attach_voice_tools(&self, service: Arc<augmentagent_approval_discord::voice_tool::VoiceToolService>) {
         let _ = self.voice_tools.set(service);
