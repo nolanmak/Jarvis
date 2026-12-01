@@ -218,6 +218,14 @@ export function initDb(dbPath?: string): Database.Database {
       idem_key  TEXT PRIMARY KEY,
       posted_at INTEGER NOT NULL
     );
+    -- Dashboard approval links: the web chat turn that created a card.
+    -- Column-for-column identical to store.rs::migrate(), which owns it.
+    CREATE TABLE IF NOT EXISTS action_origins (
+      action_id  TEXT PRIMARY KEY,
+      session    TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_action_origins_session ON action_origins(session);
   `);
 
   // Additive migrations for existing DBs created before the platform/kind columns landed.
@@ -1525,3 +1533,81 @@ export function resolveAgentPrRun(
     .prepare("SELECT * FROM agent_pr_runs WHERE id = ?")
     .get(id) as AgentPrRunRow;
 }
+
+/** A card created during a web chat turn, for the session log. */
+export interface ThreadApproval {
+  id: string;
+  turnId: string;
+  status: string;
+  platform: string | null;
+  recipient: string | null;
+  draftBody: string | null;
+  createdAt: number;
+}
+
+/** Cards created by turns of web thread `threadId`, oldest first. */
+export function getThreadApprovals(threadId: string): ThreadApproval[] {
+  const prefix = `web:${threadId}:`;
+  try {
+    const rows = getDb()
+      .prepare(
+        `SELECT a.id AS id, o.session AS session, a.status AS status, e.platform AS platform,
+                COALESCE(a.recipientEmail, a.fromEmail) AS recipient, a.draftBody AS draftBody,
+                a.createdAt AS createdAt
+           FROM action_origins o JOIN actions a ON a.id = o.action_id
+           LEFT JOIN emails e ON e.messageId = a.messageId
+          WHERE substr(o.session, 1, ?) = ?
+          ORDER BY a.createdAt, a.id`,
+      )
+      .all(prefix.length, prefix) as Array<Omit<ThreadApproval, "turnId"> & { session: string }>;
+    return rows.map(({ session, ...r }) => ({ ...r, turnId: session.slice(prefix.length) }));
+  } catch (e) {
+    // The daemon creates the table; before its first start, there is nothing linked.
+    if (/no such table/.test(String(e))) return [];
+    throw e;
+  }
+}
+
+export interface ConversationMessage {
+  from: string;
+  body: string;
+  at: number;
+  mine: boolean;
+}
+
+/** The conversation an approval belongs to: the latest `limit` messages of
+ * its thread, oldest first. A card with no thread shows its own message. */
+export function getApprovalConversation(actionId: string, limit = 40): {
+  messages: ConversationMessage[];
+  draft: string | null;
+  truncated: boolean;
+} | null {
+  const db = getDb();
+  const action = db
+    .prepare("SELECT messageId, threadId, draftBody FROM actions WHERE id = ?")
+    .get(actionId) as { messageId: string; threadId: string | null; draftBody: string | null } | undefined;
+  if (!action) return null;
+  const when = "COALESCE(CAST(strftime('%s', receivedAt) AS INTEGER) * 1000, firstSeenAt)";
+  const where = action.threadId ? "threadId = ?" : "messageId = ?";
+  const key = action.threadId ?? action.messageId;
+  // Composes are the owner's own drafts, not messages in the conversation.
+  const rows = db
+    .prepare(
+      `SELECT fromEmail, body, ${when} AS at FROM emails
+        WHERE ${where} AND COALESCE(kind, '') != 'compose'
+        ORDER BY at DESC, rowid DESC LIMIT ?`,
+    )
+    .all(key, limit + 1) as Array<{ fromEmail: string | null; body: string | null; at: number | null }>;
+  const truncated = rows.length > limit;
+  const messages = rows
+    .slice(0, limit)
+    .reverse()
+    .map((r) => ({
+      from: r.fromEmail ?? "",
+      body: r.body ?? "",
+      at: r.at ?? 0,
+      mine: (r.fromEmail ?? "").trim().toLowerCase() === "me",
+    }));
+  return { messages, draft: action.draftBody, truncated };
+}
+

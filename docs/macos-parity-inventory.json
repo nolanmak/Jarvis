@@ -2081,6 +2081,20 @@
     "evidence": null
   },
   {
+    "id": "route:web/fragments:GET:/web/approvals/:id/conversation",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/approvals/:id/conversation with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/approvals/:id/conversation with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/approvals/:id/conversation in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/fragments:GET:/web/threads",
     "source": "src/web/fragments.ts",
     "linux_baseline": "Linux dashboard serves GET /web/threads with its current auth and response contract.",

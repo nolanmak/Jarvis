@@ -96,6 +96,22 @@
   phone.addEventListener("change", function () { showPane(body.dataset.pane); });
   showPane(body.dataset.pane);
 
+  // Open one approval in the rail from a chat link: show the rail (or the
+  // approvals pane on a phone), scroll to the card, highlight it and open
+  // its conversation. A card resolved meanwhile refreshes the rail instead.
+  function openApproval(id) {
+    if (phone.matches) showPane("approvals");
+    else if (!railVisible()) setRail("open");
+    var card = document.querySelector('.j-card[data-action-id="' + CSS.escape(id) + '"]');
+    if (!card) { refresh("#approvals"); return; }
+    document.querySelectorAll(".j-card.is-focus").forEach(function (c) { c.classList.remove("is-focus"); });
+    card.classList.add("is-focus");
+    card.scrollIntoView({ block: "start", behavior: "smooth" });
+    var btn = card.querySelector('[data-action="conversation"]');
+    var convo = card.querySelector(".j-convo");
+    if (btn && convo && convo.hidden) btn.click();
+  }
+
   // Approvals rail. From 1200 px it sits inline and its open/closed state is
   // saved. Between 768 and 1199 px it is an overlay drawer that starts closed
   // (a rail left open on a wide screen must not cover the chat), and Esc or
@@ -450,7 +466,7 @@
   // resolve refetches the rail, and plain success outcomes fade after a while.
   body.addEventListener("htmx:beforeRequest", function (e) {
     var rail = e.detail.elt;
-    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
+    if (rail.id === "approvals" && (rail.contains(document.activeElement) || rail.querySelector(".j-revise:not([hidden]), .j-convo:not([hidden]), .j-schedule:not([hidden])"))) e.preventDefault();
   });
   // A revise redraft takes several seconds: show which button is working so
   // the card does not look frozen, and restore it if the request fails.
@@ -581,6 +597,14 @@
       case "dismiss-toast": document.getElementById("j-toast").innerHTML = ""; return;
       case "dismiss": el.closest(".j-outcome").remove(); return;
       case "expand": el.classList.add("is-open"); return;
+      case "conversation": {
+        var convo = el.closest("form").querySelector(".j-convo");
+        convo.hidden = !convo.hidden;
+        el.textContent = convo.hidden ? "Conversation" : "Hide conversation";
+        if (!convo.hidden && !convo.childElementCount) htmx.trigger(el, "load-convo");
+        return;
+      }
+      case "open-approval": return openApproval(el.dataset.id);
       case "replay-seek": return seekReplay(el);
       case "revise": {
         var panel = el.closest("form").querySelector(".j-revise");

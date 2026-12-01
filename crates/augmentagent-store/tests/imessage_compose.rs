@@ -154,3 +154,26 @@ fn revise_pending_action_refuses_a_superseded_card() {
     assert_eq!(row.status, "superseded");
     assert_ne!(row.draft_body.as_deref(), Some("late redraft"));
 }
+
+/// Dashboard approval links: a card created inside a web turn records the
+/// turn; outside one (or with a malformed value) nothing is recorded.
+#[test]
+fn a_card_created_in_a_web_turn_records_its_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("test.db")).unwrap();
+    let origin = |id: &str| -> Option<String> {
+        store
+            .with_conn(|c| {
+                use augmentagent_store::rusqlite::OptionalExtension;
+                c.query_row("SELECT session FROM action_origins WHERE action_id = ?1", [id], |r| r.get(0)).optional()
+            })
+            .unwrap()
+    };
+    std::env::set_var("AUGMENTAGENT_ORIGIN_SESSION", "web:thread-1:turn-9");
+    let (linked, _) = store.create_imessage_compose(&mail("linked"), "hi").unwrap();
+    std::env::set_var("AUGMENTAGENT_ORIGIN_SESSION", "discord:123");
+    let (other, _) = store.create_imessage_compose(&mail("other"), "hi").unwrap();
+    std::env::remove_var("AUGMENTAGENT_ORIGIN_SESSION");
+    assert_eq!(origin(&linked).as_deref(), Some("web:thread-1:turn-9"));
+    assert_eq!(origin(&other), None, "only web turns are linked");
+}

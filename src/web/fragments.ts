@@ -4,6 +4,7 @@
 // HTTP status from errors.ts.
 
 import { Router, type Request, type Response } from "express";
+import { getApprovalConversation, getThreadApprovals, type ThreadApproval } from "../db";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
@@ -152,7 +153,30 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
 
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
-  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+  // Cards this thread's turns created, shown under the turn with a link
+  // that opens them in the approvals rail.
+  const approvalsByTurn = new Map<string, ThreadApproval[]>();
+  for (const a of getThreadApprovals(threadId)) {
+    const list = approvalsByTurn.get(a.turnId) ?? [];
+    list.push(a);
+    approvalsByTurn.set(a.turnId, list);
+  }
+  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime, approvalsByTurn, platformLabel, approvalStatusLabel };
+}
+
+const APPROVAL_STATUS: Record<string, string> = {
+  pending: "Waiting for approval",
+  dry_run: "Waiting for approval",
+  sending: "Sending",
+  sent: "Sent",
+  scheduled: "Scheduled",
+  rejected: "Skipped",
+  skipped: "Skipped",
+  superseded: "Replaced by a newer draft",
+  error: "Failed",
+};
+export function approvalStatusLabel(status: string): string {
+  return APPROVAL_STATUS[status] ?? status.charAt(0).toUpperCase() + status.slice(1);
 }
 
 /**
@@ -247,6 +271,12 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.get("/web/approvals", handle((_req, res) => {
     res.render("web/approvals", { ...approvalsLocals(), oob: true });
+  }));
+
+  router.get("/web/approvals/:id/conversation", handle((req, res) => {
+    const convo = getApprovalConversation(String(req.params.id));
+    if (!convo) throw new DaemonError("action_not_found", "That draft is no longer available.");
+    res.render("web/conversation", { ...convo, clockTime, renderPlainText });
   }));
 
   router.post("/web/approvals/:id", handle(async (req, res) => {
