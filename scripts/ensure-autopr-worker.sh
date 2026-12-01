@@ -111,9 +111,15 @@ if [ "$AUTOPR_HOST_ROLE" != daemon-only ] && [ -f "$REPO_ROOT/scripts/lib/autosh
     AUTOSHIP_PINNED_BINARY="$(autoship_pin_binary)"; AUTOSHIP_PINNED_STAMP="$(autoship_pin_stamp)"
   fi
 fi
-export AUTOSHIP_PINNED_BINARY AUTOSHIP_PINNED_STAMP
+# #3042 — a worker-only host has no deploy build to fall back to: it runs the
+# pinned build or nothing.
+if [ "$AUTOPR_HOST_ROLE" = worker-only ] && [ -z "$AUTOSHIP_PINNED_BINARY" ]; then
+  echo "ensure-autopr-worker.sh: worker-only-requires-pin: no pinned auto-ship build is ready; no unit changed" >&2
+  exit 1
+fi
+export AUTOSHIP_PINNED_BINARY AUTOSHIP_PINNED_STAMP AUTOPR_HOST_ROLE
 python3 - <<'PY'
-import os, pathlib, re, shlex, subprocess, tempfile, json, stat
+import os, pathlib, re, shlex, subprocess, sys, tempfile, json, stat
 repo=pathlib.Path(os.environ['REPO_ROOT'])
 home=pathlib.Path.home()
 unit_dir=pathlib.Path(os.environ.get('XDG_CONFIG_HOME',str(home/'.config')))/'systemd/user'
@@ -122,7 +128,12 @@ log_dir=pathlib.Path(os.environ.get('XDG_STATE_HOME',str(home/'.local/state')))/
 # drop-in environment and slice, drop its Wants= on the worker, and disable
 # (never write or enable) the local worker unit.
 remote=os.environ['AUTOPR_HOST_ROLE']=='daemon-only'
+# #3042 — worker-only: no daemon unit here, so nothing is read from it.
+worker_only=os.environ.get('AUTOPR_HOST_ROLE')=='worker-only'
+def refuse(reason,detail):
+ print('ensure-autopr-worker.sh: '+reason+': '+detail+'; no unit changed',file=sys.stderr);sys.exit(1)
 def show(key):
+ if worker_only:raise RuntimeError('worker-only must not read augmentagent.service')
  r=subprocess.run(['systemctl','--user','show','augmentagent.service','-p',key,'--value'],capture_output=True,text=True)
  return r.stdout.strip() if r.returncode==0 else ''
 def escaped(value):
@@ -157,16 +168,25 @@ def replace(path,data,mode=0o600):
    temporary.replace(path)
   finally:temporary.unlink(missing_ok=True)
 def setting(name,override,fallback):
- value=os.environ.get(override) or show(name) or fallback
+ value=os.environ.get(override) or ('' if worker_only else show(name)) or fallback
  if not re.fullmatch(r'(?:[0-9]+[KMGTPE]?|infinity)',value):
   raise RuntimeError('invalid resource setting '+name)
  return value
 
-env=shlex.split(show('Environment'))
-extra=['Environment="'+escaped(value)+'"' for value in env]
-# systemctl expands EnvironmentFile specifiers; preserve the resolved paths,
-# optional-file semantics, and order without reading credential contents.
-raw=show('EnvironmentFiles')
+if worker_only:
+ # The worker's own environment: required, owner-private, a regular file.
+ worker_env=unit_dir.parent.parent/'augmentagent/autoship-worker.env'
+ try:meta=os.lstat(worker_env)
+ except FileNotFoundError:refuse('worker-env-missing',str(worker_env)+' does not exist')
+ if not stat.S_ISREG(meta.st_mode) or meta.st_uid!=os.geteuid() or meta.st_mode & 0o077:
+  refuse('worker-env-missing',str(worker_env)+' must be an owner-private regular file')
+ extra=[environment_file(str(worker_env),literal=True)]
+ raw=''
+else:
+ extra=['Environment="'+escaped(value)+'"' for value in shlex.split(show('Environment'))]
+ # systemctl expands EnvironmentFile specifiers; preserve the resolved paths,
+ # optional-file semantics, and order without reading credential contents.
+ raw=show('EnvironmentFiles')
 while raw:
  match=re.match(r'(.*?) \(ignore_errors=(yes|no)\)(?:\s+|$)',raw,re.S)
  if not match:raise RuntimeError('cannot preserve daemon EnvironmentFiles')
@@ -201,6 +221,8 @@ if pinned:
  extra.append('Environment="AUGMENTAGENT_AUTOSHIP_DEPLOY_STAMP='+escaped(os.environ['AUTOSHIP_PINNED_STAMP'])+'"')
 extra.append(shared_environment)
 dry=os.environ.get('AUGMENTAGENT_AUTOSTART_DRY_RUN')
+if worker_only and dry not in ('true','false'):
+ refuse('worker-dry-run-unset','AUGMENTAGENT_AUTOSTART_DRY_RUN must be true or false')
 if dry is None:
  match=re.search(r'--dry-run\s+(true|false)',show('ExecStart'))
  dry=match.group(1) if match else 'true'
@@ -227,16 +249,25 @@ worker_high=worker_limit(high)
 worker_max=worker_limit(maximum)
 # Keep the existing aggregate CPU ceiling across both services. systemctl
 # exposes a human duration per second, e.g. 4s means 400 percent.
-quota=show('CPUQuotaPerSecUSec') or 'infinity'
+quota='infinity' if worker_only else show('CPUQuotaPerSecUSec') or 'infinity'
 cpu=''
-if quota!='infinity':
+if worker_only:
+ # No daemon shares the budget: explicit limits, no reserve split.
+ worker_high,worker_max=high,maximum
+ percent=os.environ.get('AUGMENTAGENT_UNIT_CPU_QUOTA','')
+ if percent:
+  if not re.fullmatch(r'[1-9][0-9]*%?',percent):raise RuntimeError('invalid resource setting CPUQuota')
+  cpu='CPUQuota='+percent.rstrip('%')+'%'
+elif quota!='infinity':
  import decimal
  units={'us':decimal.Decimal('.000001'),'µs':decimal.Decimal('.000001'),'ms':decimal.Decimal('.001'),'s':decimal.Decimal(1),'min':decimal.Decimal(60),'h':decimal.Decimal(3600)}
  parts=re.findall(r'([0-9]+(?:\.[0-9]+)?)(us|µs|ms|min|s|h)',quota)
  if not parts or ''.join(a+b for a,b in parts)!=quota.replace(' ',''):raise RuntimeError('cannot preserve CPU quota')
  cpu='CPUQuota='+str(sum(decimal.Decimal(a)*units[b] for a,b in parts)*100)+'%'
 delegation=''
-if show('Delegate')=='yes':
+if worker_only:
+ delegation='Delegate=cpu memory pids\nDelegateSubgroup=daemon'
+elif show('Delegate')=='yes':
  if show('DelegateSubgroup')!='daemon':raise RuntimeError('cannot preserve run-resource delegation')
  delegation='Delegate=cpu memory pids\nDelegateSubgroup=daemon'
 # Path-valued directives consume a whole path, not a shell-style quoted
@@ -261,11 +292,13 @@ MemorySwapMax=0
 TasksMax={tasks}
 {cpu}
 ''')
-for name in ('augmentagent-liveness.service','augmentagent-liveness.timer'):
- unit=(repo/'scripts/systemd'/name).read_text().replace('@REPO_ROOT@',escaped(str(repo)))
- write(unit_dir/name,'# Managed by ensure-autopr-worker.sh\n'+unit)
-wants='' if remote else '[Unit]\nWants=augmentagent-autopr.service\n'
-write(unit_dir/'augmentagent.service.d/autoship-worker.conf',f'''# Managed by ensure-autopr-worker.sh
+# The daemon's liveness timer and drop-in belong to a host that runs it.
+if not worker_only:
+ for name in ('augmentagent-liveness.service','augmentagent-liveness.timer'):
+  unit=(repo/'scripts/systemd'/name).read_text().replace('@REPO_ROOT@',escaped(str(repo)))
+  write(unit_dir/name,'# Managed by ensure-autopr-worker.sh\n'+unit)
+ wants='' if remote else '[Unit]\nWants=augmentagent-autopr.service\n'
+ write(unit_dir/'augmentagent.service.d/autoship-worker.conf',f'''# Managed by ensure-autopr-worker.sh
 {wants}[Service]
 {shared_environment}
 Slice=augmentagent-runtime.slice
@@ -285,7 +318,8 @@ try:
   subprocess.run(['systemctl','--user','enable','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
  elif (unit_dir/'augmentagent-autopr.service').exists():
   subprocess.run(['systemctl','--user','disable','--now','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
- subprocess.run(['systemctl','--user','enable','augmentagent-liveness.timer'],check=True,stdout=subprocess.DEVNULL)
+ if not worker_only:
+  subprocess.run(['systemctl','--user','enable','augmentagent-liveness.timer'],check=True,stdout=subprocess.DEVNULL)
 except BaseException:
  for path in reversed(written):
   if path.read_bytes()!=plan[path]:raise RuntimeError('preserving concurrently changed unit '+str(path))
