@@ -320,6 +320,17 @@ fn declared_sandbox(path:&Path)->Option<serde_json::Value> {
     match value.as_object()?.get("version") {None=>None,Some(version) if *version==1=>None,Some(_)=>Some(value)}
 }
 
+/// D8's shared probe for callers outside preflight (doctor): the same status,
+/// probes and smoke cache as `inspect`. `None` for a v1 (QEMU) config.
+pub fn sandbox_for_config(config:&Path)->Option<String> {sandbox_for_config_with(config,&LiveSandbox)}
+
+fn sandbox_for_config_with(config:&Path,host:&dyn SandboxHost)->Option<String> {
+    let value=declared_sandbox(config)?;
+    let verified=verify_build_config(config);
+    let build_status=match &verified {Ok(_)=>"build-declaration-verified",Err(error)=>build_error_status(error,config)};
+    Some(sandbox_status(build_status,config,&value,verified.as_ref().ok().map(|(digest,_)|digest.as_str()),host).into())
+}
+
 /// D8 precedence: unsupported-os, config-invalid, launcher-unavailable,
 /// smoke-failed, ready. Each probe runs only once the earlier ones pass.
 fn sandbox_status(build_status:&str,config:&Path,value:&serde_json::Value,config_sha256:Option<&str>,host:&dyn SandboxHost)->&'static str {
@@ -766,6 +777,12 @@ mod tests {
             assert_eq!(declared_sandbox(&config).is_some(),gated,"{name}");
         }
         assert!(declared_sandbox(&root.path().join("absent.json")).is_none());
+        // The shared probe doctor uses: nothing for v1, the D8 status for v2
+        // (these fixtures are not root-pinned, so the config is invalid).
+        let host=FakeHost{linux:true,launcher:true,smoke:true,smoked:Default::default()};
+        assert_eq!(sandbox_for_config_with(&root.path().join("v1.json"),&host),None);
+        assert_eq!(sandbox_for_config_with(&root.path().join("v2.json"),&host).as_deref(),Some("config-invalid"));
+        assert!(!host.smoked.get());
     }
     fn report(sandbox:Option<&str>,build_status:&str)->RuntimeReport {
         let mut report=RuntimeReport::unverified();
