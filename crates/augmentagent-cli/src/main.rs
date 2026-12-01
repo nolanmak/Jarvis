@@ -3096,6 +3096,26 @@ mod wiki_ask_help_tests {
     }
 }
 
+/// #3093 — `wiki graph --help` documents the payload's privacy guarantee.
+#[cfg(test)]
+mod wiki_graph_help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn wiki_graph_help() {
+        let mut cli = Cli::command();
+        let help = cli
+            .find_subcommand_mut("wiki")
+            .and_then(|wiki| wiki.find_subcommand_mut("graph"))
+            .expect("wiki graph subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("never page bodies"), "{help}");
+        insta::assert_snapshot!("wiki_graph_help", help);
+    }
+}
+
 #[cfg(test)]
 mod transcripts_cli_args_tests {
     use super::*;
@@ -3237,6 +3257,17 @@ enum WikiOp {
         image: PathBuf,
         /// Asset folder name, `[a-z0-9-]+` (usually the page's file stem).
         page_key: String,
+    },
+    /// Print the wiki as a graph of pages and typed edges (#3093).
+    ///
+    /// Nodes are core-section pages plus ghosts for missing link targets.
+    /// Edges are `link`, `org` (person to org page) and `cosource` (pages
+    /// citing the same message). Names, paths, public tags and freshness
+    /// only: never page bodies or owner-only tags.
+    Graph {
+        /// Print `{nodes, edges, groups, generated_at_ms}` as JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
@@ -4999,6 +5030,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
+            WikiOp::Graph { json } => run_wiki_graph(&cli, Arc::clone(&store), *json),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
@@ -10358,7 +10390,7 @@ fn wiki_freshness_section(
 ) -> String {
     use augmentagent_wiki::freshness::{self, PageStatus};
 
-    const STALE_DAYS: i64 = 90; // matches the schema's lint guidance
+    use augmentagent_wiki::graph::STALE_DAYS; // matches the schema's lint guidance
     const LIST_CAP: usize = 20;
 
     let today = freshness::today_utc();
@@ -10480,6 +10512,23 @@ mod wiki_freshness_section_tests {
 }
 
 /// `wiki index` — inspect or rebuild the derived index.md (#642).
+fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool) -> Result<()> {
+    let wiki_root = cli
+        .wiki_dir
+        .clone()
+        .context("--wiki-dir is required for wiki graph")?;
+    let graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
+        store.evidence_first_seen_at(id).ok().flatten()
+    })?;
+    if json {
+        println!("{}", serde_json::to_string(&graph)?);
+    } else {
+        let (nodes, edges) = (graph.nodes.len(), graph.edges.len());
+        println!("wiki graph: {nodes} nodes, {edges} edges");
+    }
+    Ok(())
+}
+
 fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
     let wiki_root = cli
         .wiki_dir
