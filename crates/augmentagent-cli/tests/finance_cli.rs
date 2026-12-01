@@ -61,7 +61,10 @@ async fn real_cli_queries_and_exports_imported_records_without_bank_secrets() {
     );
     assert!(std::fs::read_to_string(wiki.join("index.md"))
         .unwrap()
-        .contains("finance/plaid-sandbox-2026-09.md"));
+        .contains("finance/index.md"));
+    assert!(std::fs::read_to_string(wiki.join("finance/index.md"))
+        .unwrap()
+        .contains("plaid-sandbox-2026-09.md"));
     let out = cli(root.path(), &["--wiki-dir", "wiki", "wiki", "index"]);
     assert!(
         out.status.success(),
