@@ -190,7 +190,7 @@ class UnsignallableDescendantTests(unittest.TestCase):
                       "os.kill,os.killpg=refuse(real_kill),refuse(real_killpg)\n"
                       "sys.argv=sys.argv[1:]\n"
                       "runpy.run_path(sys.argv[0],run_name='__main__')\n")
-            for lifetime, reaped in [(0.3, True), (6, False)]:
+            for lifetime, reaped in [(0.3, True), (60, False)]:
                 with self.subTest(descendant_lifetime=lifetime):
                     receipt.unlink(missing_ok=True)
                     marker = root / f'descendant-{lifetime}'
