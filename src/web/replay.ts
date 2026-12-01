@@ -21,6 +21,7 @@ import {
   FRAME_FILE_RE,
   RECORDING_ID_RE,
   duration,
+  frameFile,
   parseRecordingList,
   parseStepsJsonl,
   runIdForTurn,
@@ -120,14 +121,15 @@ export function resetReplayCaches(): void {
 }
 
 /** The run's recordings, oldest first. Results (and failures) are reused briefly. */
-export function listRecordings(runId: string, settled = false): Promise<Recording[]> {
+export function listRecordings(runId: string, settled = false, ttlMs?: number): Promise<Recording[]> {
   const now = Date.now();
   const hit = lists.get(runId);
-  if (hit && now - hit.at < hit.ttl) return hit.value;
+  const ttl = ttlMs ?? (settled ? SETTLED_LIST_TTL_MS : LIST_TTL_MS);
+  if (hit && now - hit.at < Math.min(hit.ttl, ttl)) return hit.value;
   const value = run(tabagentBin(), ["recordings", "list", "--run", runId, "--json"], "TabAgent").then((out) =>
     parseRecordingList(out, runId),
   );
-  lists.set(runId, { at: now, ttl: settled ? SETTLED_LIST_TTL_MS : LIST_TTL_MS, value });
+  lists.set(runId, { at: now, ttl, value });
   if (lists.size > 500) lists.delete(lists.keys().next().value!);
   return value;
 }
@@ -318,6 +320,48 @@ export async function turnReplay(
   // Settled, finished and readable: the fragment can stay put across log refreshes.
   const final = settled && views.every((v) => !v.error && v.rec.endedAt);
   return { views, final };
+}
+
+/** How often the live view looks for a new recording while a turn runs. */
+const LIVE_LIST_TTL_MS = 3_000;
+
+export interface LiveBrowser {
+  /** The newest frame of the newest recording, served by the frame route. */
+  frameUrl: string | null;
+  /** Host and path of the page the last step ran on. */
+  where: string;
+  /** The last step, `act.click · submit`. */
+  label: string;
+  outcome: string;
+  ts: number;
+  steps: number;
+  recording: boolean;
+}
+
+/**
+ * The turn's browser right now (#activity): the latest step and the latest
+ * frame of its newest TabAgent recording, or null when it has none.
+ */
+export async function liveBrowser(turnId: string, running: boolean): Promise<LiveBrowser | null> {
+  const runId = runIdForTurn(turnId);
+  if (!runId) return null;
+  const recordings = await listRecordings(runId, !running, running ? LIVE_LIST_TTL_MS : undefined);
+  const rec = recordings[recordings.length - 1];
+  if (!rec) return null;
+  const { steps } = await loadRecording(rec);
+  const rows = stepRows(steps);
+  const last = rows[rows.length - 1];
+  const framed = [...steps].reverse().find((st) => frameFile(st.frame));
+  const file = framed ? frameFile(framed.frame) : null;
+  return {
+    frameUrl: file ? frameBase(turnId, rec.id) + file : null,
+    where: last?.where ?? "",
+    label: last?.label ?? "",
+    outcome: last?.outcome ?? "ok",
+    ts: last?.ts ?? Date.parse(rec.startedAt),
+    steps: steps.length,
+    recording: !rec.endedAt,
+  };
 }
 
 function replayMessage(err: unknown): string {
