@@ -474,6 +474,7 @@ class ToolPolicyTests(unittest.TestCase):
         with self.assertRaises(bridge.Denied):
             self.policy.read('plain.txt')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'command sandbox is Linux-only; refused off Linux (#2750)')
     def test_bridge_and_command_sandbox_share_one_file_verification_helper(self):
         import os
         verifier = bridge.file_verification()
@@ -3361,6 +3362,7 @@ class AbandonedCleanupProcTests(unittest.TestCase):
                 child.kill(); child.wait()
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'build VM is Linux-only; refused off Linux (#2753)')
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
 
