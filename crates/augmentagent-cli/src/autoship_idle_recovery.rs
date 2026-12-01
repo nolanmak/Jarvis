@@ -185,7 +185,7 @@ pub(super) fn require_dispatch(conn: &Connection, workflow: &str) -> Result<()> 
 mod tests {
     use super::*;
     fn setup() -> (tempfile::TempDir, WorkflowStore, Lease, Binding) {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-idle-recovery-").unwrap();
         let mut store = WorkflowStore::open(&root.path().join("workflow.db")).unwrap();
         let binding = Binding {
             head: "head".into(),

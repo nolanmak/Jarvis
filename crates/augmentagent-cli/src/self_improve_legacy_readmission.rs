@@ -424,12 +424,8 @@ mod tests {
         const CHILD: &str = "AUTOSHIP_LEGACY_READMISSION_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new()
-                .prefix("legacy-readmission-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            // macOS /tmp is a symlink; the protected store refuses symlinked paths.
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("legacy-readmission-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(
                 &gh,

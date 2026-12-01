@@ -25,10 +25,7 @@ fn commit(root: &Path, message: &str) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 fn compile(compiler: &Path, root: &Path, head: &str) -> shared_ci::comparison::ReplayResult {
-    let export = tempfile::Builder::new()
-        .prefix("ci-compiler-export-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let export = augmentagent_test_support::canonical_tempdir("ci-compiler-export-").unwrap();
     for (source, target) in [
         ("api/src/lib.rs", "api.rs"),
         ("caller/src/main.rs", "caller.rs"),
