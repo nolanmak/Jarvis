@@ -56,11 +56,17 @@ impl InstagramConversationSource {
         let (reason, until) = if error.is_soft_block() {
             (HaltReason::RateLimitToast, now + SOFT_BLOCK_PAUSE_MS)
         } else if error.is_challenge() {
-            (HaltReason::LoginChallenge, now + FailureKind::Challenge.pause_ms())
+            (
+                HaltReason::LoginChallenge,
+                now + FailureKind::Challenge.pause_ms(),
+            )
         } else {
             return;
         };
-        if let Err(e) = governor.record_halt(Platform::Instagram, reason, until).await {
+        if let Err(e) = governor
+            .record_halt(Platform::Instagram, reason, until)
+            .await
+        {
             warn!("conversation view: failed to persist instagram halt: {e:#}");
         }
     }
@@ -73,7 +79,9 @@ fn source_error(error: &InstagramError) -> SourceError {
         InstagramError::Http(e) if e.is_timeout() => SourceError::Unavailable("timed out".into()),
         InstagramError::Http(_) => SourceError::Unavailable("network error".into()),
         InstagramError::Api { status, .. } => SourceError::Unavailable(format!("HTTP {status}")),
-        InstagramError::Decode(_) => SourceError::Other("unexpected response from Instagram".into()),
+        InstagramError::Decode(_) => {
+            SourceError::Other("unexpected response from Instagram".into())
+        }
         InstagramError::Config(m) => SourceError::Other(m.clone()),
     }
 }
@@ -109,21 +117,37 @@ impl ConversationSource for InstagramConversationSource {
         let mut out: Vec<ConversationViewMessage> = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
-            let (page, next) = match self.api.fetch_thread(&request.thread_id, cursor.as_deref()).await {
+            let (page, next) = match self
+                .api
+                .fetch_thread(&request.thread_id, cursor.as_deref())
+                .await
+            {
                 Ok(v) => v,
                 Err(error) => {
                     self.record_halt(&error).await;
-                    warn!(kind = error.kind_tag(), "conversation view: instagram thread read failed");
+                    warn!(
+                        kind = error.kind_tag(),
+                        "conversation view: instagram thread read failed"
+                    );
                     // A failed older page keeps the newer ones already read;
                     // the stored window covers what lies past them.
-                    return if out.is_empty() { Err(source_error(&error)) } else { Ok(out) };
+                    return if out.is_empty() {
+                        Err(source_error(&error))
+                    } else {
+                        Ok(out)
+                    };
                 }
             };
             out.extend(page.into_iter().map(view_message));
-            let enough = out.iter().filter(|m| m.timestamp_ms < request.before_ms).count()
+            let enough = out
+                .iter()
+                .filter(|m| m.timestamp_ms < request.before_ms)
+                .count()
                 >= request.limit;
             match next {
-                Some(next) if !enough && cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                Some(next) if !enough && cursor.as_deref() != Some(next.as_str()) => {
+                    cursor = Some(next)
+                }
                 _ => break,
             }
         }
@@ -157,7 +181,10 @@ mod tests {
 
     #[async_trait]
     impl InstagramApi for FakeApi {
-        async fn fetch_inbox(&self, _: Option<&str>) -> Result<(Vec<Dm>, Option<String>), InstagramError> {
+        async fn fetch_inbox(
+            &self,
+            _: Option<&str>,
+        ) -> Result<(Vec<Dm>, Option<String>), InstagramError> {
             unreachable!("the view never reads the inbox")
         }
         async fn fetch_thread(
@@ -171,13 +198,20 @@ mod tests {
                 Ok(page) => Ok(page.clone()),
                 Err("429") => Err(InstagramError::RateLimited(FailureKind::RateLimit)),
                 Err("checkpoint") => Err(InstagramError::Challenged(FailureKind::Challenge)),
-                Err(other) => Err(InstagramError::Api { status: 500, body: other.to_string() }),
+                Err(other) => Err(InstagramError::Api {
+                    status: 500,
+                    body: other.to_string(),
+                }),
             }
         }
         async fn send_dm(&self, _: &str, _: &str) -> Result<String, InstagramError> {
             unreachable!("the view never sends")
         }
-        async fn fetch_user_feed(&self, _: &str, _: Option<&str>) -> Result<(Vec<FeedPost>, Option<String>), InstagramError> {
+        async fn fetch_user_feed(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(Vec<FeedPost>, Option<String>), InstagramError> {
             unreachable!()
         }
         async fn post_comment(&self, _: &str, _: &str) -> Result<String, InstagramError> {
@@ -207,22 +241,36 @@ mod tests {
         }
     }
 
-    fn fake(pages: Vec<Result<(Vec<ThreadMessage>, Option<String>), &'static str>>) -> Arc<FakeApi> {
-        Arc::new(FakeApi { pages, calls: Mutex::new(Vec::new()) })
+    fn fake(
+        pages: Vec<Result<(Vec<ThreadMessage>, Option<String>), &'static str>>,
+    ) -> Arc<FakeApi> {
+        Arc::new(FakeApi {
+            pages,
+            calls: Mutex::new(Vec::new()),
+        })
     }
 
     fn governor() -> (Arc<dyn RateGovernor>, tempfile::NamedTempFile) {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = Arc::new(Store::open(file.path()).unwrap());
-        (Arc::new(SqliteGovernor::new(store, Arc::new(SystemClock))), file)
+        (
+            Arc::new(SqliteGovernor::new(store, Arc::new(SystemClock))),
+            file,
+        )
     }
 
     #[tokio::test]
     async fn reads_the_thread_with_owner_messages() {
-        let api = fake(vec![Ok((vec![msg("i4", 40, true), msg("i3", 30, false)], None))]);
+        let api = fake(vec![Ok((
+            vec![msg("i4", 40, true), msg("i3", 30, false)],
+            None,
+        ))]);
         let source = InstagramConversationSource::new(api.clone(), "456", None);
         let rows = source.fetch(&request(i64::MAX, 10)).await.unwrap();
-        let got: Vec<_> = rows.iter().map(|m| (m.message_id.as_str(), m.from_me)).collect();
+        let got: Vec<_> = rows
+            .iter()
+            .map(|m| (m.message_id.as_str(), m.from_me))
+            .collect();
         assert_eq!(got, [("i4", true), ("i3", false)]);
         assert_eq!(*api.calls.lock().unwrap(), [("340282".to_string(), None)]);
         assert_eq!(
@@ -236,14 +284,24 @@ mod tests {
     #[tokio::test]
     async fn pages_back_to_before_and_caps_pages() {
         let api = fake(vec![
-            Ok((vec![msg("i6", 60, false), msg("i5", 50, true)], Some("c1".into()))),
-            Ok((vec![msg("i4", 40, false), msg("i3", 30, true)], Some("c2".into()))),
+            Ok((
+                vec![msg("i6", 60, false), msg("i5", 50, true)],
+                Some("c1".into()),
+            )),
+            Ok((
+                vec![msg("i4", 40, false), msg("i3", 30, true)],
+                Some("c2".into()),
+            )),
             Ok((vec![msg("i2", 20, false)], Some("c3".into()))),
         ]);
         let source = InstagramConversationSource::new(api.clone(), "456", None);
         let rows = source.fetch(&request(45, 2)).await.unwrap();
         assert_eq!(rows.len(), 4);
-        assert_eq!(api.calls.lock().unwrap().len(), 2, "stops once 2 lie before 45");
+        assert_eq!(
+            api.calls.lock().unwrap().len(),
+            2,
+            "stops once 2 lie before 45"
+        );
 
         let api = fake(vec![
             Ok((vec![msg("i6", 60, false)], Some("c1".into()))),
@@ -252,7 +310,13 @@ mod tests {
         ]);
         let source = InstagramConversationSource::new(api.clone(), "456", None);
         source.fetch(&request(10, 50)).await.unwrap();
-        let cursors: Vec<_> = api.calls.lock().unwrap().iter().map(|c| c.1.clone()).collect();
+        let cursors: Vec<_> = api
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.1.clone())
+            .collect();
         assert_eq!(cursors, [None, Some("c1".into()), Some("c2".into())]);
     }
 
@@ -262,7 +326,10 @@ mod tests {
         let source = InstagramConversationSource::new(api.clone(), "456", None);
         let mut req = request(i64::MAX, 10);
         req.account_id = Some("instagram:789".into());
-        assert!(matches!(source.fetch(&req).await, Err(SourceError::Unavailable(_))));
+        assert!(matches!(
+            source.fetch(&req).await,
+            Err(SourceError::Unavailable(_))
+        ));
         req.account_id = None;
         assert!(source.fetch(&req).await.is_err());
         assert!(api.calls.lock().unwrap().is_empty());
@@ -274,12 +341,18 @@ mod tests {
         let (gov, _file) = governor();
         let api = fake(vec![Err("429")]);
         let source = InstagramConversationSource::new(api.clone(), "456", Some(gov.clone()));
-        assert_eq!(source.fetch(&request(i64::MAX, 10)).await, Err(SourceError::RateLimited));
+        assert_eq!(
+            source.fetch(&request(i64::MAX, 10)).await,
+            Err(SourceError::RateLimited)
+        );
         assert_eq!(api.calls.lock().unwrap().len(), 1);
         assert!(gov.is_halted(Platform::Instagram).await.is_some());
 
         // Halted: the next read makes no request at all.
-        assert_eq!(source.fetch(&request(i64::MAX, 10)).await, Err(SourceError::RateLimited));
+        assert_eq!(
+            source.fetch(&request(i64::MAX, 10)).await,
+            Err(SourceError::RateLimited)
+        );
         assert_eq!(api.calls.lock().unwrap().len(), 1);
     }
 
@@ -288,7 +361,10 @@ mod tests {
         let (gov, _file) = governor();
         let api = fake(vec![Err("checkpoint")]);
         let source = InstagramConversationSource::new(api, "456", Some(gov.clone()));
-        assert_eq!(source.fetch(&request(i64::MAX, 10)).await, Err(SourceError::AuthExpired));
+        assert_eq!(
+            source.fetch(&request(i64::MAX, 10)).await,
+            Err(SourceError::AuthExpired)
+        );
         assert!(gov.is_halted(Platform::Instagram).await.is_some());
     }
 

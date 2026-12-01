@@ -59,9 +59,13 @@ fn source_error(error: &anyhow::Error) -> SourceError {
             429 => SourceError::RateLimited,
             code => SourceError::Unavailable(format!("HTTP {code}")),
         },
-        Some(ClientError::Http(e)) if e.is_timeout() => SourceError::Unavailable("timed out".into()),
+        Some(ClientError::Http(e)) if e.is_timeout() => {
+            SourceError::Unavailable("timed out".into())
+        }
         Some(ClientError::Http(_)) => SourceError::Unavailable("network error".into()),
-        Some(ClientError::Decode(_)) => SourceError::Other("unexpected response from SocialAPI".into()),
+        Some(ClientError::Decode(_)) => {
+            SourceError::Other("unexpected response from SocialAPI".into())
+        }
         None => SourceError::Other(error.to_string()),
     }
 }
@@ -71,7 +75,10 @@ fn view_message(m: DmMessage) -> Option<ConversationViewMessage> {
         .ok()?
         .timestamp_millis();
     let text = m.text.trim();
-    let attachment = m.attachment_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    let attachment = m
+        .attachment_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
     let body = match (text.is_empty(), attachment) {
         (true, false) => return None,
         (true, true) => "[attachment]".to_string(),
@@ -105,7 +112,9 @@ impl ConversationSource for SocialApiConversationSource {
         }
         let id = request.thread_id.as_str();
         if id.is_empty()
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
         {
             return Err(SourceError::Other("not a SocialAPI conversation id".into()));
         }
@@ -147,7 +156,8 @@ mod tests {
     }
 
     fn source(server: &MockServer, store: Arc<Store>) -> SocialApiConversationSource {
-        let client = SocialApiClient::with_base_url(SocialApiAuth::new("sk_test_key"), server.uri());
+        let client =
+            SocialApiClient::with_base_url(SocialApiAuth::new("sk_test_key"), server.uri());
         SocialApiConversationSource::new(Arc::new(client), store)
     }
 
@@ -185,7 +195,14 @@ mod tests {
         let rows = source(&server, store).fetch(&request()).await.unwrap();
         let got: Vec<_> = rows
             .iter()
-            .map(|m| (m.message_id.as_str(), m.sender.as_str(), m.body.as_str(), m.from_me))
+            .map(|m| {
+                (
+                    m.message_id.as_str(),
+                    m.sender.as_str(),
+                    m.body.as_str(),
+                    m.from_me,
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -219,9 +236,16 @@ mod tests {
     #[tokio::test]
     async fn comment_cards_and_bad_ids_make_no_request() {
         let server = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
         let (store, _file) = seeded(work_item_kind::OWN_POST_COMMENT);
-        assert_eq!(source(&server, store).fetch(&request()).await, Ok(Vec::new()));
+        assert_eq!(
+            source(&server, store).fetch(&request()).await,
+            Ok(Vec::new())
+        );
 
         let (store, _file) = seeded("dm");
         let mut bad = request();

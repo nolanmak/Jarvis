@@ -56,12 +56,30 @@ mod tests {
             .unwrap();
 
         let mut sources = ConversationSources::default();
-        register(&mut sources, &SourceContext { store: store.clone() });
-        assert!(sources.platforms().is_empty(), "no live source for telegram, reddit or x");
+        register(
+            &mut sources,
+            &SourceContext {
+                store: store.clone(),
+            },
+        );
+        assert!(
+            sources.platforms().is_empty(),
+            "no live source for telegram, reddit or x"
+        );
 
-        let view = ConversationViewer::new(store, sources).read(&action, None, None).await.unwrap();
+        let view = ConversationViewer::new(store, sources)
+            .read(&action, None, None)
+            .await
+            .unwrap();
         assert_eq!(view.source, ViewSource::Stored);
-        let got: Vec<_> = view.messages.iter().map(|m| (m.body.as_str(), m.from_me)).collect();
-        assert_eq!(got, [("are we still on?", false), ("yes, see you at 6", true)]);
+        let got: Vec<_> = view
+            .messages
+            .iter()
+            .map(|m| (m.body.as_str(), m.from_me))
+            .collect();
+        assert_eq!(
+            got,
+            [("are we still on?", false), ("yes, see you at 6", true)]
+        );
     }
 }

@@ -123,7 +123,13 @@ fn view_message(m: Message, names: &HashMap<String, String>) -> Option<Conversat
         .get(&m.sender)
         .filter(|n| !n.is_empty())
         .cloned()
-        .unwrap_or_else(|| if m.from_me { "me".into() } else { m.sender.clone() });
+        .unwrap_or_else(|| {
+            if m.from_me {
+                "me".into()
+            } else {
+                m.sender.clone()
+            }
+        });
     Some(ConversationViewMessage {
         message_id: m.urn,
         sender,
@@ -151,8 +157,14 @@ impl ConversationSource for LinkedInConversationSource {
             .conversation(&request.thread_id)
             .await
             .map_err(|e| source_error(&e))?;
-        if !conversation.participants.iter().any(|p| p.urn == self.reader.mailbox()) {
-            return Err(SourceError::Unavailable("the owner is not in this conversation".into()));
+        if !conversation
+            .participants
+            .iter()
+            .any(|p| p.urn == self.reader.mailbox())
+        {
+            return Err(SourceError::Unavailable(
+                "the owner is not in this conversation".into(),
+            ));
         }
         let names: HashMap<String, String> = conversation
             .participants
@@ -165,7 +177,11 @@ impl ConversationSource for LinkedInConversationSource {
             if let Err(e) = self.admit() {
                 return if out.is_empty() { Err(e) } else { Ok(out) };
             }
-            let page = match self.reader.messages(&request.thread_id, cursor.as_deref()).await {
+            let page = match self
+                .reader
+                .messages(&request.thread_id, cursor.as_deref())
+                .await
+            {
                 Ok(page) => page,
                 // A failed older page keeps the newer one already read.
                 Err(e) if !out.is_empty() => {
@@ -174,8 +190,15 @@ impl ConversationSource for LinkedInConversationSource {
                 }
                 Err(e) => return Err(source_error(&e)),
             };
-            out.extend(page.items.into_iter().filter_map(|m| view_message(m, &names)));
-            let enough = out.iter().filter(|m| m.timestamp_ms < request.before_ms).count()
+            out.extend(
+                page.items
+                    .into_iter()
+                    .filter_map(|m| view_message(m, &names)),
+            );
+            let enough = out
+                .iter()
+                .filter(|m| m.timestamp_ms < request.before_ms)
+                .count()
                 >= request.limit;
             match page.next {
                 Some(next) if !enough => cursor = Some(next),
@@ -241,7 +264,8 @@ mod tests {
     }
 
     fn page(elements: Value, next: Option<&str>) -> ResponseTemplate {
-        ResponseTemplate::new(200).set_body_json(json!({"elements": elements, "metadata": {"nextCursor": next}}))
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"elements": elements, "metadata": {"nextCursor": next}}))
     }
 
     fn message(id: &str, at: i64, sender: &str, body: Value) -> Value {
@@ -271,7 +295,14 @@ mod tests {
         let rows = source.fetch(&request(i64::MAX, 50)).await.unwrap();
         let got: Vec<_> = rows
             .iter()
-            .map(|m| (m.message_id.as_str(), m.sender.as_str(), m.body.as_str(), m.from_me))
+            .map(|m| {
+                (
+                    m.message_id.as_str(),
+                    m.sender.as_str(),
+                    m.body.as_str(),
+                    m.from_me,
+                )
+            })
             .collect();
         assert_eq!(
             got,
@@ -283,9 +314,18 @@ mod tests {
             "oldest first, owner flagged, bare system event dropped"
         );
         let ledger: i64 = store
-            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM linkedin_archive_requests WHERE backfill=0", [], |r| r.get(0)))
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM linkedin_archive_requests WHERE backfill=0",
+                    [],
+                    |r| r.get(0),
+                )
+            })
             .unwrap();
-        assert_eq!(ledger, 2, "each request is a live read in the importer's ledger");
+        assert_eq!(
+            ledger, 2,
+            "each request is a live read in the importer's ledger"
+        );
     }
 
     #[tokio::test]
@@ -295,13 +335,24 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/voyagerMessagingDashMessengerMessages"))
             .and(query_param("nextCursor", "older"))
-            .respond_with(page(json!([message("msg:1", 100, OWNER, json!({"text":"first"}))]), Some("oldest")))
+            .respond_with(page(
+                json!([message("msg:1", 100, OWNER, json!({"text":"first"}))]),
+                Some("oldest"),
+            ))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/voyagerMessagingDashMessengerMessages"))
-            .respond_with(page(json!([message("msg:5", 500, "urn:li:fsd_profile:PEER", json!({"text":"latest"}))]), Some("older")))
+            .respond_with(page(
+                json!([message(
+                    "msg:5",
+                    500,
+                    "urn:li:fsd_profile:PEER",
+                    json!({"text":"latest"})
+                )]),
+                Some("older"),
+            ))
             .expect(1)
             .mount(&server)
             .await;
@@ -314,7 +365,10 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_and_auth_map_without_retry() {
-        for (status, want) in [(429, SourceError::RateLimited), (401, SourceError::AuthExpired)] {
+        for (status, want) in [
+            (429, SourceError::RateLimited),
+            (401, SourceError::AuthExpired),
+        ] {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
                 .respond_with(ResponseTemplate::new(status))
@@ -330,7 +384,11 @@ mod tests {
     #[tokio::test]
     async fn deferred_account_and_other_accounts_make_no_request() {
         let server = MockServer::start().await;
-        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&server).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
         let (store, _file) = temp_store();
         store
             .with_conn(|c| {
@@ -342,13 +400,19 @@ mod tests {
             .unwrap();
         let reader = ArchiveReader::for_test(auth(), server.uri()).unwrap();
         let source = LinkedInConversationSource::new(reader, Some(store));
-        assert_eq!(source.fetch(&request(i64::MAX, 10)).await, Err(SourceError::RateLimited));
+        assert_eq!(
+            source.fetch(&request(i64::MAX, 10)).await,
+            Err(SourceError::RateLimited)
+        );
 
         let reader = ArchiveReader::for_test(auth(), server.uri()).unwrap();
         let source = LinkedInConversationSource::new(reader, None);
         let mut other = request(i64::MAX, 10);
         other.account_id = Some("linkedin:urn:li:fsd_profile:SOMEONE".into());
-        assert!(matches!(source.fetch(&other).await, Err(SourceError::Unavailable(_))));
+        assert!(matches!(
+            source.fetch(&other).await,
+            Err(SourceError::Unavailable(_))
+        ));
     }
 
     #[test]
@@ -356,7 +420,13 @@ mod tests {
         assert_eq!(placeholder(&Value::Null), None);
         assert_eq!(placeholder(&json!([])), None);
         assert_eq!(placeholder(&json!([{"audio":{}}])), Some("[voice message]"));
-        assert_eq!(placeholder(&json!([{"file":{"name":"a.pdf"}}])), Some("[file]"));
-        assert_eq!(placeholder(&json!([{"somethingNew":{}}])), Some("[attachment]"));
+        assert_eq!(
+            placeholder(&json!([{"file":{"name":"a.pdf"}}])),
+            Some("[file]")
+        );
+        assert_eq!(
+            placeholder(&json!([{"somethingNew":{}}])),
+            Some("[attachment]")
+        );
     }
 }
