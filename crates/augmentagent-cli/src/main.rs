@@ -3266,8 +3266,7 @@ enum WikiOp {
         page_key: String,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
-    /// catalog of every page under people/, threads/, projects/ —
-    /// generated, never hand-kept.
+    /// navigator with separate catalogs for the core wiki directories.
     Index {
         /// Regenerate index.md from the pages on disk (atomic write).
         /// Without this flag, print coverage of the current index
@@ -10392,7 +10391,7 @@ fn wiki_freshness_section(
     let mut deprecated = 0usize;
     let mut expired: Vec<(String, freshness::Date)> = Vec::new();
 
-    for dir in ["people", "threads", "projects", "finance"] {
+    for dir in ["people", "orgs", "threads", "projects", "finance"] {
         let Ok(rd) = std::fs::read_dir(wiki_root.join(dir)) else {
             continue;
         };
@@ -10521,8 +10520,9 @@ fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
             String::new()
         };
         println!(
-            "index.md rebuilt: {} people, {} threads, {} projects, {} finance — {} pages{skipped}",
+            "index.md rebuilt: {} people, {} organizations, {} threads, {} projects, {} finance — {} pages{skipped}",
             stats.people,
+            stats.orgs,
             stats.threads,
             stats.projects,
             stats.finance,
@@ -10531,43 +10531,48 @@ fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Coverage report: pages on disk vs. entries in the current index.
-    let index = std::fs::read_to_string(wiki_root.join("index.md")).unwrap_or_default();
-    let indexed: std::collections::BTreeSet<String> = index
-        .lines()
-        .filter_map(|l| {
-            let rest = l.strip_prefix("- [")?;
-            let end = rest.find("](")?;
-            Some(rest[..end].to_string())
-        })
-        .collect();
-
-    let mut missing_total = 0usize;
-    for dir in ["people", "threads", "projects", "finance"] {
-        let mut on_disk = 0usize;
-        let mut missing = 0usize;
-        if let Ok(rd) = std::fs::read_dir(wiki_root.join(dir)) {
+    // Read the section indexes. An older flat index remains readable until
+    // the first rebuild on this version.
+    let flat = std::fs::read_to_string(wiki_root.join("index.md")).unwrap_or_default();
+    let mut entries = 0;
+    let mut dangling = 0;
+    let mut missing_total = 0;
+    for &(_, dir) in augmentagent_wiki::index::SECTIONS {
+        let section = wiki_root.join(dir);
+        let local = std::fs::read_to_string(section.join("index.md")).ok();
+        let indexed: std::collections::BTreeSet<_> = local
+            .as_deref()
+            .unwrap_or(&flat)
+            .lines()
+            .filter_map(|line| line.strip_prefix("- [")?.split_once("]("))
+            .filter_map(|(name, _)| {
+                if local.is_some() { Some(name) } else { name.strip_prefix(dir)?.strip_prefix('/') }
+            })
+            .collect();
+        let mut on_disk = 0;
+        let mut missing = 0;
+        if let Ok(rd) = std::fs::read_dir(&section) {
             for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md") {
+                let name = ent.file_name();
+                let name = name.to_string_lossy();
+                if ent.file_type().is_ok_and(|kind| kind.is_file())
+                    && name.ends_with(".md")
+                    && !matches!(name.as_ref(), "index.md" | "log.md")
+                {
                     on_disk += 1;
-                    let rel = format!("{dir}/{}", ent.file_name().to_string_lossy());
-                    if !indexed.contains(&rel) {
+                    if !indexed.contains(name.as_ref()) {
                         missing += 1;
                     }
                 }
             }
         }
+        entries += indexed.len();
+        dangling += indexed.iter().filter(|name| !section.join(name).is_file()).count();
         missing_total += missing;
         println!("{dir}: {on_disk} pages on disk, {missing} missing from index");
     }
-    let dangling = indexed
-        .iter()
-        .filter(|rel| !wiki_root.join(rel.as_str()).is_file())
-        .count();
     println!(
-        "index entries: {} total, {dangling} pointing at missing files; {missing_total} pages not indexed. Run `wiki index --rebuild` to regenerate.",
-        indexed.len(),
+        "index entries: {entries} total, {dangling} pointing at missing files; {missing_total} pages not indexed. Run `wiki index --rebuild` to regenerate."
     );
     Ok(())
 }
