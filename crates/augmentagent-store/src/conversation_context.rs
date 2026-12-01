@@ -73,11 +73,12 @@ fn register_timestamp_fn(conn: &crate::rusqlite::Connection) -> crate::rusqlite:
         crate::rusqlite::functions::FunctionFlags::SQLITE_UTF8
             | crate::rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
-            let platform: String = ctx.get(0)?;
+            // NULL platform: an action whose source row is missing.
+            let platform: Option<String> = ctx.get(0)?;
             let raw: Option<String> = ctx.get(1)?;
             Ok(raw
                 .as_deref()
-                .and_then(|raw| conversation_timestamp_ms(&platform, raw)))
+                .and_then(|raw| conversation_timestamp_ms(platform.as_deref().unwrap_or(""), raw)))
         },
     )
 }

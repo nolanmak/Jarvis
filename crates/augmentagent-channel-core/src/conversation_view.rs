@@ -573,6 +573,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orphan_action_without_a_source_row_reads_its_original_body() {
+        let (_dir, store, _) = seeded();
+        let id = store
+            .log_action("missing", None, "peer", "s", Some("orphan body"), Some("d"),
+                augmentagent_store::ActionStatus::Pending)
+            .unwrap();
+        let viewer = ConversationViewer::new(store, ConversationSources::default());
+        let view = viewer.read(&id, None, None).await.unwrap();
+        assert_eq!(view.platform, None);
+        assert_eq!(view.messages.len(), 1);
+        assert!(view.messages[0].is_trigger);
+        assert_eq!(view.messages[0].body, "orphan body");
+    }
+
+    #[tokio::test]
     async fn compose_card_has_no_history() {
         let (_dir, store, _) = seeded();
         store
