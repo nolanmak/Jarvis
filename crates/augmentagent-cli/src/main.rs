@@ -161,6 +161,7 @@ pub use augmentagent_channel_core::{storage_leases, storage_reservations};
 mod autoship_worker;
 #[cfg(test)]
 mod autoship_role_tests;
+mod autoship_discord_relay;
 /// #3036 host role, read on every call and never cached. A private stand-in
 /// for the shared `autopr_host_role` reader (#3037) with the same file and
 /// semantics: `${XDG_CONFIG_HOME:-$HOME/.config}/augmentagent/autopr-host-role`
@@ -1283,6 +1284,9 @@ enum AutoprOp {
     Run(autoship_commands::run_command::RunArgs),
     /// Bind durable progress delivery to the configured owner's private DM.
     Delivery(autoship_commands::delivery_command::Args),
+    /// Worker-only host: one pass delivering due autoship acknowledgements
+    /// and progress over Discord REST. Refuses on any other host role.
+    DiscordRelay(autoship_discord_relay::Args),
     /// Record updater deployment receipts; merged is never deployed by itself.
     Deployment(autoship_commands::deployment_command::Args),
     /// Inspect native credential declarations; no provider calls or refresh.
@@ -3421,6 +3425,9 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Autopr { op: AutoprOp::Run(ref args) } = cli.cmd {
         std::process::exit(autoship_commands::run_command::run(args).await);
+    }
+    if let Cmd::Autopr { op: AutoprOp::DiscordRelay(ref args) } = cli.cmd {
+        std::process::exit(autoship_discord_relay::run(args).await);
     }
     if let Cmd::Autopr { op: AutoprOp::Delivery(ref args) } = cli.cmd {
         std::process::exit(autoship_commands::delivery_command::run(args).await);
@@ -6147,6 +6154,7 @@ async fn main() -> Result<()> {
         Cmd::Autopr { op: AutoprOp::Pause(..)|AutoprOp::Resume(..) } => unreachable!("owner control precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Run(..) } => unreachable!("submission precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Delivery(..) } => unreachable!("delivery administration precedes application database initialization"),
+        Cmd::Autopr { op: AutoprOp::DiscordRelay(..) } => unreachable!("the Discord relay precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Deployment(..) } => unreachable!("deployment receipts precede application database initialization"),
         Cmd::Autopr { op: AutoprOp::Readiness { .. } } => unreachable!("readiness precedes application database initialization"),
         Cmd::Autopr { op: AutoprOp::Status { .. } } => unreachable!("status precedes application database initialization"),
