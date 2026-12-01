@@ -50,10 +50,7 @@ async fn historical_ci_failures_require_classification_before_builder_dispatch()
         ("node-release", "Severity: moderate\n@hono/node-server: serveStatic decodes the request path a second time\nGHSA-rmxm-3fg6-px4f", "dependency_audit"),
     ];
     for (job, log, expected) in cases {
-        let root = tempfile::Builder::new()
-            .prefix("ci-repair-replay-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("ci-repair-replay-").unwrap();
         git(root.path(), &["init", "-q", "-b", "main"]);
         std::fs::write(root.path().join("source"), "baseline").unwrap();
         git(root.path(), &["add", "source"]);

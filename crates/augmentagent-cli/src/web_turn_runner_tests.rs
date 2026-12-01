@@ -573,3 +573,140 @@ async fn web_failures_are_classified_by_store_probe() {
     );
     assert!(reply(&store, "p1").is_none(), "failures are not messages");
 }
+
+struct PromptCapture(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl Reasoner for PromptCapture {
+    async fn call(&self, _opts: &ReasonerOpts, prompt: &str) -> anyhow::Result<String> {
+        self.0.lock().unwrap().push(prompt.to_string());
+        Ok("codex answered".into())
+    }
+}
+
+/// #2812: a latched Claude must not fail a web turn. Like a Discord owner
+/// turn, it falls back down the chain (here to codex), which never resumes
+/// the Claude session: it gets the thread's fallback history instead, and
+/// the binding is dropped so the next turn starts a new session with it.
+#[tokio::test]
+async fn web_turn_falls_back_to_codex_when_claude_is_latched() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turn_falls_back_to_codex_when_claude_is_latched",
+        "WEB_TURN_FALLBACK_ROOT",
+    ) else {
+        return;
+    };
+    let claude = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let latch_path = root.join("cooldowns-fallback.json");
+    let mut handler = querier(&root, &claude);
+    handler.reasoner = Arc::new(FallbackReasoner::for_tests(
+        vec![
+            (ProviderKind::Claude, Arc::clone(&claude) as Arc<dyn Reasoner>),
+            (
+                ProviderKind::Codex,
+                Arc::new(PromptCapture(Arc::clone(&codex_prompts))) as Arc<dyn Reasoner>,
+            ),
+        ],
+        augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()),
+    ));
+    let store = handler.conversation_store.clone().unwrap();
+    let runner = WebTurnRunner::new(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    runner.submit(&thread, "f1", "first question").unwrap();
+    assert_eq!(terminal(&store, "f1").await.status, WebTurnStatus::Done);
+    let chat = web_conversation(&thread);
+    assert!(store.surface_conversation(&chat).unwrap().is_some(), "claude bound the thread");
+
+    augmentagent_channel_core::cooldown::CooldownLatch::at(latch_path.clone()).latch(
+        "claude",
+        chrono::Utc::now() + chrono::Duration::minutes(5),
+        "native executable unavailable",
+    );
+    runner.submit(&thread, "f2", "second question").unwrap();
+    let done = terminal(&store, "f2").await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+    assert_eq!(reply(&store, "f2").as_deref(), Some("codex answered"));
+    assert_eq!(claude.calls().len(), 1, "a latched claude is never called");
+    let prompts = codex_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("Owner: first question") && prompts[0].contains("second question"),
+        "codex gets the fallback history: {}",
+        prompts[0]
+    );
+    assert!(
+        store.surface_conversation(&chat).unwrap().is_none(),
+        "the claude session is not resumed after another provider answered"
+    );
+}
+
+/// #2845: TabAgent closes (and uploads) a turn's browser recording only when
+/// the turn's REST session ends. The tabagent-tool child can be killed before
+/// it ends it, so the runner ends it once the turn is over: done, failed or
+/// cancelled, with the turn's session and run id.
+#[tokio::test]
+async fn web_turn_end_ends_the_turns_tabagent_session() {
+    use std::os::unix::fs::PermissionsExt;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turn_end_ends_the_turns_tabagent_session",
+        "WEB_TURN_TABAGENT_END_ROOT",
+    ) else {
+        return;
+    };
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/session/end"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+        .mount(&mock)
+        .await;
+    let token = root.join("tabagent.token");
+    std::fs::write(&token, "fixture-scoped-value").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Only this child process runs; nothing else reads these.
+    std::env::set_var(crate::tabagent_tool::URL_ENV, mock.uri());
+    std::env::set_var(crate::tabagent_tool::TOKEN_FILE_ENV, &token);
+
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude).holding_on("HOLD"));
+    let (store, runner) = runner(&root, &provider);
+    let thread = store.web_create_thread(None).unwrap().id;
+    runner.submit(&thread, "done-1", "a question").unwrap();
+    assert_eq!(terminal(&store, "done-1").await.status, WebTurnStatus::Done);
+    runner.submit(&thread, "cancel-1", "HOLD this").unwrap();
+    status(&store, "cancel-1", WebTurnStatus::Running).await;
+    runner.cancel("cancel-1").unwrap();
+    assert_eq!(terminal(&store, "cancel-1").await.status, WebTurnStatus::Cancelled);
+
+    let mut ended = Vec::new();
+    for _ in 0..500 {
+        ended = mock
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let h = |name: &str| r.headers.get(name).map(|v| v.to_str().unwrap().to_string());
+                (h("x-tabagent-session"), h("x-tabagent-run"), h("authorization"))
+            })
+            .collect();
+        if ended.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    ended.sort();
+    let bearer = Some("Bearer fixture-scoped-value".to_string());
+    assert_eq!(
+        ended,
+        vec![
+            (Some(format!("web:{thread}:cancel-1")), Some("web:cancel-1".into()), bearer.clone()),
+            (Some(format!("web:{thread}:done-1")), Some("web:done-1".into()), bearer),
+        ]
+    );
+}

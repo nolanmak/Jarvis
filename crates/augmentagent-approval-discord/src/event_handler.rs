@@ -419,6 +419,28 @@ impl EventHandler for Handler {
             }
         }
 
+        // #2798 — `/crm` in the private Jarvis server and in the servers of
+        // the extra conversation channels (where its output is shared-view).
+        if self.state.wiki_root.is_some() && self.state.allowed_user_id.is_some() {
+            let channels = self.state.conversation_channels();
+            let http = Arc::clone(&ctx.http);
+            tokio::spawn(async move {
+                let mut guilds = Vec::new();
+                for channel in channels {
+                    if let Ok(Channel::Guild(c)) = channel.to_channel(&http).await {
+                        if !guilds.contains(&c.guild_id) {
+                            guilds.push(c.guild_id);
+                        }
+                    }
+                }
+                for guild in guilds {
+                    if let Err(error) = guild.create_command(&http, crate::crm_cmd::crm_command()).await {
+                        warn!("could not register Discord /crm command: {error}");
+                    }
+                }
+            });
+        }
+
         // #1396 — tell the owner about turns the previous process died on.
         // They are already closed in the store; drained so a re-identify
         // does not repeat the notice.
@@ -833,6 +855,12 @@ impl EventHandler for Handler {
 
         info!(%channel_id, %msg_id, "discord query received");
         tokio::spawn(async move {
+            // #2914 — this turn's `aa-img-<msg_id>-*` files (images and their
+            // `.name` sidecars) go when the turn ends, however it ends.
+            let image_cleanup = crate::owner_images::TurnImageCleanup::new(
+                crate::owner_images::IMAGE_TMP_DIR,
+                msg_id.get(),
+            );
             // Fetch recent messages in this channel/DM so follow-up questions
             // see the prior exchange. Bounded by age + char cap inside the fn.
             // #2219 — everything this turn does runs under the yolo flag when
@@ -868,7 +896,15 @@ impl EventHandler for Handler {
             let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
             downloaded_txts.extend(extracted_docs.text.iter().cloned());
 
-            let mut current = build_prompt(&user_text, &downloaded_imgs, &downloaded_txts);
+            // #2914 — the owner's own images are archived to S3 (a silent
+            // no-op without a bucket); yolo and relayed turns have none here.
+            let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
+                let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
+                crate::owner_images::archive_turn_images(&downloaded_imgs, msg_id.get(), today).await
+            } else {
+                Vec::new()
+            };
+            let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
             }
@@ -929,10 +965,8 @@ impl EventHandler for Handler {
 
             // Best-effort cleanup. Tempfiles aren't load-bearing for the reply
             // we're about to post, so we tolerate failures.
-            for path in downloaded_imgs
-                .iter()
-                .chain(downloaded_txts.iter().map(|f| &f.path))
-            {
+            drop(image_cleanup);
+            for path in downloaded_txts.iter().map(|f| &f.path) {
                 if let Err(e) = tokio::fs::remove_file(path).await {
                     warn!("failed to remove tempfile {}: {e}", path.display());
                 }
@@ -1047,6 +1081,49 @@ impl EventHandler for Handler {
                 match command.edit_response(&ctx.http,EditInteractionResponse::new().content(reply)).await {
                     Ok(posted)=>mirror_interaction_output(&ctx,posted,command.user.id,command.guild_id).await,
                     Err(error)=>warn!("could not post Discord voice command result: {error}"),
+                }
+            }
+            Interaction::Command(command) if command.data.name == "crm" => {
+                let surface = crate::crm_cmd::CrmSurface {
+                    is_owner: is_authorized(self.state.allowed_user_id, command.user.id),
+                    is_direct_message: command.guild_id.is_none()
+                        && command.channel.as_ref().is_some_and(|c| c.kind == ChannelType::Private),
+                    channel_id: command.channel_id.get(),
+                    parent_id: command.channel.as_ref().and_then(|c| c.parent_id).map(|p| p.get()),
+                    private_channel_id: self.state.query_channel_id.map(|c| c.get()),
+                };
+                let audience = crate::crm_cmd::crm_audience(surface);
+                let private = audience == augmentagent_wiki::crm_contacts::Audience::Owner;
+                let defer = CreateInteractionResponse::Defer(CreateInteractionResponseMessage::new().ephemeral(!private));
+                if let Err(error) = command.create_response(&ctx.http, defer).await {
+                    warn!("could not acknowledge Discord /crm command: {error}");
+                    return;
+                }
+                let reply = if !surface.is_owner {
+                    "Only the configured owner can use /crm.".to_string()
+                } else {
+                    match (self.state.wiki_root.clone(), crate::crm_cmd::parse_crm(&command)) {
+                        (None, _) => "The CRM needs a wiki directory (--wiki-dir).".to_string(),
+                        (_, None) => "Use `/crm who`, `drifting`, `tag` or `stats`.".to_string(),
+                        (Some(root), Some(sub)) => {
+                            let today = chrono::Local::now().date_naive();
+                            // A tag edit holds the same per-page lock as wiki ingest.
+                            let lock = crate::crm_cmd::write_target(&root, &sub);
+                            let run = move || async move {
+                                tokio::task::spawn_blocking(move || crate::crm_cmd::run_crm(&root, &sub, audience, today))
+                                    .await
+                                    .map_err(|e| anyhow::anyhow!(e))
+                            };
+                            let out = match lock {
+                                Some(path) => augmentagent_wiki::with_page_lock(&path, run).await,
+                                None => run().await,
+                            };
+                            out.unwrap_or_else(|e| format!("The CRM command failed: {e}"))
+                        }
+                    }
+                };
+                if let Err(error) = command.edit_response(&ctx.http, EditInteractionResponse::new().content(reply)).await {
+                    warn!("could not post Discord /crm result: {error}");
                 }
             }
             Interaction::Component(comp) => {
@@ -3095,6 +3172,16 @@ fn build_prompt(
     inbound::build_prompt(user_text, images, text_files)
 }
 
+/// #2914 — [`build_prompt`] plus an `ARCHIVED: s3://…` line after each archived image.
+fn build_owner_prompt(
+    user_text: &str,
+    images: &[PathBuf],
+    text_files: &[DownloadedTextFile],
+    archived: &[(PathBuf, String)],
+) -> String {
+    crate::owner_images::annotate_archived(&build_prompt(user_text, images, text_files), archived)
+}
+
 /// Layer a pre-formatted `<conversation_history>` block in front of the
 /// current-turn prompt. If `history` is empty, falls through to the bare
 /// `build_prompt` so first-turn messages match prior behavior exactly.
@@ -4550,6 +4637,29 @@ mod tests {
         assert!(prompt.starts_with("what's in this?"));
         assert!(prompt.contains("/tmp/aa-img-7-0.png"));
         assert!(prompt.contains("/tmp/aa-img-7-1.jpg"));
+    }
+
+    /// #2914 — each archived image's `IMAGE:` line is followed by its `ARCHIVED:` line;
+    /// an image whose upload failed (absent from the results) gets none.
+    #[test]
+    fn owner_prompt_puts_archived_line_right_after_each_archived_image() {
+        let images = vec![
+            PathBuf::from("/tmp/aa-img-42-0.jpg"),
+            PathBuf::from("/tmp/aa-img-42-1.png"),
+            PathBuf::from("/tmp/aa-img-42-2.jpg"),
+        ];
+        let archived = vec![
+            (images[0].clone(), "s3://owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg".to_string()),
+            (images[2].clone(), "s3://owner-bucket/owner-uploads/discord/2026-11-29/42-2.jpg".to_string()),
+        ];
+        let prompt = build_owner_prompt("keep these", &images, &[], &archived);
+        let lines: Vec<&str> = prompt.lines().collect();
+        let after = |image: &str| lines[lines.iter().position(|l| *l == format!("IMAGE: {image}")).unwrap() + 1];
+        assert_eq!(after("/tmp/aa-img-42-0.jpg"), "ARCHIVED: s3://owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg");
+        assert_eq!(after("/tmp/aa-img-42-1.png"), "IMAGE: /tmp/aa-img-42-2.jpg");
+        assert_eq!(after("/tmp/aa-img-42-2.jpg"), "ARCHIVED: s3://owner-bucket/owner-uploads/discord/2026-11-29/42-2.jpg");
+        assert_eq!(prompt.matches("ARCHIVED:").count(), 2);
+        assert_eq!(build_owner_prompt("keep these", &images, &[], &[]), build_prompt("keep these", &images, &[]));
     }
 
     #[test]

@@ -18,6 +18,8 @@ const HISTORY_MESSAGES: i64 = 50;
 const HISTORY_BYTES: usize = 16 * 1024;
 const DEFAULT_TITLE: &str = "New thread";
 const YOLO_TITLE: &str = "Yolo thread";
+/// Turn id prefix of a notice Jarvis posts outside any turn (#2876).
+const NOTICE_PREFIX: &str = "notice:";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -592,6 +594,40 @@ impl Store {
         })
     }
 
+    /// A `jarvis` message posted outside any turn, such as a browser handoff
+    /// link (#2876). It is stored as a `done` turn with no owner message, so
+    /// the dashboard's turn watcher refreshes the open log, and it is never
+    /// fallback history. Returns the notice's turn id.
+    pub fn web_post_notice(&self, thread_id: &str, text: &str) -> WebChatResult<String> {
+        if text.trim().is_empty() {
+            return Err(WebChatError::BadRequest("text is empty".into()));
+        }
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(WebChatError::TextTooLarge);
+        }
+        let now = now_millis();
+        let turn_id = format!("{NOTICE_PREFIX}{}", uuid_v7(now));
+        self.web_tx(|conn| {
+            load_thread(conn, thread_id)?;
+            conn.execute(
+                "INSERT INTO web_turns (turn_id, thread_id, text_sha256, status, created_at, updated_at, finished_at)
+                 VALUES (?1, ?2, ?3, 'done', ?4, ?4, ?4)",
+                params![turn_id, thread_id, sha256_hex(text), now],
+            )?;
+            conn.execute(
+                "INSERT INTO web_chat_messages (thread_id, turn_id, role, text, created_at)
+                 VALUES (?1, ?2, 'jarvis', ?3, ?4)",
+                params![thread_id, turn_id, text, now],
+            )?;
+            conn.execute(
+                "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
+                params![thread_id, now],
+            )?;
+            Ok(())
+        })?;
+        Ok(turn_id)
+    }
+
     /// `thread.reset_session`: refused with `ThreadBusy` while the thread has
     /// an unfinished turn; otherwise drops the native binding (resolving any
     /// unresolved claim) so the next turn starts fresh with fallback history.
@@ -629,6 +665,7 @@ impl Store {
         let rows: Vec<(String, String)> = self.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT role, text FROM web_chat_messages WHERE thread_id = ?1
+                 AND substr(turn_id, 1, 7) != 'notice:'
                  AND seq < COALESCE((SELECT seq FROM web_chat_messages
                      WHERE turn_id = ?2 AND role = 'owner'), 9223372036854775807)
                  ORDER BY seq DESC LIMIT ?3",

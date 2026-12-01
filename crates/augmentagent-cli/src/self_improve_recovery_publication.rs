@@ -244,7 +244,7 @@ mod tests {
             path:alias.join("new/scope.json"),bytes:b"exact registration".to_vec(),registered:false};
         assert!(probe_registration(&redirected).is_err(),"redirected registration parent accepted");
         for mode in [0o755,0o775] {
-            let exposed=tempfile::tempdir_in("/tmp").unwrap();
+            let exposed=augmentagent_test_support::canonical_tempdir("recovery-exposed-").unwrap();
             std::fs::set_permissions(exposed.path(),std::fs::Permissions::from_mode(mode)).unwrap();
             assert!(probe(exposed.path(),&exposed.path().join("receipt.json"),b"immutable receipt",0).is_err(),"exposed storage accepted");
             let publication=augmentagent_channel_core::autoship_write_scope::RegistrationPublication {

@@ -945,7 +945,7 @@ mod native_reply_tests {
     fn qualified_recovery_accepts_group_writable_descendants_beneath_a_private_boundary() {
         for case in ["private-0775","public-0755","exposed-0775","worker-owned","missing-proof","changed-proof"] {
             let candidate=tempfile::tempdir().unwrap();
-            let private=tempfile::tempdir_in("/tmp").unwrap();
+            let private=augmentagent_test_support::canonical_tempdir("scope-authority-").unwrap();
             std::fs::set_permissions(private.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
             let control=if matches!(case,"public-0755"|"exposed-0775") {private.path().to_path_buf()}
                 else {let path=private.path().join("authority");std::fs::create_dir(&path).unwrap();path};
@@ -971,7 +971,7 @@ mod native_reply_tests {
         use augmentagent_channel_core::{ProviderKind,native_session};
         use crate::autoship_workflow::WorkflowStore;
         for semantic_unknown in [true,false] {
-            let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+            let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
             std::fs::set_permissions(control.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(repo.path().join("implementation.py"),"READY = False\n").unwrap();
             for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
@@ -1021,7 +1021,7 @@ mod native_reply_tests {
     #[tokio::test]
     async fn completed_native_witness_recovers_with_no_ready_provider_and_no_second_call() {
         use augmentagent_channel_core::{ProviderKind,native_session};
-        let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
         std::fs::set_permissions(control.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(repo.path().join("implementation.py"),"def warning_visible(): return False\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
@@ -1071,7 +1071,7 @@ mod native_reply_tests {
 
     #[tokio::test]
     async fn unpaid_capacity_refusal_preserves_its_blocker_instead_of_claiming_a_missing_result() {
-        let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
         std::fs::write(repo.path().join("code.txt"),"baseline\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","baseline"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
             assert!(Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap().status.success());
@@ -1153,7 +1153,7 @@ mod native_reply_tests {
 
     #[tokio::test]
     async fn predeployment_recovery_uses_the_retained_source_correction() {
-        let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
         std::fs::write(repo.path().join("implementation.py"),"READY = False\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","original base"]] {
             assert!(Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap().status.success());
@@ -1192,7 +1192,7 @@ mod native_reply_tests {
 
     #[tokio::test]
     async fn predeployment_recovery_source_data_survives_a_custody_policy_fix() {
-        let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
         std::fs::write(repo.path().join("implementation.py"),"def warning_visible(): return False\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","original base"]] {
             assert!(Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap().status.success());
@@ -1508,7 +1508,7 @@ mod tests {
         let repo=tempfile::tempdir().unwrap();
         // Managed tests place TMPDIR under the builder cache; protected audit
         // state must remain outside that entire admitted writable root.
-        let control=tempfile::tempdir_in("/tmp").unwrap();
+        let control=augmentagent_test_support::canonical_tempdir("scope-control-").unwrap();
         std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
             let out=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();

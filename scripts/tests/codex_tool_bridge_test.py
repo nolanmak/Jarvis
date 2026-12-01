@@ -474,6 +474,7 @@ class ToolPolicyTests(unittest.TestCase):
         with self.assertRaises(bridge.Denied):
             self.policy.read('plain.txt')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'command sandbox is Linux-only; refused off Linux (#2750)')
     def test_bridge_and_command_sandbox_share_one_file_verification_helper(self):
         import os
         verifier = bridge.file_verification()
@@ -2249,20 +2250,208 @@ def make_deep_tree(parent, depth, leaf='deep.txt'):
 
 
 def remove_tree_iteratively(path):
-    # shutil.rmtree recurses per directory level on Python 3.12.
+    # shutil.rmtree recurses per directory level on Python 3.12, and a joined
+    # 1500-level path exceeds PATH_MAX on BSD hosts (1024). Lift every nested
+    # directory next to the tree and empty it through its own descriptor: no
+    # call sees more than one path component, and two descriptors are enough
+    # whatever the depth.
     import os
     if not os.path.lexists(path):
         return
-    for base, directories, files in os.walk(path, topdown=False):
-        for name in files:
-            os.unlink(os.path.join(base, name))
-        for name in directories:
-            target = os.path.join(base, name)
-            if os.path.islink(target):
-                os.unlink(target)
-            else:
-                os.rmdir(target)
-    os.rmdir(path)
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+    parent, name = os.path.split(os.path.abspath(path))
+    holder = tempfile.mkdtemp(prefix='.remove-', dir=parent)
+    os.rename(os.path.join(parent, name), os.path.join(holder, '0'))
+    hold = os.open(holder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        pending, lifted = ['0'], 0
+        while pending:
+            current = pending.pop()
+            descriptor = os.open(current, os.O_RDONLY | os.O_DIRECTORY, dir_fd=hold)
+            try:
+                with os.scandir(descriptor) as entries:
+                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                for child, directory in children:
+                    if not directory:
+                        os.unlink(child, dir_fd=descriptor)
+                        continue
+                    lifted += 1
+                    os.rename(child, str(lifted), src_dir_fd=descriptor, dst_dir_fd=hold)
+                    pending.append(str(lifted))
+            finally:
+                os.close(descriptor)
+            os.rmdir(current, dir_fd=hold)
+    finally:
+        os.close(hold)
+    os.rmdir(holder)
+
+
+PROC = Path('/proc')  # replaced in tests to exercise the hosts that have none
+
+
+def process_is_zombie(pid):
+    """A pidfd calls a dead but unreaped process exited, and ps shows that portably.
+
+    An orphan is normally reaped at once, but a host whose init does not reap
+    leaves the zombie behind, where signalling still succeeds.
+    """
+    import shutil
+    if not shutil.which('ps'):
+        return False
+    state = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)],
+                           capture_output=True, text=True, timeout=10).stdout.split()
+    return not state or state[0].startswith('Z')
+
+
+def wait_for_process_exit(pid, timeout):
+    """Wait out timeout for pid to exit: a pidfd where there is one, polling elsewhere."""
+    import os
+    import select
+    import time
+    deadline = time.monotonic() + timeout
+    opener = getattr(os, 'pidfd_open', None)
+    if opener is not None:
+        try:
+            pidfd = opener(pid)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pidfd = None  # pidfds compiled out or refused for this pid
+        if pidfd is not None:
+            try:
+                watcher = select.poll()
+                watcher.register(pidfd, select.POLLIN)
+                return bool(watcher.poll(max(0.0, deadline - time.monotonic()) * 1000))
+            finally:
+                os.close(pidfd)
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return process_is_zombie(pid)
+        time.sleep(0.02)
+
+
+def kill_process(pid):
+    """SIGKILL a process that may already have gone, and may never have been ours."""
+    import os
+    import signal
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def child_process_ids(pid):
+    """The children of pid, or None where the host cannot report them.
+
+    /proc answers on Linux kernels built with CONFIG_PROC_CHILDREN; pgrep
+    answers everywhere else, including hosts without /proc at all.
+    """
+    import shutil
+    try:
+        return [int(value) for value in
+                (PROC / str(pid) / 'task' / str(pid) / 'children').read_text().split()]
+    except OSError:
+        pass
+    if not shutil.which('pgrep'):
+        return None
+    run = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True, timeout=10)
+    if run.returncode not in (0, 1):
+        return None
+    return [int(value) for value in run.stdout.split()]
+
+
+class HelperPortabilityTests(unittest.TestCase):
+    """#2988: the helpers above must hold where PATH_MAX is 1024 and /proc and pidfds are absent."""
+
+    SPAWN = ("child=subprocess.Popen([sys.executable,'-I','-c',sys.argv[1]],stdin=subprocess.PIPE,"
+             'stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(child.pid,flush=True)')
+
+    def test_deep_tree_removal_stays_inside_bsd_path_and_descriptor_limits(self):
+        import os
+        from unittest.mock import patch
+        lengths, live, peak = [], [0], [0]
+        def measured(call):
+            def wrapper(*arguments, **keywords):
+                lengths.extend(len(value) for value in (*arguments, *keywords.values())
+                               if isinstance(value, (str, bytes)))
+                return call(*arguments, **keywords)
+            return wrapper
+        def opened(call):
+            def wrapper(*arguments, **keywords):
+                descriptor = call(*arguments, **keywords)
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+                return descriptor
+            return wrapper
+        def closed(call):
+            def wrapper(descriptor):
+                live[0] -= 1
+                return call(descriptor)
+            return wrapper
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'workspace'
+            root.mkdir()
+            (root / 'shallow.txt').write_text('SYNTHETIC_SHALLOW\n')
+            make_deep_tree(root, 1500)
+            (root / 'd' / 'link').symlink_to(root / 'shallow.txt')
+            patches = [patch.object(os, name, measured(getattr(os, name))) for name in
+                       ('scandir', 'unlink', 'rmdir', 'rename', 'mkdir', 'stat', 'lstat')]
+            patches.append(patch.object(os, 'open', opened(measured(os.open))))
+            patches.append(patch.object(os, 'close', closed(os.close)))
+            for patcher in patches:
+                patcher.start()
+            try:
+                remove_tree_iteratively(str(root / 'd'))
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(os.listdir(root), ['shallow.txt'])
+            self.assertEqual((root / 'shallow.txt').read_text(), 'SYNTHETIC_SHALLOW\n')
+        self.assertLessEqual(max(lengths), 1024, 'a cleanup call exceeded the BSD path limit')
+        self.assertLessEqual(peak[0], 8, 'cleanup held a descriptor per tree level')
+
+    def orphan(self, seconds):
+        """A process this test does not own, so nothing of ours reaps it."""
+        run = subprocess.run([sys.executable, '-I', '-c', 'import subprocess,sys;' + self.SPAWN,
+                              f'import time;time.sleep({seconds})'],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        pid = int(run.stdout)
+        self.addCleanup(kill_process, pid)
+        return pid
+
+    def test_process_exit_is_detected_with_and_without_pidfd_support(self):
+        import os
+        from unittest.mock import patch
+        for supported in (True, False):
+            replacement = getattr(os, 'pidfd_open', None) if supported else None
+            with self.subTest(pidfd=supported), patch.object(os, 'pidfd_open', replacement, create=True):
+                pid = self.orphan(1)
+                self.assertFalse(wait_for_process_exit(pid, 0.1), 'a running process reported as exited')
+                self.assertTrue(wait_for_process_exit(pid, 10), 'exit of a finished process not observed')
+
+    def test_children_are_listed_with_and_without_proc(self):
+        from unittest.mock import patch
+        parent = subprocess.Popen([sys.executable, '-I', '-c',
+                                   'import subprocess,sys;' + self.SPAWN + ';sys.stdin.readline()',
+                                   'import sys;sys.stdin.readline()'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(kill_process, parent.pid)
+        try:
+            child = int(parent.stdout.readline())
+            self.addCleanup(kill_process, child)
+            self.assertEqual(child_process_ids(parent.pid), [child])
+            with patch.dict(globals(), PROC=Path('/no-proc.invalid')):
+                self.assertEqual(child_process_ids(parent.pid), [child])
+        finally:
+            parent.kill()
+            parent.communicate(timeout=10)
 
 
 class BridgeResilienceTests(unittest.TestCase):
@@ -2751,8 +2940,6 @@ class BoundedGrepTests(unittest.TestCase):
                                         killed=True, reaped=True, returncode=-9)])
 
     def test_parent_death_during_a_long_match_ends_the_bridge_and_its_matcher(self):
-        import os
-        import select
         import time
         program = """import json,subprocess,sys
 child=subprocess.Popen([sys.executable,'-I',sys.argv[1],sys.argv[2]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -2767,44 +2954,23 @@ sys.stdin.readline()
 """
         parent = subprocess.Popen([sys.executable, '-c', program, str(SPEC.origin), str(self.config), self.PATHOLOGICAL],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        pidfd = None
         pid = None
         try:
             pid = int(parent.stdout.readline())
-            pidfd = os.pidfd_open(pid)
             time.sleep(0.2)
-            children = None
-            try:
-                children = [int(value) for value in
-                            Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
-            except FileNotFoundError:
-                pass  # kernel without CONFIG_PROC_CHILDREN
+            children = child_process_ids(pid)
             parent.communicate('exit\n', timeout=5)
-            watcher = select.poll()
-            watcher.register(pidfd, select.POLLIN)
-            self.assertTrue(watcher.poll(1000), 'bridge kept running a match after its parent died')
+            self.assertTrue(wait_for_process_exit(pid, 1),
+                            'bridge kept running a match after its parent died')
             if children is not None:
                 self.assertTrue(children, 'no matcher process was observed during the search')
             deadline = time.monotonic() + 2
             for child in children or []:
-                while time.monotonic() < deadline:
-                    try:
-                        state = Path(f'/proc/{child}/stat').read_text().rsplit(') ', 1)[1].split()[0]
-                    except (FileNotFoundError, ProcessLookupError):
-                        break
-                    if state == 'Z':
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail('matcher process outlived the bridge')
+                self.assertTrue(wait_for_process_exit(child, max(0.0, deadline - time.monotonic())),
+                                'matcher process outlived the bridge')
         finally:
-            if pidfd is not None:
-                import signal
-                try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.close(pidfd)
+            if pid is not None:
+                kill_process(pid)
             if parent.poll() is None:
                 parent.kill()
                 parent.communicate(timeout=5)
@@ -3361,6 +3527,7 @@ class AbandonedCleanupProcTests(unittest.TestCase):
                 child.kill(); child.wait()
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'build VM is Linux-only; refused off Linux (#2753)')
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
 
@@ -4268,7 +4435,16 @@ class ReadAllowanceTests(unittest.TestCase):
 
     def test_daemon_umask_attachment_is_readable(self):
         # umask 0002: the daemon's own attachments are 0664 in its primary group.
+        import os
+        # A BSD host gives a new file the group of its parent directory, not the
+        # daemon's primary group: reproduce that where a second group exists, and
+        # state the group the policy accepts rather than inheriting one.
+        foreign = next((group for group in os.getgroups() if group != os.getgid()), None)
+        if foreign is not None:
+            os.chown(self.attachment, -1, foreign)
+        os.chown(self.attachment, -1, os.getgid())
         self.attachment.chmod(0o664)
+        self.assertEqual(os.stat(self.attachment).st_gid, os.getgid())
         self.assertEqual(bridge.Server(self.policy).call('Read', {'file_path': str(self.attachment)}),
                          'SYNTHETIC_ATTACHMENT')
 

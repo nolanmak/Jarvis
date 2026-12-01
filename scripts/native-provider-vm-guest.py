@@ -17,6 +17,13 @@ import threading
 
 MAX_FRAME = 2 * 1024 * 1024
 MAX_HOME = 64 * 1024 * 1024
+# gVisor (spec D4): the host sets `transport: stdio` in job.json and the
+# control channel is this process's own stdin/stdout.
+STDIO = 'stdio'
+# v7 B4: below the sandbox's pids.limit (512), so a runaway worker hits a
+# fork error instead of the whole sandbox being killed.
+GVISOR_WORKER_NPROC = 448
+KVM_WORKER_NPROC = 128
 
 
 
@@ -79,12 +86,53 @@ def worker(job):
     os.setgid(gid)
     os.setuid(uid)
     os.umask(0o077)
+    nproc = GVISOR_WORKER_NPROC if job.get('transport') == STDIO else KVM_WORKER_NPROC
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_NPROC, (128, 128))
+    resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_HOME, MAX_HOME))
     os.chdir('/workspace')
     os.execve('/native/cli', ['/native/cli', *job['argv']], job['environment'])
+
+
+def open_channel(transport):
+    """Return the (reader, writer) descriptors of the controller channel."""
+    if transport == STDIO:
+        return stdio_channel()
+    fd = channel()
+    return fd, os.dup(fd)
+
+
+def stdio_channel():
+    # Move the frames off fds 0 and 1 onto private close-on-exec descriptors,
+    # so no stray write and no child can reach the controller channel.
+    reader, writer = os.dup(0), os.dup(1)
+    null = os.open(os.devnull, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        os.dup2(null, 0)
+        os.dup2(null, 1)
+    finally:
+        os.close(null)
+    return reader, writer
+
+
+def harden_rootfs(chown=os.chown, chmod=os.chmod, exists=os.path.lexists):
+    """v7 B1: the service user wrote the in-memory rootfs, so the worker owns
+    it inside the sandbox until sandbox root takes it back."""
+    for path in ('/', '/etc', '/root'):
+        chown(path, 0, 0)
+    chmod('/root', 0o700)
+    if exists('/root/control'):
+        chmod('/root/control', 0o700)
+    for path in ('/etc/passwd', '/etc/group'):
+        chown(path, 0, 0)
+        chmod(path, 0o644)
+
+
+def spawn_worker(argv=('/usr/bin/python3', '-I', '-S', '/root/guest.py', '--worker')):
+    # Fresh pipes for all three streams: the worker never sees init's stdio.
+    return subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
 
 
 def channel():
@@ -200,8 +248,9 @@ def main():
     job = json.loads(Path('/root/job.json').read_text())
     if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
         raise RuntimeError('guest child subreaper unavailable')
-    fd = channel()
-    output = os.fdopen(os.dup(fd), 'wb', buffering=0)
+    transport = job.get('transport')
+    fd, writer = open_channel(transport)
+    output = os.fdopen(writer, 'wb', buffering=0)
     lock = threading.Lock()
 
     def send(frame):
@@ -219,6 +268,8 @@ def main():
     os.chown('/workspace', uid, gid)
     Path('/etc/passwd').write_text(f'root:x:0:0:root:/root:/bin/sh\nworker:x:{uid}:{gid}:worker:/home/worker:/bin/sh\n')
     Path('/etc/group').write_text(f'root:x:0:\nworker:x:{gid}:\n')
+    if transport == STDIO:
+        harden_rootfs()
     gateway = GuestGateway(job['gateway'], send)
     proxy = gateway.start()
     job['environment'].update({'HOME': '/home/worker', 'PATH': '/usr/bin:/bin',
@@ -305,6 +356,8 @@ def main():
                         fatal('mcp_submit_failed')
                 else:
                     fatal('unknown_frame')
+        if export_received.is_set():
+            return
         fatal('controller_eof')
     def receive():
         try:
@@ -318,8 +371,7 @@ def main():
     # Separate root helper drops privileges before exec; no preexec_fn in this
     # threaded supervisor and all control descriptors remain close-on-exec.
     Path('/root/worker.json').write_text(json.dumps(job))
-    process = subprocess.Popen(['/usr/bin/python3', '-I', '-S', '/root/guest.py', '--worker'],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    process = spawn_worker()
     child.append(process)
     child_ready.set()
     def copy(stream, kind):
@@ -375,11 +427,18 @@ def complete_worker(send, threads, uid, code, export_sent=None, export_received=
         raise
 
 
+def run():
+    # The command's status travels in the exit frame; the runner itself exits
+    # 0 after a complete run, so a nonzero sandbox exit means shutdown failed.
+    try:
+        main()
+    except BaseException:
+        os._exit(126)
+    os._exit(0)
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['--worker']:
         worker(json.loads(Path('/root/worker.json').read_text()))
     else:
-        try:
-            main()
-        except BaseException:
-            os._exit(126)
+        run()
