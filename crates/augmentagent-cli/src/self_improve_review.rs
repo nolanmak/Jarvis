@@ -1611,7 +1611,7 @@ mod tests {
     async fn structured_failures_switch_reviewer_or_audit_why_not() {
         use augmentagent_channel_core::ProviderKind::{Cerebras, Claude, Codex};
         let dir=candidate_fixture();
-        let control=tempfile::Builder::new().prefix("review-fallback-control-").tempdir_in("/tmp").unwrap();
+        let control=augmentagent_test_support::canonical_tempdir("review-fallback-control-").unwrap();
         let state=control.path().join("workflow.db");
         let guard=workflow::WorkflowGuard::acquire_fixture(&state,workflow::Start {
             repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",source_issue:Some(2329),
@@ -1644,7 +1644,7 @@ mod tests {
     async fn review_unavailability_checkpoint_retains_typed_cause_without_private_details() {
         use crate::autoship_workflow::{WorkflowStore, Stage};
         let dir=candidate_fixture();
-        let control=tempfile::Builder::new().prefix("review-cause-control-").tempdir_in("/tmp").unwrap();
+        let control=augmentagent_test_support::canonical_tempdir("review-cause-control-").unwrap();
         let state=control.path().join("workflow.db");
         let mut guard=workflow::WorkflowGuard::acquire_fixture(&state,workflow::Start {
             repo_root:dir.path(),worktree:dir.path(),repository:"owner/repo",source_issue:Some(7),
@@ -1713,7 +1713,7 @@ mod tests {
             let error = candidate_snapshot(dir.path()).await.err().unwrap();
             let why = unavailable_from_error(augmentagent_channel_core::ProviderKind::Codex, error)
                 .why_unavailable.unwrap();
-            let control = tempfile::Builder::new().prefix("main-advance-control-").tempdir_in("/tmp").unwrap();
+            let control = augmentagent_test_support::canonical_tempdir("main-advance-control-").unwrap();
             let state = control.path().join("workflow.db");
             let mut guard = workflow::WorkflowGuard::acquire_fixture(&state, workflow::Start {
                 repo_root: dir.path(), worktree: dir.path(), repository: "owner/repo", source_issue: Some(7),
@@ -1803,7 +1803,7 @@ mod tests {
                 fixture_git(dir.path(), &["commit", "-qm", "candidate advances after observation"]);
             }
             let expected_head = fixture_git(dir.path(), &["rev-parse", "HEAD"]);
-            let control = tempfile::Builder::new().prefix("main-advance-fences-").tempdir_in("/tmp").unwrap();
+            let control = augmentagent_test_support::canonical_tempdir("main-advance-fences-").unwrap();
             let state = control.path().join("workflow.db");
             let mut guard = workflow::WorkflowGuard::acquire_fixture(&state, workflow::Start {
                 repo_root: dir.path(), worktree: dir.path(), repository: "owner/repo", source_issue: Some(7),

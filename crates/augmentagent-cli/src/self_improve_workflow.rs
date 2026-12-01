@@ -3389,13 +3389,24 @@ mod tests {
     pub(super) fn control_dir() -> tempfile::TempDir {
         // Managed Cargo puts TMPDIR inside the writable build cache. Control
         // evidence must live outside every worker write root even in fixtures.
-        let dir = tempfile::Builder::new()
-            .prefix("autoship-control-test-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    /// #2989 AC: control evidence is opened with `SQLITE_OPEN_NOFOLLOW`, so the
+    /// fixture directory must contain no symlink component even where `/tmp`
+    /// itself is one.
+    #[test]
+    fn control_dir_is_canonical() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = control_dir();
+        assert_eq!(dir.path(), std::fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     pub(super) fn repo() -> tempfile::TempDir {
@@ -3902,7 +3913,7 @@ mod tests {
 
     #[test]
     fn interrupted_audit_generation_reopens_without_erasing_failure_or_old_approval() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -3933,7 +3944,7 @@ mod tests {
     async fn cancelled_real_worker_recovers_under_new_lease_and_executes_again() {
         use tokio::io::AsyncBufReadExt;
         assert_eq!(std::env::var("AUGMENTAGENT_RUN_RESOURCES").unwrap(),"1");
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -3978,7 +3989,7 @@ mod tests {
 
     #[test]
     fn abandoned_recovery_sink_does_not_poison_later_lease() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -4004,7 +4015,7 @@ mod tests {
 
     #[test]
     fn audit_generation_recovery_does_not_accept_tampered_history() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -5251,7 +5262,7 @@ mod initial_acceptance_hold_tests {
             assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         }
-        let root=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let root=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         let upstream=root.path().join("upstream");let candidate=root.path().join("candidate");
         std::fs::create_dir(&upstream).unwrap();
         std::fs::write(upstream.join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
@@ -5309,7 +5320,7 @@ mod initial_acceptance_hold_tests {
             ("acceptance_verifier_infrastructure_unavailable","await_verifier_infrastructure_recovery"),
         ] {
             for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-                let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+                let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
                 std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
                 for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                     let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
@@ -5385,7 +5396,7 @@ mod initial_acceptance_hold_tests {
     #[tokio::test]
     async fn all_initial_source_families_keep_precise_hold_without_false_progress() {
         for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-            let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+            let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
             std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
             for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                 let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
