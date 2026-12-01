@@ -134,13 +134,18 @@ pub enum ViewError {
 }
 
 type CacheKey = (String, i64, usize);
+type CacheEntry = (
+    Instant,
+    Result<Vec<ViewMessage>, SourceError>,
+    Option<String>,
+);
 
 /// The service behind `conversation.read`.
 pub struct ConversationViewer {
     store: Arc<Store>,
     sources: ConversationSources,
     timeout: Duration,
-    cache: Mutex<HashMap<CacheKey, (Instant, Result<Vec<ViewMessage>, SourceError>, Option<String>)>>,
+    cache: Mutex<HashMap<CacheKey, CacheEntry>>,
 }
 
 impl ConversationViewer {
@@ -312,7 +317,11 @@ fn trigger_only(action: &ActionConversation) -> Vec<ViewMessage> {
     if action.is_compose() {
         return Vec::new();
     }
-    match action.original_body.as_deref().filter(|b| !b.trim().is_empty()) {
+    match action
+        .original_body
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
         Some(body) => vec![ViewMessage {
             message_id: action.trigger_message_id.clone(),
             sender: action.counterpart.clone(),
@@ -458,7 +467,11 @@ mod tests {
         let (_dir, store, id) = seeded();
         let viewer = ConversationViewer::new(store, ConversationSources::default());
         let view = viewer.read(&id, None, None).await.unwrap();
-        let ids: Vec<_> = view.messages.iter().map(|m| m.message_id.as_str()).collect();
+        let ids: Vec<_> = view
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
         assert_eq!(ids, ["m1", "m2", "m3"]);
         assert!(view.messages[1].from_me);
         assert!(!view.messages[0].from_me);
@@ -473,8 +486,15 @@ mod tests {
     async fn sent_replies_on_the_thread_count_as_the_owners() {
         let (_dir, store, id) = seeded();
         let sent = store
-            .log_action("m1", Some("T"), "peer@x", "subj", Some("hi there"), Some("earlier reply"),
-                augmentagent_store::ActionStatus::Sent)
+            .log_action(
+                "m1",
+                Some("T"),
+                "peer@x",
+                "subj",
+                Some("hi there"),
+                Some("earlier reply"),
+                augmentagent_store::ActionStatus::Sent,
+            )
             .unwrap();
         let viewer = ConversationViewer::new(store, ConversationSources::default());
         let view = viewer.read(&id, None, None).await.unwrap();
@@ -500,7 +520,11 @@ mod tests {
         sources.register("imessage", source.clone());
         let viewer = ConversationViewer::new(store, sources);
         let view = viewer.read(&id, None, None).await.unwrap();
-        let ids: Vec<_> = view.messages.iter().map(|m| m.message_id.as_str()).collect();
+        let ids: Vec<_> = view
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
         assert_eq!(ids, ["live-new", "m1", "m2", "m3"]);
         assert!(view.messages[3].is_trigger);
         assert_eq!(view.source, ViewSource::Mixed);
@@ -539,7 +563,8 @@ mod tests {
                 delay: Duration::from_millis(200),
             }),
         );
-        let viewer = ConversationViewer::new(store, sources).with_timeout(Duration::from_millis(20));
+        let viewer =
+            ConversationViewer::new(store, sources).with_timeout(Duration::from_millis(20));
         let view = viewer.read(&id, None, None).await.unwrap();
         assert!(view.partial);
         assert!(view.reason.unwrap().contains("timed out"));
@@ -552,13 +577,20 @@ mod tests {
         let viewer = ConversationViewer::new(store, ConversationSources::default());
         let page = viewer.read(&id, None, Some(2)).await.unwrap();
         assert_eq!(
-            page.messages.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(),
+            page.messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
             ["m2", "m3"]
         );
         assert!(page.has_more);
         let older = viewer.read(&id, page.next_before, Some(2)).await.unwrap();
         assert_eq!(
-            older.messages.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(),
+            older
+                .messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
             ["m1"]
         );
         assert!(!older.has_more);
@@ -569,15 +601,25 @@ mod tests {
     async fn unknown_action_is_not_found() {
         let (_dir, store, _) = seeded();
         let viewer = ConversationViewer::new(store, ConversationSources::default());
-        assert_eq!(viewer.read("nope", None, None).await, Err(ViewError::NotFound));
+        assert_eq!(
+            viewer.read("nope", None, None).await,
+            Err(ViewError::NotFound)
+        );
     }
 
     #[tokio::test]
     async fn orphan_action_without_a_source_row_reads_its_original_body() {
         let (_dir, store, _) = seeded();
         let id = store
-            .log_action("missing", None, "peer", "s", Some("orphan body"), Some("d"),
-                augmentagent_store::ActionStatus::Pending)
+            .log_action(
+                "missing",
+                None,
+                "peer",
+                "s",
+                Some("orphan body"),
+                Some("d"),
+                augmentagent_store::ActionStatus::Pending,
+            )
             .unwrap();
         let viewer = ConversationViewer::new(store, ConversationSources::default());
         let view = viewer.read(&id, None, None).await.unwrap();
@@ -600,7 +642,15 @@ mod tests {
             })
             .unwrap();
         let id = store
-            .log_action("c1", None, "friend", "new", None, Some("hey!"), augmentagent_store::ActionStatus::Pending)
+            .log_action(
+                "c1",
+                None,
+                "friend",
+                "new",
+                None,
+                Some("hey!"),
+                augmentagent_store::ActionStatus::Pending,
+            )
             .unwrap();
         let viewer = ConversationViewer::new(store, ConversationSources::default());
         let view = viewer.read(&id, None, None).await.unwrap();

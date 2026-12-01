@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use augmentagent_approval_discord::{timeparse, ApprovalActionHandler, ApprovalActionOutcome};
-use augmentagent_channel_core::conversation_view::{ConversationSources, ConversationViewer, ViewError};
+use augmentagent_channel_core::conversation_view::{
+    ConversationSources, ConversationViewer, ViewError,
+};
 use augmentagent_store::web_chat::{WebChatError, WebThread};
 use augmentagent_store::Store;
 use chrono::{DateTime, TimeZone};
@@ -203,7 +205,10 @@ pub async fn read_conversation(
         Err(ViewError::NotFound) => Err(OpError::new("action_not_found", "no such action")),
         Err(ViewError::Store(error)) => {
             tracing::error!(%error, "conversation view store error");
-            Err(OpError::new("internal", "Jarvis could not read the conversation"))
+            Err(OpError::new(
+                "internal",
+                "Jarvis could not read the conversation",
+            ))
         }
     }
 }
@@ -322,7 +327,8 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Skipped => plain("skipped", "Skipped.".into()),
         O::Revised { .. } => plain(
             "revised",
-            "Draft revised: the card shows the new version, still waiting for your approval.".into(),
+            "Draft revised: the card shows the new version, still waiting for your approval."
+                .into(),
         ),
         O::Scheduled { local, .. } => Ok(json!({
             "kind": "scheduled",
@@ -522,11 +528,22 @@ mod tests {
         let blank = json!({"v":1,"op":"conversation.read","action_id":""});
         assert_eq!(code(call(&surface, blank).await), "bad_request");
         let action = store
-            .log_action("m1", Some("T"), "peer", "subj", Some("hi"), Some("hello"),
-                augmentagent_store::ActionStatus::Pending)
+            .log_action(
+                "m1",
+                Some("T"),
+                "peer",
+                "subj",
+                Some("hi"),
+                Some("hello"),
+                augmentagent_store::ActionStatus::Pending,
+            )
             .unwrap();
-        let read = call(&surface, json!({"v":1,"op":"conversation.read","action_id":action,"limit":10})).await;
-        assert_eq!(read["ok"], true);
+        let read = call(
+            &surface,
+            json!({"v":1,"op":"conversation.read","action_id":action,"limit":10}),
+        )
+        .await;
+        assert_eq!(read["ok"], true, "{read}");
         assert_eq!(read["conversation"]["action_id"], action.as_str());
         assert_eq!(read["conversation"]["draft_body"], "hello");
         let extra = json!({"v":1,"op":"thread.create","colour":"red"});
