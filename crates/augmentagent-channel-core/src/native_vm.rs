@@ -533,6 +533,38 @@ const HELPERS: &[(&str, &[u8])] = &[
             ("build-dependency-proxy.py", include_bytes!("../../../scripts/build-dependency-proxy.py")),
     ];
 
+/// The service user's sandbox dir, from its passwd entry: the only place the root
+/// launcher accepts a bundle (gVisor spec D3), resolved the way the launcher does.
+fn sandbox_root()->Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if let Some(root)=std::env::var_os("JARVIS_TEST_SANDBOX_ROOT") {return Ok(root.into());}
+    let mut entry:libc::passwd=unsafe{std::mem::zeroed()};
+    let mut buffer=vec![0 as libc::c_char;16384];
+    let mut found=std::ptr::null_mut();
+    let status=unsafe{libc::getpwuid_r(libc::getuid(),&mut entry,buffer.as_mut_ptr(),buffer.len(),&mut found)};
+    ensure!(status==0 && !found.is_null() && !entry.pw_dir.is_null(),"service user passwd entry unavailable");
+    let home=unsafe{std::ffi::CStr::from_ptr(entry.pw_dir)};
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())).join(".local/state/augmentagent/sandbox"))
+}
+
+/// A v2 (gVisor) runtime config gets a fresh 0700 sandbox dir that the controller
+/// owns, so it can check `sandbox-proof` and delete by `sandbox-id` (D7, v7 B3).
+/// Any other or unreadable config keeps today's QEMU launch, which never reads it.
+fn gvisor_sandbox(runtime_config:&Path)->Result<Option<tempfile::TempDir>> {
+    let Ok(bytes)=std::fs::read(runtime_config) else {return Ok(None)};
+    let Ok(config)=serde_json::from_slice::<serde_json::Value>(&bytes) else {return Ok(None)};
+    if config.get("version").and_then(serde_json::Value::as_u64)!=Some(2) {return Ok(None);}
+    let root=sandbox_root()?;
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true),0o700).create(&root)?;
+    let metadata=root.symlink_metadata()?;
+    ensure!(metadata.is_dir() && metadata.uid()==unsafe{libc::getuid()} && metadata.mode() & 0o077==0,
+        "sandbox directory is not private");
+    let directory=tempfile::Builder::new().prefix("native-").tempdir_in(&root)?;
+    std::fs::set_permissions(directory.path(),std::fs::Permissions::from_mode(0o700))?;
+    Ok(Some(directory))
+}
+
 pub(crate) struct Launch {
     command: Command,
     resource_policy: serde_json::Value,
@@ -541,6 +573,9 @@ pub(crate) struct Launch {
     aliases: PathBuf,
     session: PathBuf,
     ephemeral: bool,
+    /// gVisor only: the wrapper's private dir and the supervisor's verdict on it.
+    sandbox: Option<tempfile::TempDir>,
+    sandbox_clean: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     _directory: tempfile::TempDir,
 }
 impl Launch {
@@ -653,17 +688,20 @@ impl Launch {
         let mcp_argv = bridge.map(|bridge| vec!["/usr/bin/python3".to_string(), "-I".into(),
             bridge.native_cwd.parent().expect("bridge launch directory").join("tool-bridge.py").to_string_lossy().into_owned(),
             bridge.policy_path.to_string_lossy().into_owned()]);
-        let spec = serde_json::json!({"version":1,"runtime_config":policy.runtime_config,"guest_runtime":policy.guest_runtime,"memory_mb":policy.memory_mb,
+        let mut spec = serde_json::json!({"version":1,"runtime_config":policy.runtime_config,"guest_runtime":policy.guest_runtime,"memory_mb":policy.memory_mb,
             "provider":provider,"refresh_auth":profile.refresh_auth,"credential_directory":root.join("credentials"),"session_directory":session,"resume":resume,"executable":executable,"argv":arguments,
             "environment":environment,"auth_file":profile.auth_file,"auth_relative":profile.auth_relative,
             "gateway":profile.gateway,"mcp_argv":mcp_argv,"assets":assets});
+        let sandbox=gvisor_sandbox(&policy.runtime_config)?;
+        if let Some(sandbox)=&sandbox {spec["sandbox_directory"]=serde_json::json!(sandbox.path());}
         let spec_path = directory.path().join("launch.json");
         write(&spec_path,&serde_json::to_vec(&spec)?)?;
         let mut command = Command::new("/usr/bin/python3");
         command.arg("-I").arg(directory.path().join("native-provider-vm.py")).arg(spec_path).env_clear()
             .env("PATH","/usr/bin:/bin");
         let fresh_runtime=if resume {None}else{Some(FreshUnreleasedRuntime::capture(&session,&aliases)?)};
-        let result = Self { command, resource_policy, spawn_attempted:false,fresh_runtime,aliases,session, ephemeral:native.is_none(), _directory:directory };
+        let result = Self { command, resource_policy, spawn_attempted:false,fresh_runtime,aliases,session, ephemeral:native.is_none(),
+            sandbox, sandbox_clean:None, _directory:directory };
         if let Some(crate::native_session::Launch::Create { requested_id:Some(id) }) = native { result.observe_session(id)?; }
         if let Some(session)=unpublished_session {let _=session.keep();}
         Ok(result)
@@ -674,8 +712,17 @@ impl Launch {
         -> std::io::Result<(tokio::process::Child,crate::process_tree::ProcessGroup)> {
         if self.spawn_attempted {return Err(std::io::Error::other("prepared native launch already used"));}
         self.spawn_attempted=true;
-        match crate::process_tree::spawn_admitted_vm(&self.command,clean,journal,&self.resource_policy) {
-            Ok((child,group))=>Ok((child,group.with_fresh_native_session(self.fresh_runtime.take()))),
+        match crate::process_tree::spawn_admitted_vm(&self.command,clean.clone(),journal,&self.resource_policy) {
+            Ok((child,group))=>{
+                let mut group=group.with_fresh_native_session(self.fresh_runtime.take());
+                if let Some(sandbox)=&self.sandbox {
+                    // NVM can't see SUP's receipt, so the controller checks the
+                    // wrapper's proof next to it (D7): no proof, no verified cleanup.
+                    group=group.with_gvisor_sandbox(crate::process_tree::GvisorSandbox::new(sandbox.path().to_path_buf()));
+                    self.sandbox_clean=Some(clean);
+                }
+                Ok((child,group))
+            },
             Err(error)=>{
                 // spawn_admitted_vm returns Err only before a supervisor is
                 // created. No command handle can escape this private launch.
@@ -755,7 +802,18 @@ impl FreshUnreleasedRuntime {
     }
 }
 
-impl Drop for Launch { fn drop(&mut self) { if self.ephemeral {retire(&self.session);} } }
+impl Drop for Launch {
+    fn drop(&mut self) {
+        if self.ephemeral {retire(&self.session);}
+        // The supervisor group sets `clean` only once SUP's receipt and the
+        // sandbox proof both hold. Anything else keeps the sandbox dir (its bundle
+        // and sandbox-id) for retention rather than discarding unproven state.
+        if let Some(sandbox)=self.sandbox.take() {
+            let proven=self.sandbox_clean.as_ref().is_some_and(|clean|clean.load(std::sync::atomic::Ordering::SeqCst));
+            if !proven {let _=sandbox.keep();}
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -987,6 +1045,65 @@ mod tests {
                     std::fs::remove_dir_all(receipt.parent().unwrap()).unwrap();
                 }
             }
+        }
+    }
+    /// gVisor D7 for native sessions: a v2 launch hands NVM a controller-owned sandbox
+    /// dir, and the supervisor group only verifies cleanup when the wrapper's exact
+    /// `sandbox-proof` is there. Without it the run is `cleanup_unverified` and the
+    /// sandbox state is retained; with it the dir is released.
+    #[tokio::test]
+    async fn missing_sandbox_proof_maps_to_cleanup_unverified() {
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        const CHILD:&str="JARVIS_TEST_NATIVE_GVISOR_PROOF";
+        let Some(root)=std::env::var_os(CHILD) else {
+            let root=tempfile::tempdir().unwrap();
+            let output=std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","native_vm::tests::missing_sandbox_proof_maps_to_cleanup_unverified","--nocapture"])
+                .env_clear().env("PATH","/usr/bin:/bin").env(CHILD,root.path()).env("AUGMENTAGENT_RUN_RESOURCES","1").output().unwrap();
+            let stdout=String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(),"{stdout} {}",String::from_utf8_lossy(&output.stderr));
+            assert!(stdout.contains("test result: ok. 1 passed; 0 failed;"),"child regression did not execute: {stdout}");return;
+        };
+        let root=PathBuf::from(root).canonicalize().unwrap();std::fs::set_permissions(&root,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state=root.join("state");
+        for path in [&state,&root.join("logs"),&root.join("anchors")] {std::fs::create_dir(path).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let sandboxes=root.join("sandbox");
+        std::env::set_var("JARVIS_TEST_SANDBOX_ROOT",&sandboxes);
+        let gvisor=root.join("runtime-v2.json");write(&gvisor,br#"{"version":2,"memory_mb":512}"#).unwrap();
+        let logger=Arc::new(crate::tool_audit::AuditLogger::protected(root.join("logs").join("codex.jsonl"),root.join("anchors").join("codex.json"),&[]).unwrap());
+        logger.set_native_runtime_owner(RuntimeOwner{workflow_id:"gvisor-proof-test".into(),lease_generation:1}).unwrap();
+        let mut opts=crate::reasoner::ReasonerOpts::pinned(crate::providers::ModelTier::Fast,"");opts.audit_logger=Some(logger.clone());
+        for (runtime_config,proof) in [(gvisor.clone(),None),(gvisor.clone(),Some(b"sandbox-deleted\n".as_slice())),
+                                       (gvisor.clone(),Some(b"sandbox-deleted".as_slice())),(root.join("absent-v1.json"),None)] {
+            let policy=root.join("policy.json");let _=std::fs::remove_file(&policy);
+            write(&policy,&serde_json::to_vec(&serde_json::json!({"version":1,"runtime_config":runtime_config,"guest_runtime":"/unavailable/guest","state_root":state,"memory_mb":512,"max_state_bytes":34359738368u64,"max_sessions":32,"providers":{"codex":{"gateway":{},"auth_file":null,"auth_relative":".codex/auth.json"}}})).unwrap()).unwrap();
+            std::env::set_var("AUGMENTAGENT_NATIVE_VM_POLICY",&policy);
+            let mut vm=Launch::prepare("codex",&opts,&Command::new("/usr/bin/true"),None,Some(&crate::native_session::Launch::Create{requested_id:None})).unwrap();
+            let spec:serde_json::Value=serde_json::from_slice(&private(&vm._directory.path().join("launch.json")).unwrap()).unwrap();
+            if runtime_config!=gvisor {
+                assert!(vm.sandbox.is_none() && spec.get("sandbox_directory").is_none(),"a v1 launch was given a gVisor sandbox");
+                continue;
+            }
+            let directory=vm.sandbox.as_ref().expect("v2 launch has a sandbox dir").path().to_path_buf();
+            assert_eq!(directory.parent(),Some(sandboxes.as_path()));
+            assert_eq!(directory.metadata().unwrap().mode() & 0o777,0o700);
+            assert_eq!(sandboxes.metadata().unwrap().mode() & 0o777,0o700);
+            assert_eq!(spec["sandbox_directory"],serde_json::json!(directory));
+            // Deterministic refusal in the packaged resource helper: SUP's receipt
+            // completes, so only the sandbox proof decides the cleanup verdict.
+            vm.resource_policy=serde_json::json!({"memory_bytes":0,"pids":64,"cpu_percent":100});
+            let clean=Arc::new(AtomicBool::new(true));
+            let (mut child,group)=vm.spawn_admitted(clean.clone(),None).unwrap();
+            assert!(group.admit_model("codex",Some(&logger)).await.is_err());
+            if let Some(bytes)=proof {
+                let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(directory.join("sandbox-proof")).unwrap();
+                file.write_all(bytes).unwrap();
+            }
+            drop(group);child.wait().await.unwrap();drop(vm);
+            let proven=proof==Some(b"sandbox-deleted\n".as_slice());
+            assert_eq!(clean.load(Ordering::SeqCst),proven,"proof {proof:?}: cleanup verdict wrong");
+            assert_eq!(directory.exists(),!proven,"proof {proof:?}: sandbox dir disposition wrong");
+            if !proven {std::fs::remove_dir_all(&directory).unwrap();}
         }
     }
     /// A full retained-state reservation must be distinguishable from RAM or
