@@ -58,6 +58,13 @@ impl TrustedView {
     }
 }
 
+/// Platforms the classifier covers (iMessage, Gmail). Other platforms are
+/// not gated on triage, draft or wiki paths (spec N3); agent reads treat
+/// them as `unknown`.
+pub fn classified(platform: &str) -> bool {
+    matches!(platform, "imessage" | "gmail")
+}
+
 /// The stored level, or `unknown` when there is no verdict.
 pub fn level_of(store: &Store, platform: &str, message_id: &str) -> Level {
     store

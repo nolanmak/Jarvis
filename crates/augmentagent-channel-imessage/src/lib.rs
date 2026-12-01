@@ -25,7 +25,7 @@ pub use config::{
 };
 pub use page::bump_updated;
 pub use sync::{
-    batched_delta_email, poll_once, ImessageReport, ImessageSyncer, PollDelta, PollStats,
+    batched_delta_email, gated_delta, poll_once, ImessageReport, ImessageSyncer, PollDelta, PollStats,
     WIKI_DIR_ENV,
 };
 pub use target::{

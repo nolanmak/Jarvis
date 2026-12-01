@@ -54,6 +54,11 @@ CREATE TABLE IF NOT EXISTS trust_override_log (
     new_level    TEXT,
     at_ms        INTEGER NOT NULL,
     actor        TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trust_conversation_facts (
+    platform     TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    PRIMARY KEY (platform, conversation));
 CREATE TABLE IF NOT EXISTS trusted_handles (
     handle        TEXT PRIMARY KEY,
     slug          TEXT NOT NULL,
@@ -375,6 +380,31 @@ impl Store {
             }
             tx.commit()?;
             Ok(added)
+        })
+        .map_err(Into::into)
+    }
+
+    /// Record a conversation's trust facts; true when they changed since the
+    /// last call (D4: re-classify that conversation). The first sighting is
+    /// not a change.
+    pub fn swap_conversation_facts(&self, platform: &str, conversation: &str, fingerprint: &str) -> StoreResult<bool> {
+        self.with_conn(|c| {
+            let old: Option<String> = c
+                .query_row(
+                    "SELECT fingerprint FROM trust_conversation_facts WHERE platform = ?1 AND conversation = ?2",
+                    params![platform, conversation],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if old.as_deref() == Some(fingerprint) {
+                return Ok(false);
+            }
+            c.execute(
+                "INSERT INTO trust_conversation_facts(platform, conversation, fingerprint) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(platform, conversation) DO UPDATE SET fingerprint = excluded.fingerprint",
+                params![platform, conversation, fingerprint],
+            )?;
+            Ok(old.is_some())
         })
         .map_err(Into::into)
     }

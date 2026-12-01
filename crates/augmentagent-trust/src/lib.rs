@@ -7,4 +7,4 @@ pub mod record;
 pub mod urls;
 
 pub use classify::{classify, Level, Signals, Verdict, CLASSIFIER_VERSION};
-pub use gate::{low_trust_link, view, Purpose, TrustedView};
+pub use gate::{classified, low_trust_link, view, Purpose, TrustedView};

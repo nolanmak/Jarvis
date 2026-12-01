@@ -409,6 +409,25 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
                 continue;
             }
         };
+        // Inbound trust (D1/D4): classify every new entry; when the exported
+        // contacts or Apple filter flag changed, re-classify the whole
+        // conversation, since those facts apply to all of its messages.
+        let facts = augmentagent_trust::record::ConversationFacts {
+            contacts: conv.contacts.clone(),
+            is_filtered: conv.is_filtered,
+        };
+        let fingerprint = format!("{:?}|{:?}", {
+            let mut c = conv.contacts.clone();
+            c.sort();
+            c
+        }, conv.is_filtered);
+        let refresh_all = store
+            .swap_conversation_facts("imessage", &conv.identifier, &fingerprint)
+            .unwrap_or(false);
+        let classify_from = if refresh_all { 0 } else { seen };
+        for (idx, entry) in entries.iter().enumerate().skip(classify_from) {
+            classify_entry(store, &conv, idx, entry, &facts);
+        }
         if entries.len() <= seen {
             continue;
         }
@@ -441,6 +460,9 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
             {
                 for handle in &conv.participants {
                     store.record_owner_sent("imessage", handle, ts_ms)?;
+                    if let Err(e) = augmentagent_trust::record::on_owner_replied(store, "imessage", handle) {
+                        warn!(error = %e, "trust: owner-replied upgrade failed");
+                    }
                 }
             }
             prior_inbound |= entry.sender != "me";
@@ -455,6 +477,53 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
         });
     }
     Ok((stats, deltas))
+}
+
+/// Classify one bundle entry and store the verdict. Failures are logged:
+/// a message with no verdict is read as `unknown` by the gate.
+fn classify_entry(
+    store: &Store,
+    conv: &Conversation,
+    idx: usize,
+    entry: &crate::bundle::MessageEntry,
+    facts: &augmentagent_trust::record::ConversationFacts,
+) {
+    let email = synthetic_imessage_email(conv, idx, entry);
+    let result = augmentagent_trust::record::imessage_signals(store, &email, facts)
+        .and_then(|signals| augmentagent_trust::record::record(store, "imessage", &email.message_id, &signals));
+    if let Err(e) = result {
+        warn!(error = %e, "trust: classifying an iMessage entry failed");
+    }
+}
+
+/// D14 — a capture delta with each entry gated for the wiki by its own
+/// verdict: junk/scam entries dropped, `unknown` entries without links.
+/// `None` when nothing is left to capture.
+pub fn gated_delta(store: &Store, delta: &PollDelta) -> Option<PollDelta> {
+    let new_entries: Vec<_> = delta
+        .new_entries
+        .iter()
+        .filter_map(|(idx, entry)| {
+            let id = synthetic_imessage_email(&delta.conversation, *idx, entry).message_id;
+            let view = augmentagent_trust::view(
+                store,
+                "imessage",
+                &id,
+                &entry.body,
+                augmentagent_trust::Purpose::WikiWrite,
+                None,
+            );
+            let body = view.text()?.to_string();
+            let mut entry = entry.clone();
+            entry.body = body;
+            Some((*idx, entry))
+        })
+        .collect();
+    (!new_entries.is_empty()).then(|| PollDelta {
+        conversation: delta.conversation.clone(),
+        new_entries,
+        first_run: delta.first_run,
+    })
 }
 
 /// One synthetic `Email` for a whole conversation delta — the wiki ingest
@@ -946,6 +1015,24 @@ mod tests {
         // A second poll re-reads nothing new and counts nothing twice.
         poll_once(&bundle, &store).unwrap();
         assert_eq!(sent("+14155550999").map(|r| r.count), Some(1));
+    }
+
+    /// Inbound trust D1/D4 — import classifies every entry; a change in the
+    /// exported Apple flag re-classifies the whole conversation.
+    #[test]
+    fn poll_classifies_entries_and_reclassifies_on_a_flag_change() {
+        let (dir, _layout, store) = fresh_env();
+        let bundle = fixture_bundle(dir.path(), &[("+14155550123", "John_Smith", "John Smith", DM_MD)]);
+        poll_once(&bundle, &store).unwrap();
+        let level = |i: usize| store.message_trust("imessage", &format!("imessage:+14155550123:{i}")).unwrap().unwrap().level;
+        assert_eq!(level(0), "trusted", "the owner's own entry");
+        assert_eq!(level(1), "unknown", "not in contacts, never replied to");
+        let index_path = dir.path().join("conversations/index.json");
+        let mut index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        index["+14155550123"]["is_filtered"] = serde_json::json!(2);
+        std::fs::write(&index_path, index.to_string()).unwrap();
+        poll_once(&bundle, &store).unwrap();
+        assert_eq!(level(1), "junk", "no new entries, but the conversation was re-classified");
     }
 
     #[test]

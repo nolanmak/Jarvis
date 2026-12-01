@@ -222,6 +222,29 @@ fn load_seed_at(
             seed.messages.remove(0);
         }
     }
+    // Inbound trust (D6/D7): conversation history reaches the drafter
+    // through the gate too — junk/scam messages are left out, an unknown
+    // sender's links are defanged.
+    let before = seed.messages.len();
+    seed.messages.retain_mut(|m| {
+        if !augmentagent_trust::classified(&m.platform) {
+            return true;
+        }
+        match augmentagent_trust::view(store, &m.platform, &m.message_id, &m.body, augmentagent_trust::Purpose::Draft, None) {
+            augmentagent_trust::TrustedView::Withheld => false,
+            augmentagent_trust::TrustedView::Altered(text) => {
+                m.body = text;
+                true
+            }
+            augmentagent_trust::TrustedView::Full(_) => true,
+        }
+    });
+    if seed.messages.len() < before {
+        seed.gaps.push(format!(
+            "{} message(s) withheld: sender classified as junk or scam",
+            before - seed.messages.len()
+        ));
+    }
     // Allocate newest-first so a long old message cannot evict the trigger.
     let mut remaining = MESSAGE_CHAR_BUDGET;
     for message in seed.messages.iter_mut().rev() {

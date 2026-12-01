@@ -13,6 +13,7 @@ test-isolation = []
 
 [dependencies]
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-messages = { path = "../augmentagent-messages" }
 augmentagent-phone = { path = "../augmentagent-phone" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }

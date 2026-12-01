@@ -18725,12 +18725,14 @@ async fn imessage_poll_loop(
         for delta in deltas
             .iter()
             .filter(|d| !d.first_run && !augmentagent_channel_imessage::only_own_sends(&store, d))
+            // Inbound trust D14: each entry gated for the wiki by its own verdict.
+            .filter_map(|d| augmentagent_channel_imessage::gated_delta(&store, d))
         {
             augmentagent_channel_core::ingest::spawn_ingest(
                 Arc::clone(&reasoner),
                 root.clone(),
                 schema.clone(),
-                augmentagent_channel_imessage::batched_delta_email(delta),
+                augmentagent_channel_imessage::batched_delta_email(&delta),
                 augmentagent_channel_core::decision::DecisionKind::Capture,
                 Some("imessage history sync".to_string()),
                 None,

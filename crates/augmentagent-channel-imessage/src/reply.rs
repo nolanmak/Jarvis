@@ -405,6 +405,27 @@ impl CardDrafter<'_> {
 
     /// `supersede_reason` names the platform in the older card's status.
     pub async fn draft(&self, email: Email, group: bool, supersede_reason: &str) -> anyhow::Result<Handled> {
+        // Inbound trust (D6): junk and scam never reach triage; an unknown
+        // sender's links are defanged and their images are not shown.
+        let mut email = email;
+        if augmentagent_trust::classified(&email.platform) { match augmentagent_trust::view(
+            self.store,
+            &email.platform,
+            &email.message_id,
+            &email.body,
+            augmentagent_trust::Purpose::Triage,
+            None,
+        ) {
+            augmentagent_trust::TrustedView::Withheld => {
+                info!(message_id = %email.message_id, "[skip:trust] quarantined sender, no card");
+                return Ok(Handled::Skipped);
+            }
+            augmentagent_trust::TrustedView::Altered(text) => {
+                email.body = text;
+                email.attachments.retain(|line| crate::draft_images::image_refs_in(line).is_none());
+            }
+            augmentagent_trust::TrustedView::Full(_) => {}
+        } }
         let mut baseline = if augmentagent_channel_core::draft_workflow::enabled_for(&email.platform) {
             augmentagent_channel_core::draft_context::load_seed(
                 self.store, &email, self.config.wiki_root.as_deref(),
@@ -676,6 +697,38 @@ mod tests {
                 rows.collect()
             })
             .unwrap()
+    }
+
+    /// Inbound trust D6 — a quarantined sender never reaches triage.
+    #[tokio::test]
+    async fn a_quarantined_sender_gets_no_card_and_no_model_call() {
+        let f = fx();
+        f.store.allow_imessage_inbound(PHONE).unwrap();
+        let d = one_to_one(&[(PHONE, "claim your prize")]);
+        ingest(&f.store, &d);
+        let (idx, e) = &d.new_entries[0];
+        let id = synthetic_imessage_email(&d.conversation, *idx, e).message_id;
+        f.store.upsert_message_trust("imessage", &id, "phone:x", "junk", &["apple_junk".into()], 1, 1).unwrap();
+        let r = Scripted::new(&[REPLY, "sure"]);
+        let stats = replier(&f, r.clone()).handle_deltas(&[d]).await;
+        assert_eq!(stats.cards, 0);
+        assert!(r.prompts().is_empty(), "no model call for a junk sender");
+    }
+
+    /// Inbound trust D6 — an unclassified (unknown) sender's links reach the
+    /// models defanged.
+    #[tokio::test]
+    async fn an_unknown_senders_links_are_defanged_for_the_models() {
+        let f = fx();
+        f.store.allow_imessage_inbound(PHONE).unwrap();
+        let d = one_to_one(&[(PHONE, "is this you? https://evil.example.com/x")]);
+        ingest(&f.store, &d);
+        let r = Scripted::new(&[REPLY, "who is this?"]);
+        replier(&f, r.clone()).handle_deltas(&[d]).await;
+        let prompts = r.prompts();
+        assert!(!prompts.is_empty());
+        assert!(prompts.iter().all(|p| !p.contains("https://evil.example.com")), "{prompts:?}");
+        assert!(prompts[0].contains("hxxps://evil[.]example[.]com/x"), "{}", prompts[0]);
     }
 
     #[tokio::test]

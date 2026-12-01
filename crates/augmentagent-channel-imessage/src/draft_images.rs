@@ -35,6 +35,12 @@ pub fn image_refs(email: &Email) -> Vec<ImageRef> {
         .collect()
 }
 
+/// The image a single attachment line points at, if any (used to drop
+/// images from an `unknown` sender's card, inbound trust D6).
+pub fn image_refs_in(line: &str) -> Option<ImageRef> {
+    parse(line)
+}
+
 fn parse(line: &str) -> Option<ImageRef> {
     let inner = line.trim().strip_prefix("[attachment: ")?.strip_suffix(']')?;
     let (mime, rest) = inner.split_once(' ')?;
