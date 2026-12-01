@@ -231,6 +231,9 @@ pub struct ComputeService {
     config: ServiceConfig,
     inputs: BTreeMap<String, String>,
     backend: Option<Backend>,
+    // A denied task has no helper to hold its terminal state, so the host
+    // records the close here and refuses later calls exactly as a helper does.
+    closed: AtomicBool,
     cancelled: AtomicBool,
     cleanup_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
@@ -343,6 +346,7 @@ impl ComputeService {
                 config,
                 inputs: BTreeMap::new(),
                 backend: None,
+                closed: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
                 cleanup_deadline: std::sync::Mutex::new(None),
             }));
@@ -508,6 +512,7 @@ impl ComputeService {
                 }),
                 owner,
             }),
+            closed: AtomicBool::new(false),
             cancelled,
             cleanup_deadline: std::sync::Mutex::new(None),
         }))
@@ -550,6 +555,9 @@ impl ComputeService {
                 }
             })?;
         let Some(backend) = &self.backend else {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RequestError::Cancelled.into());
+            }
             return Ok(disabled_result());
         };
         // The helper stops user work at the shared deadline. Keep the response
@@ -618,6 +626,7 @@ impl ComputeService {
         let Some(backend) = &self.backend else {
             // A denied task started no helper, no VM and no scratch, so this
             // receipt is verified by construction and repeatable.
+            self.closed.store(true, Ordering::SeqCst);
             return Ok(json!({"closed":true, "cleanupVerified":true,
                 "cancelled":self.cancelled.load(Ordering::SeqCst), "records":[]}));
         };
@@ -768,5 +777,29 @@ mod platform_tests {
         assert!(service.execute(json!({})).await.is_err());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0,
             "denied startup created runtime files");
+    }
+
+    #[tokio::test]
+    async fn closed_denial_refuses_later_calls_like_a_helper_backed_task() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            policy: ComputePolicy { enabled: false, call_timeout: Duration::from_secs(600),
+                task_timeout: Duration::from_secs(1800) },
+            runtime: root.path().join("missing-runtime"),
+            scratch_root: root.path().join("must-not-create-scratch"),
+            artifact_root: root.path().join("must-not-create-artifacts"),
+            pip_runtime: None,
+            input_files: BTreeMap::new(),
+            scratch_limits: None,
+        };
+        let service = ComputeService::start_on_platform(config, std::future::pending(), false)
+            .await.unwrap();
+        let request = json!({"runtime":"python","dependencies":[],"code":"print(1)"});
+        assert_eq!(service.execute(request.clone()).await.unwrap()["error"]["code"],
+            "compute_disabled");
+        assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
+        let error = service.execute(request).await.err().expect("a closed task takes no calls");
+        assert!(matches!(error.downcast_ref(), Some(RequestError::Cancelled)), "{error}");
+        assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
     }
 }
