@@ -15,6 +15,8 @@ ROLE_READER=Path(__file__).resolve().parent/'lib/autopr-host-role.sh'
 
 def host_role():
     """#3037 — this host's role from the shared shell reader, or None when invalid."""
+    # Absent library (partial fixtures, older checkouts): combined, as before.
+    if not ROLE_READER.exists():return 'combined'
     try:
         result=subprocess.run(['bash','-c','. "$1" && autopr_host_role','autopr-host-role',str(ROLE_READER)],
                               capture_output=True,text=True,timeout=15)

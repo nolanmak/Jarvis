@@ -9,9 +9,13 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export REPO_ROOT
 # #3037 — the host role decides whether this host runs the worker at all.
 # Absent means combined (today's behaviour); an invalid file changes nothing.
-# shellcheck source=lib/autopr-host-role.sh
-. "$REPO_ROOT/scripts/lib/autopr-host-role.sh"
-if ! AUTOPR_HOST_ROLE="$(autopr_host_role)"; then
+# Absent library (partial fixtures, older checkouts): combined, as before.
+AUTOPR_HOST_ROLE=combined
+if [ -f "$REPO_ROOT/scripts/lib/autopr-host-role.sh" ]; then
+  # shellcheck source=lib/autopr-host-role.sh
+  . "$REPO_ROOT/scripts/lib/autopr-host-role.sh"
+fi
+if declare -F autopr_host_role >/dev/null && ! AUTOPR_HOST_ROLE="$(autopr_host_role)"; then
   echo "autopr-host-role-invalid: $(autopr_host_role_file) must hold combined, daemon-only or worker-only; no unit changed" >&2
   exit 1
 fi

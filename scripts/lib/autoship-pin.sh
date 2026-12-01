@@ -24,8 +24,13 @@
 # role (#3037, lib/autopr-host-role.sh) builds no pinned worker at all, and an
 # invalid role refuses pinning whatever the override says.
 
-# shellcheck source=autopr-host-role.sh
-. "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh"
+# Absent library (partial fixtures, older checkouts): combined, as before.
+if [ -f "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh" ]; then
+  # shellcheck source=autopr-host-role.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh"
+else
+  autopr_host_role() { printf 'combined\n'; }
+fi
 
 autoship_pin_file() { printf '%s/augmentagent/autoship-pin\n' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
 autoship_pin_stamp() { printf '%s/augmentagent/autoship-pinned-built\n' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
