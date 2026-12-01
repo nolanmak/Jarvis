@@ -23,12 +23,16 @@ PROXY_SPEC = importlib.util.spec_from_file_location('jarvis_dependency_proxy',
     Path(__file__).with_name('build-dependency-proxy.py'))
 dependency_proxy = importlib.util.module_from_spec(PROXY_SPEC)
 PROXY_SPEC.loader.exec_module(dependency_proxy)
+SANDBOX_SPEC = importlib.util.spec_from_file_location('jarvis_sandbox_backend',
+    Path(__file__).with_name('sandbox_backend.py'))
+sandbox = importlib.util.module_from_spec(SANDBOX_SPEC)
+SANDBOX_SPEC.loader.exec_module(sandbox)
 
 MAX_OUTPUT = 8 * 1024 * 1024
 
 
-class Unavailable(ValueError):
-    pass
+# One failure type across BVM and the launch module it boots guests through.
+Unavailable = sandbox.Unavailable
 
 
 class CommandTimedOut(Unavailable):
@@ -256,25 +260,8 @@ with path.open('w') as receipt:
 BUILD_CACHE_MOUNT = '/build-cache'
 
 
-def qemu_command(config, image, shares, build_cache):
-    """The qemu argv for one build VM."""
-    command = [config['qemu'], '-no-user-config', '-nodefaults', '-machine', 'pc,accel=kvm',
-        '-cpu', 'host', '-m', str(config['memory_mb']), '-smp', '2', '-nographic', '-serial', 'stdio',
-        '-monitor', 'none', '-nic', 'none', '-no-reboot', '-L', config['data_dir'], '-bios', config['firmware'],
-        '-kernel', config['kernel'], '-initrd', str(image), '-append', 'rdinit=/init console=ttyS0 panic=-1 loglevel=3',
-        '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
-    if build_cache is not None:
-        escaped = str(build_cache).replace(',', ',,')
-        # werror/rerror=report: a host ENOSPC or I/O error fails the guest's
-        # write. QEMU's default (werror=enospc) pauses the VM, and with no
-        # monitor nothing resumes it, so the build would hang to its deadline.
-        command.extend(['-drive', f'if=none,id=buildcache,format=raw,discard=unmap,werror=report,rerror=report,file={escaped}',
-            '-device', 'virtio-blk-pci,drive=buildcache'])
-    for tag, path, readonly in shares:
-        escaped = str(path).replace(',', ',,')
-        command.extend(['-fsdev', f'local,id={tag},path={escaped},security_model=none,readonly={"on" if readonly else "off"}',
-            '-device', f'virtio-9p-pci,fsdev={tag},mount_tag={tag}'])
-    return command
+# The launch module owns the guest argv (spec D1); kept here for existing callers.
+qemu_command = sandbox.qemu_command
 
 
 def validate_snapshot_links(workspace):
@@ -462,9 +449,7 @@ poweroff -f
             ('job.json', stat.S_IFREG | 0o400, json.dumps({'argv': argv, 'environment': environment,
                 'uid': os.getuid(), 'gid': os.getgid(), 'build_cache': build_cache is not None,'ci_context':ci_context is not None,
                 'ort_cache':'ort_cache' in config}).encode(), 0, 0)])
-        image = private / 'initrd.gz'; image.write_bytes(initrd(entries))
-        command = qemu_command(config, image, shares, build_cache)
-        host_environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir']}
+        host_environment = {'PATH': os.defpath}
         supervisor = Path(__file__).with_name('provider-supervisor.py')
         cleanup = private / 'cleanup-complete' if cleanup_receipt is None else cleanup_receipt
         broker = dependency_proxy.Broker(control)
@@ -473,9 +458,12 @@ poweroff -f
             host_environment["JARVIS_STORAGE_LEASE_FD"] = str(storage_lease.fd)
             host_environment["JARVIS_STORAGE_LEASE_FDS"] = ','.join(str(fd) for fd in getattr(storage_lease,'fds',[storage_lease.fd]))
         with tempfile.TemporaryFile(dir=private) as log:
-            process = subprocess.Popen([sys.executable, '-I', str(supervisor), str(cleanup), *command],
-                env=host_environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                pass_fds=() if storage_lease is None else tuple(getattr(storage_lease,'fds',[storage_lease.fd])))
+            launch = sandbox.prepare(sandbox.Spec(runtime=config, mode='build', entries=entries, mounts=shares,
+                memory_mb=config['memory_mb'], private_dir=private, archive=initrd, qemu_argv=qemu_command, build_cache=build_cache,
+                prefix=[sys.executable, '-I', str(supervisor), str(cleanup)], environment=host_environment,
+                stdio={'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': log, 'start_new_session': True,
+                       'pass_fds': () if storage_lease is None else tuple(getattr(storage_lease,'fds',[storage_lease.fd]))}))
+            process = sandbox.start(launch)
             try:
                 deadline = None if timeout is None else time.monotonic() + min(max(timeout, 1), 900)
                 while True:
