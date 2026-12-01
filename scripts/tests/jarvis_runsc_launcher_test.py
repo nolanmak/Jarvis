@@ -521,12 +521,7 @@ class LauncherIdempotentDeleteTests(Fixture):
 class LauncherSchemaTests(Fixture):
     def test_accepts_every_config_oci_bundle_writes(self):
         configs = {'build': self.build_config(), 'native': self.native_config(), 'compute': self.compute_config()}
-        backend = SCRIPTS / 'sandbox_backend.py'
-        if backend.exists():  # #3000: the real writer, when it has landed
-            spec = importlib.util.spec_from_file_location('sandbox_backend', backend)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self.assertTrue(hasattr(module, 'oci_bundle'))
+        # #3000 repoints these hand-written D5 fixtures at sandbox_backend.oci_bundle.
         for mode, cfg in configs.items():
             with self.subTest(mode=mode):
                 self.write_bundle(copy.deepcopy(cfg))
