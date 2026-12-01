@@ -20,7 +20,17 @@
 #
 # Callers provide log(); the updater also provides run_update_build,
 # DAEMON_BINARY and REPO_ROOT. Pinning is on by default on Linux (the deploy
-# host); AUGMENTAGENT_AUTOSHIP_PIN=on|off overrides that.
+# host); AUGMENTAGENT_AUTOSHIP_PIN=on|off overrides that. A daemon-only host
+# role (#3037, lib/autopr-host-role.sh) builds no pinned worker at all, and an
+# invalid role refuses pinning whatever the override says.
+
+# Absent library (partial fixtures, older checkouts): combined, as before.
+if [ -f "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh" ]; then
+  # shellcheck source=autopr-host-role.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh"
+else
+  autopr_host_role() { printf 'combined\n'; }
+fi
 
 autoship_pin_file() { printf '%s/augmentagent/autoship-pin\n' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
 autoship_pin_stamp() { printf '%s/augmentagent/autoship-pinned-built\n' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
@@ -36,6 +46,12 @@ autoship_pin_root() {
 autoship_pin_binary() { printf '%s/bin/augmentagent\n' "$(autoship_pin_root)"; }
 
 autoship_pin_enabled() {
+  local role
+  if ! role=$(autopr_host_role); then
+    echo "autopr-host-role-invalid: $(autopr_host_role_file); no pinned worker build" >&2
+    return 1
+  fi
+  [ "$role" != daemon-only ] || return 1
   case "${AUGMENTAGENT_AUTOSHIP_PIN:-}" in
     on) return 0 ;;
     off) return 1 ;;
