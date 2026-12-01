@@ -206,7 +206,8 @@ async fn live_native_operator_routed_transport() -> Result<()> {
         PathBuf::from(std::env::var_os("XDG_STATE_HOME").context("isolated state required")?)
             .canonicalize()?;
     anyhow::ensure!(
-        state.starts_with("/tmp") && workflow::path().starts_with(&state),
+        state.starts_with(Path::new("/tmp").canonicalize()?)
+            && workflow::path().starts_with(&state),
         "probe workflow state must be isolated"
     );
     let fixture = augmentagent_test_support::canonical_tempdir("autoship-routed-transport-")?;
@@ -386,7 +387,8 @@ async fn guarded_file_edit(provider: ProviderKind) -> Result<()> {
         PathBuf::from(std::env::var_os("XDG_STATE_HOME").context("isolated state required")?)
             .canonicalize()?;
     anyhow::ensure!(
-        state.starts_with("/tmp") && workflow::path().starts_with(&state),
+        state.starts_with(Path::new("/tmp").canonicalize()?)
+            && workflow::path().starts_with(&state),
         "isolated probe state required"
     );
     let fixture = tempfile::Builder::new()
