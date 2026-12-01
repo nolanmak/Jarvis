@@ -399,16 +399,6 @@ fn read_trimmed(path: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-/// A field of `/proc/<pid>/stat`, counting from the one after the last `)` so a comm
-/// holding spaces or parentheses cannot shift the offset. `None`: no such process.
-fn stat_field<T: std::str::FromStr>(pid: libc::pid_t, field: usize) -> Option<T> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(field - 3)?.parse().ok()
-}
-
-/// Field 22: when the process started, to tell a reused pid from the one recorded.
-fn process_start(pid: libc::pid_t) -> Option<u64> { stat_field(pid, 22) }
-
 /// The cgroup a call ran in, as it stands now. `Gone` covers a vanished directory and
 /// one re-created at another inode: either way the recorded one was destroyed. `Ours`
 /// holds nobody but this process and its own descendants — empty, or the restart case.
@@ -430,21 +420,21 @@ fn own_cgroup() -> Option<(String, u64)> {
 /// that every process of that call is gone. A surviving one needs its members read: an
 /// in-place restart can leave the successor in the *same* unit cgroup at the same inode, and
 /// reading any occupant as possibly-a-descendant would keep every orphan forever — #1071.
+/// Cgroups are a Linux facility: elsewhere there is no hierarchy to read and nothing it
+/// could prove, which is `Unknown` and keeps the marker.
 fn cgroup_state(path: &str, inode: u64) -> Cgroup {
+    if !cfg!(target_os = "linux") { return Cgroup::Unknown; }
     let directory = format!("{CGROUP_ROOT}{path}");
     match std::fs::metadata(&directory).map(|found| found.ino() == inode) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Cgroup::Gone,
         Err(_) => Cgroup::Unknown,
         Ok(false) => Cgroup::Gone,
         Ok(true) => match std::fs::read_to_string(format!("{directory}/cgroup.procs")) {
-            Ok(procs) => cgroup_members(&procs, process_parent, unsafe { libc::getpid() }),
+            Ok(procs) => cgroup_members(&procs, crate::process_identity::parent, unsafe { libc::getpid() }),
             Err(_) => Cgroup::Unknown,
         },
     }
 }
-
-/// Field 4 of `/proc/<pid>/stat`: the parent, for the ancestry walk below.
-fn process_parent(pid: libc::pid_t) -> Option<libc::pid_t> { stat_field(pid, 4) }
 
 /// Classify a `cgroup.procs` body by ancestry: only if every member's `/proc` parent chain
 /// reaches this process does nothing of the dead call survive there. Anything we cannot walk
@@ -484,10 +474,10 @@ pub type CgroupProbe = Box<dyn Fn(&str, u64) -> Cgroup + Send + Sync>;
 pub struct LivenessEnv { boot_id: Option<String>, start_of: StartProbe, cgroup_of: CgroupProbe, contained: bool }
 
 impl LivenessEnv {
-    /// Production: `/proc` and the cgroup v2 hierarchy, read-only.
+    /// Production: the host's own process identity and the cgroup v2 hierarchy, read-only.
     pub fn probe() -> Self {
-        LivenessEnv { boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
-            start_of: Box::new(process_start), cgroup_of: Box::new(cgroup_state),
+        LivenessEnv { boot_id: crate::process_identity::boot_id(),
+            start_of: Box::new(crate::process_identity::start_time), cgroup_of: Box::new(cgroup_state),
             contained: daemon_kill_mode(DAEMON_UNIT).as_deref() == Some("control-group") }
     }
 
@@ -497,8 +487,10 @@ impl LivenessEnv {
     }
 }
 
-/// Who wrote a marker, as recorded by [`begin_request`].
-struct Writer { boot_id: String, pid: libc::pid_t, start: u64, cgroup: String, cgroup_inode: u64 }
+/// Who wrote a marker, as recorded by [`begin_request`]. `cgroup` is `None` where the host
+/// keeps no hierarchy to record (#2993): the writer is still identity enough to read as
+/// running, but its departure then has no membership evidence behind it.
+struct Writer { boot_id: String, pid: libc::pid_t, start: u64, cgroup: Option<(String, u64)> }
 
 /// Can any descendant of the call that wrote `marker` still be running? Two independent
 /// proofs of "no": a different `boot_id` (nothing the marker names survived the reboot),
@@ -520,7 +512,8 @@ fn call_provably_dead(marker: &std::path::Path, env: &LivenessEnv) -> Liveness {
     // Never pid alone: a reused pid is a different process.
     if (env.start_of)(writer.pid) == Some(writer.start) { return Liveness::Live; }
     if !env.contained { return Liveness::Unproven; }
-    match (env.cgroup_of)(&writer.cgroup, writer.cgroup_inode) {
+    // No recorded cgroup is no evidence, and reads as the unreadable one does.
+    match writer.cgroup.map_or(Cgroup::Unknown, |(path, inode)| (env.cgroup_of)(&path, inode)) {
         // Destroyed, emptied, or — after an in-place restart into the same unit cgroup —
         // holding none but this process and its own descendants.
         Cgroup::Gone | Cgroup::Ours => Liveness::Dead,
@@ -537,14 +530,19 @@ fn marker_identity(marker: &std::path::Path) -> Identity {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Identity::Unknown };
     if value["version"] == 1 { return Identity::Legacy; }
     if value["version"] != MARKER_VERSION { return Identity::Unknown; }
+    // Both cgroup fields absent is a writer the host had no hierarchy to place; either one
+    // malformed is not, and keeps the marker. Zero is no inode, so it would match no
+    // directory and read as `Gone` — a clearing verdict out of a malformed field.
+    let cgroup = || -> Option<Option<(String, u64)>> {
+        if value["writer_cgroup"].is_null() && value["writer_cgroup_inode"].is_null() { return Some(None); }
+        let path = value["writer_cgroup"].as_str().filter(|cgroup| cgroup.starts_with('/'))?.to_owned();
+        Some(Some((path, value["writer_cgroup_inode"].as_u64().filter(|inode| *inode > 0)?)))
+    };
     let writer = || Some(Writer {
         boot_id: value["boot_id"].as_str().filter(|boot| !boot.is_empty())?.to_owned(),
         pid: value["writer_pid"].as_i64().and_then(|pid| libc::pid_t::try_from(pid).ok()).filter(|pid| *pid > 0)?,
         start: value["writer_start"].as_u64()?,
-        cgroup: value["writer_cgroup"].as_str().filter(|cgroup| cgroup.starts_with('/'))?.to_owned(),
-        // Zero is no inode, so it would match no directory and read as `Gone` — a clearing
-        // verdict out of a malformed field. Keep the marker instead.
-        cgroup_inode: value["writer_cgroup_inode"].as_u64().filter(|inode| *inode > 0)? });
+        cgroup: cgroup()? });
     writer().map_or(Identity::Unknown, Identity::Writer)
 }
 
@@ -589,7 +587,7 @@ fn begin_request(journal: Option<&std::path::Path>, receipt: &std::path::Path) -
     let (cgroup, cgroup_inode) = own_cgroup().unzip();
     file.write_all(serde_json::json!({
         "version": MARKER_VERSION, "receipt": receipt, "writer_pid": writer,
-        "boot_id": read_trimmed("/proc/sys/kernel/random/boot_id"), "writer_start": process_start(writer),
+        "boot_id": crate::process_identity::boot_id(), "writer_start": crate::process_identity::start_time(writer),
         "writer_cgroup": cgroup, "writer_cgroup_inode": cgroup_inode,
     }).to_string().as_bytes())?;
     file.sync_all()?;
@@ -779,7 +777,7 @@ mod tests {
         let resource=directory.path().join("resource-accounting.json");
         let identity=serde_json::json!({
             "host_sha256":format!("{:x}",Sha256::digest(std::fs::read("/etc/machine-id").unwrap())),
-            "boot_id":std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+            "boot_id":crate::process_identity::boot_id().unwrap(),
             "path":format!("/sys/fs/cgroup/run-{}",uuid::Uuid::new_v4().simple()),
             "inode":1,"limits":{"memory.max":67108864}});
         let write=|value:&serde_json::Value| {
@@ -966,6 +964,7 @@ mod tests {
         let daemon = || env(Some("this-boot"), false, Cgroup::Gone);
         let same_boot = |cgroup| env(Some("this-boot"), false, cgroup);
         let elsewhere = json!({"boot_id": "other"});
+        let no_cgroup = json!({"writer_cgroup": Value::Null, "writer_cgroup_inode": Value::Null});
         // A stop without KillMode=control-group can move a survivor out of the recorded
         // cgroup, so its membership proves nothing — only the reboot proof still holds.
         let unconfined = || LivenessEnv { contained: false, ..daemon() };
@@ -981,7 +980,12 @@ mod tests {
             ("a v2 marker missing a writer field", json!({"writer_start": Value::Null}), daemon(), Liveness::Unproven),
             ("a v2 marker whose cgroup inode is zero", json!({"writer_cgroup_inode": 0}), daemon(), Liveness::Unproven),
             ("the unit does not contain its calls", json!({}), unconfined(), Liveness::Unproven),
-            ("a reboot needs no containment", elsewhere, unconfined(), Liveness::Dead)];
+            ("a reboot needs no containment", elsewhere, unconfined(), Liveness::Dead),
+            // No cgroup hierarchy to record (macOS): the writer is still identity enough to
+            // read as running, but nothing can stand in for membership once it is gone.
+            ("no cgroup was recorded, and the writer still runs", no_cgroup.clone(),
+                env(Some("this-boot"), true, Cgroup::Gone), Liveness::Live),
+            ("no cgroup was recorded, and the writer is gone", no_cgroup, daemon(), Liveness::Unproven)];
         for (case, overrides, env, wanted) in cases {
             let (directory, journal) = request();
             let marker = journal.with_extension("active");
@@ -1028,7 +1032,8 @@ mod tests {
     /// the successor must retire it. The writer is this process with only its *liveness* probes
     /// injected — it must report gone, which a test cannot make of itself, nor can it make
     /// systemd restart the unit, so the cgroup gives the restart reading `Ours` and the unit's
-    /// containment is asserted. `boot_id` and the cgroup path come from `/proc` as in production.
+    /// containment is asserted. `boot_id` and the cgroup path come from the host as in
+    /// production — and where it keeps no cgroup hierarchy, the marker must be kept (#2993).
     #[test]
     fn a_restart_during_a_call_retires_the_marker_it_orphaned() {
         let (directory, journal) = request();
@@ -1039,8 +1044,15 @@ mod tests {
         assert!(!request_idle(&journal).unwrap(), "the orphan blocks the request");
         let Identity::Writer(recorded) = marker_identity(&marker) else { panic!("marker has no writer") };
         assert_eq!(recorded.pid, unsafe { libc::getpid() }, "the marker names its real writer");
-        assert_eq!(process_start(recorded.pid), Some(recorded.start), "a real start time");
-        let recorded_cgroup = recorded.cgroup.clone();
+        assert_eq!(crate::process_identity::start_time(recorded.pid), Some(recorded.start), "a real start time");
+        let Some((recorded_cgroup, _)) = recorded.cgroup.clone() else {
+            // Nothing to read membership from, so the departed writer proves nothing: the
+            // sweep must leave the marker for the receipt or a reboot to retire.
+            let env = LivenessEnv { start_of: Box::new(|_| None), contained: true, ..LivenessEnv::probe() };
+            assert_eq!(clear_if_dead(&journal, &env, false).unwrap(), Liveness::Unproven);
+            assert!(marker.exists(), "a marker with no membership evidence must be kept");
+            return;
+        };
         let env = LivenessEnv { start_of: Box::new(|_| None), contained: true,
             cgroup_of: Box::new(move |path, _| {
                 assert_eq!(path, recorded_cgroup, "the writer's cgroup must be the one probed");
