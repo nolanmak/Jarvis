@@ -276,6 +276,33 @@ ready.with_name('actual-model-dispatch').write_text('called')
             with self.assertRaises(ValueError):
                 channel.send({'type': 'output', 'data': 'x' * native.MAX_FRAME})
 
+    def test_qemu_control_socket_channel_frames_and_abort(self):
+        codec_spec = importlib.util.spec_from_file_location('socket_codec', HERE / 'codex-build-vm.py')
+        codec = importlib.util.module_from_spec(codec_spec); codec_spec.loader.exec_module(codec)
+        sandbox = codec.sandbox
+        with vm.short_channel_endpoint() as endpoint, socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint)); server.listen(1)
+            launch = SimpleNamespace(spec=SimpleNamespace(channel_endpoint=endpoint))
+            process = mock.Mock(); process.poll.return_value = None
+            channel = native.Channel(*sandbox.channel(launch, process))
+            guest, _ = server.accept()
+            with guest:
+                channel.send({'type': 'admit'})
+                self.assertEqual(guest.recv(64), b'{"type":"admit"}\n')
+                guest.sendall(b'{"type":"ready"}\n')
+                frames = channel.receive()
+                self.assertEqual(next(frames), {'type': 'ready'})
+                blocked = []
+                reader = threading.Thread(target=lambda: blocked.extend(frames))
+                reader.start()
+                sandbox.abort_channel(channel.reader, channel.writer)
+                reader.join(2)
+                self.assertFalse(reader.is_alive(), 'abort did not unblock the receiver')
+                channel.close()
+            process.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'could not boot'):
+                sandbox.channel(launch, process)
+
     def test_launch_goes_through_sandbox_start_and_channel(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
