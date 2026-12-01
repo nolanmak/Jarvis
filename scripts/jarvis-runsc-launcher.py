@@ -4,10 +4,12 @@
 Installed root-owned 0755 at /usr/local/libexec/jarvis-runsc and run only as
 `sudo -n /usr/local/libexec/jarvis-runsc <verb> ...` (docs/RUNSC-LAUNCHER.md).
 
-  run <bundle-dir> <id>   validate the caller's bundle, write a root-owned copy of its
-                          config with the D6 limits, then exec rootful runsc on it
+  run <bundle-dir> <id>   validate the caller's bundle, bind its rootfs and mount sources into a
+                          root-owned staging dir, write a root-owned copy of its config with the
+                          D6 limits and the B2 user namespace, then exec rootful runsc on it
   kill <id>               runsc kill <id> TERM
-  delete <id>             kill everything, delete --force, drop null-netns and the state
+  delete <id>             kill everything, delete --force, unmount null-netns and the staged
+                          mounts, drop the state. Idempotent; needs nothing from the caller's run
 
 It trusts nothing from the caller beyond SUDO_UID: its own settings come from the
 root-owned /etc/jarvis-runsc/config.json, every runsc flag is fixed, the child env
@@ -19,7 +21,6 @@ import json
 import os
 import pwd
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -46,6 +47,7 @@ BIND_RW = {'/workspace': True, '/root/control': True, '/ci-runtime': True, '/bui
 SYSTEM_RO = {'/usr', '/etc/alternatives'}
 NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
 TMPFS = {'/tmp', '/home/worker', '/workspace'}
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND = 1, 2, 4, 8, 32, 4096
 TMPFS_OPT = re.compile(r'(nosuid|nodev|noexec|rw|mode=[0-7]{3,4}|size=[0-9]+[kmg]?)\Z')
 ID_RE = re.compile(r'[0-9a-f]{16}\Z')
 NAME_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}\Z')
@@ -114,19 +116,42 @@ def read_json(path, trusted_uid, uid_of, reason, owner=True):
 def load_settings(config_path, trusted_uid, uid_of):
     walk(config_path, 'launcher config')
     cfg = read_json(config_path, trusted_uid, uid_of, 'launcher config')
-    keys(cfg, ('gvisor_dir', 'memory_mb_max', 'pids_max'), ('gvisor_dir', 'memory_mb_max', 'pids_max'),
-         'launcher config')
-    check(is_int(cfg['memory_mb_max'], 512) and is_int(cfg['pids_max'], 1), 'launcher config')
+    names = ('gvisor_dir', 'memory_mb_max', 'pids_max', 'sandbox_uid')
+    keys(cfg, names, names, 'launcher config')
+    check(is_int(cfg['memory_mb_max'], 512) and is_int(cfg['pids_max'], 1) and is_int(cfg['sandbox_uid'], 1),
+          'launcher config')
     runsc = os.path.join(clean_abs(cfg['gvisor_dir'], 'launcher config'), 'runsc')
     for path, kind in ((cfg['gvisor_dir'], stat.S_ISDIR), (runsc, stat.S_ISREG)):
         st = walk(path, 'gvisor dir')
         check(kind(st.st_mode) and uid_of(st) == trusted_uid and not st.st_mode & 0o022, 'gvisor dir')
-    return runsc, cfg['memory_mb_max'], cfg['pids_max']
+    return runsc, cfg['memory_mb_max'], cfg['pids_max'], cfg['sandbox_uid']
 
 
 def check_source(src, uid, uid_of):
     st = walk(src, 'mount source')
     check(stat.S_ISDIR(st.st_mode) and uid_of(st) == uid, 'mount source')
+
+
+def open_dir(path, uid, uid_of, reason):
+    """B9: open a caller-owned directory one component at a time, never following a symlink.
+    The fd names the object that was checked, whatever the caller renames afterwards."""
+    clean_abs(path, reason)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, 'O_PATH', 0)
+    fd = os.open('/', flags)
+    try:
+        for part in path.strip('/').split('/'):
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        st = os.fstat(fd)
+        check(stat.S_ISDIR(st.st_mode) and uid_of(st) == uid, reason)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise Refused(reason) from None
+    except Refused:
+        os.close(fd)
+        raise
 
 
 def validate_mounts(mounts, uid, uid_of):
@@ -201,6 +226,12 @@ def validate_resources(res, memory_mb_max, pids_max):
     return {'memory': {'limit': limit, 'swap': limit}, 'cpu': dict(CPU), 'pids': {'limit': pids_max}}
 
 
+def id_maps(uid, gid, sandbox_uid, sandbox_gid):
+    """B2: sandbox root is the unprivileged jarvis-sandbox user on the host; the worker stays itself."""
+    return ([{'containerID': 0, 'hostID': sandbox_uid, 'size': 1}, {'containerID': uid, 'hostID': uid, 'size': 1}],
+            [{'containerID': 0, 'hostID': sandbox_gid, 'size': 1}, {'containerID': gid, 'hostID': gid, 'size': 1}])
+
+
 def build_config(bundle, cfg, uid, cid, memory_mb_max, pids_max, uid_of):
     """The D5/§6 schema check. Returns a fresh config built only from validated values."""
     keys(cfg, ('ociVersion', 'process', 'root', 'hostname', 'mounts', 'linux'),
@@ -228,6 +259,75 @@ def build_config(bundle, cfg, uid, cid, memory_mb_max, pids_max, uid_of):
                   'resources': validate_resources(linux['resources'], memory_mb_max, pids_max),
                   'cgroupsPath': f'{CGROUP_PARENT}/jarvis-runsc-{uid}-{cid}'},
     }
+
+
+def stage(out, root, uid, uid_of, bind_fn, chown_fn, sandbox_gid):
+    """B9: bind the rootfs and every caller-owned bind source into root-owned <root>/mounts/ and point
+    the config at those, so runsc opens exactly the directories that were validated. Under the B2
+    user namespace the sandbox reaches them as jarvis-sandbox, so only that group may traverse."""
+    staged = os.path.join(root, 'mounts')
+    os.mkdir(staged, 0o700)
+    for d in (root, staged):
+        chown_fn(d, 0, sandbox_gid)
+        os.chmod(d, 0o710)
+    todo = [(out['root'], 'path', 'rootfs', 0)]
+    binds = [m for m in out['mounts'] if m['type'] == 'bind' and m['source'] not in SYSTEM_RO]
+    for n, m in enumerate(binds):
+        flags = (MS_RDONLY if 'ro' in m['options'] else 0) | (MS_NOEXEC if 'noexec' in m['options'] else 0)
+        todo.append((m, 'source', str(n), flags))
+    for m, field, name, flags in todo:
+        target = os.path.join(staged, name)
+        os.mkdir(target, 0o755)
+        fd = open_dir(m[field], uid, uid_of, 'mount source')
+        try:
+            bind_fn(fd, target, MS_NOSUID | MS_NODEV | flags)
+        finally:
+            os.close(fd)
+        m[field] = target
+
+
+def bind_fd(fd, target, flags):
+    """Bind the directory fd names (not whatever its path names now) onto target, then set flags."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+    dst = os.fsencode(target)
+    check(libc.mount(f'/proc/self/fd/{fd}'.encode(), dst, None, MS_BIND, None) == 0, 'staging mount')
+    check(libc.mount(None, dst, None, MS_REMOUNT | MS_BIND | flags, None) == 0, 'staging mount')
+    a, b = os.stat(target), os.fstat(fd)
+    check((a.st_dev, a.st_ino) == (b.st_dev, b.st_ino), 'staging mount')
+
+
+def remove_tree(path, dev):
+    """rmtree that refuses to cross into another filesystem, so a leftover mount is never emptied."""
+    for e in os.scandir(path):
+        st = e.stat(follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            check(st.st_dev == dev, 'mount remains')
+            remove_tree(e.path, dev)
+            os.rmdir(e.path)
+        else:
+            os.unlink(e.path)
+
+
+def teardown(root, mounted_fn, umount_fn):
+    """Unmount null-netns and the staged mounts, then remove the state dir. Safe to repeat."""
+    if not os.path.lexists(root):
+        return
+    check(os.path.isdir(root) and not os.path.islink(root), 'state dir')
+    staged = os.path.join(root, 'mounts')
+    names = sorted(os.listdir(staged)) if os.path.isdir(staged) and not os.path.islink(staged) else []
+    netns, points = os.path.join(root, 'null-netns'), [os.path.join(staged, n) for n in names]
+    for p in [netns] + points:
+        for _ in range(8):  # MNT_DETACH takes one stacked mount at a time
+            if not mounted_fn(p) or not umount_fn(p):
+                break
+        check(not mounted_fn(p), 'mount busy')
+    if os.path.lexists(netns):
+        os.unlink(netns)
+    for p in points:
+        os.rmdir(p)  # never rmtree: an empty dir is proof nothing is mounted there
+    remove_tree(root, os.lstat(root).st_dev)
+    os.rmdir(root)
 
 
 def mounted(path):
@@ -258,9 +358,9 @@ def call(argv, env):
                            stderr=subprocess.DEVNULL, close_fds=True)
 
 
-def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_BASE, home_of=None,
+def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_BASE, passwd=pwd.getpwuid,
          trusted_uid=0, uid_of=lambda st: st.st_uid, exec_fn=os.execve, call_fn=call,
-         mounted_fn=mounted, umount_fn=umount, pdeathsig_fn=die_with_parent):
+         mounted_fn=mounted, umount_fn=umount, bind_fn=bind_fd, chown_fn=os.chown, pdeathsig_fn=die_with_parent):
     """Test seams are keyword arguments only; argv and environ never reach them."""
     try:
         verb = argv[0] if argv else None
@@ -271,7 +371,7 @@ def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_
         uid, cid = int(sudo_uid), argv[-1]
         check(ID_RE.match(cid), 'id')
         os.umask(0o022)
-        runsc, memory_mb_max, pids_max = load_settings(config_path, trusted_uid, uid_of)
+        runsc, memory_mb_max, pids_max, sandbox_uid = load_settings(config_path, trusted_uid, uid_of)
         user_root = os.path.join(state_base, str(uid))
         root = os.path.join(user_root, cid)
         base = ['--root', root]
@@ -281,23 +381,27 @@ def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_
         if verb == 'delete':
             if not os.path.lexists(root):
                 return 0
+            # Only the id and SUDO_UID: valid after the caller died, and safe to repeat (B3).
             call_fn([runsc, *base, 'kill', '--all', cid, 'KILL'], dict(CHILD_ENV))
             call_fn([runsc, *base, 'delete', '--force', cid], dict(CHILD_ENV))
-            netns = os.path.join(root, 'null-netns')
-            check(not mounted_fn(netns) or umount_fn(netns), 'null-netns busy')
-            if os.path.lexists(netns):
-                os.unlink(netns)
-            shutil.rmtree(root, ignore_errors=True)
+            teardown(root, mounted_fn, umount_fn)
             check(not os.path.lexists(root), 'state remains')
             return 0
-        home = (home_of or (lambda u: pwd.getpwuid(u).pw_dir))(uid)
-        sandbox = os.path.join(clean_abs(home, 'home'), SANDBOX_REL)
+        try:
+            caller, sandbox_user = passwd(uid), passwd(sandbox_uid)
+        except KeyError:
+            raise Refused('passwd') from None
+        check(sandbox_uid != uid and sandbox_user.pw_gid not in (0, caller.pw_gid), 'sandbox uid')
+        uid_maps, gid_maps = id_maps(uid, caller.pw_gid, sandbox_uid, sandbox_user.pw_gid)
+        sandbox = os.path.join(clean_abs(caller.pw_dir, 'home'), SANDBOX_REL)
         bundle = clean_abs(argv[1], 'bundle')
         check(bundle.startswith(sandbox + '/'), 'bundle')
         st = walk(bundle, 'bundle')
         check(stat.S_ISDIR(st.st_mode) and uid_of(st) == uid, 'bundle')
         cfg = read_json(os.path.join(bundle, 'config.json'), uid, uid_of, 'bundle config')
         out = build_config(bundle, cfg, uid, cid, memory_mb_max, pids_max, uid_of)
+        out['linux']['namespaces'].append({'type': 'user'})
+        out['linux'].update(uidMappings=uid_maps, gidMappings=gid_maps)
         for d, mode in ((state_base, 0o711), (user_root, 0o755)):
             if not os.path.isdir(d):
                 os.mkdir(d, mode)
@@ -306,12 +410,20 @@ def main(argv, environ, *, euid=None, config_path=CONFIG_PATH, state_base=STATE_
             os.mkdir(root, 0o700)
         except FileExistsError:
             raise Refused('id in use') from None
-        os.mkdir(os.path.join(root, 'bundle'), 0o700)
-        fd = os.open(os.path.join(root, 'bundle', 'config.json'), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump(out, f)
-        pdeathsig_fn()
+        try:
+            stage(out, root, uid, uid_of, bind_fn, chown_fn, sandbox_user.pw_gid)
+            os.mkdir(os.path.join(root, 'bundle'), 0o700)
+            fd = os.open(os.path.join(root, 'bundle', 'config.json'),
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                json.dump(out, f)
+            pdeathsig_fn()
+        except BaseException:
+            try:
+                teardown(root, mounted_fn, umount_fn)
+            except (Refused, OSError):
+                pass
+            raise
         return exec_fn(runsc, [runsc, *base, *RUNSC_FLAGS, 'run', '--bundle', os.path.join(root, 'bundle'), cid],
                        dict(CHILD_ENV))
     except Refused as e:
