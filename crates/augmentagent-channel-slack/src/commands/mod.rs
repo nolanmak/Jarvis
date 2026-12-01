@@ -439,12 +439,15 @@ impl SlackCommands {
         if !args.eq_ignore_ascii_case("all") {
             return usage_of("cancel");
         }
-        let cancelled = cx.control.cancel_running(cx.conversation);
-        let dropped = match self.store.drop_queued_inbound_events(
+        // Drop first: once the turn stops, the dispatcher may claim the next
+        // queued message at once. A failed drop still stops the turn.
+        let dropped = self.store.drop_queued_inbound_events(
             cx.conversation,
             "dropped by `cancel all`",
             cx.now_ms,
-        ) {
+        );
+        let cancelled = cx.control.cancel_running(cx.conversation);
+        let dropped = match dropped {
             Ok(n) => n,
             Err(e) => return format!("Could not drop the queued messages: {e}"),
         };
