@@ -172,6 +172,29 @@ print(json.dumps(result))
         self.assertEqual((cache / 'fixture.a').read_bytes(), b'synthetic native dependency')
 
 
+class SandboxBuildCacheTests(SandboxCase):
+    """D10 and T4: the per-session cache directory keeps sub-second mtimes, which Cargo needs."""
+
+    def test_cache_directory_keeps_subsecond_mtimes_worker_ownership_and_contents(self):
+        cache = self.root / 'build-cache'; cache.mkdir(mode=0o700)
+        result = vm.run(self.runtime, self.workspace, ['/usr/bin/python3', '-c', '''import json,os
+path='/build-cache/target/stamp'
+open(path,'w').write('one'); os.utime(path,ns=(1700000000123456789,1700000000123456789))
+print(json.dumps({'mtime_ns':os.stat(path).st_mtime_ns,'cargo_home':os.environ['CARGO_HOME'],
+  'seeded':os.path.exists('/build-cache/cargo-home/.jarvis-seeded')}))
+'''], {}, timeout=60, build_cache=str(cache))
+        self.assertEqual(result['exit_code'], 0, result)
+        observed = json.loads(result['stdout'])
+        self.assertEqual(observed, {'mtime_ns': 1700000000123456789, 'cargo_home': '/build-cache/cargo-home', 'seeded': True})
+        stamp = cache / 'target/stamp'
+        self.assertEqual(stamp.stat().st_mtime_ns % 1_000_000_000, 123456789, 'sub-second mtime lost on the host')
+        for path in [cache, *cache.rglob('*')]:
+            self.assertEqual(path.lstat().st_uid, os.getuid(), path)
+        again = vm.run(self.runtime, self.workspace, ['/usr/bin/python3', '-c',
+                       "print(open('/build-cache/target/stamp').read())"], {}, timeout=60, build_cache=str(cache))
+        self.assertEqual(again['stdout'], 'one\n', 'the session cache did not persist across commands')
+
+
 class SandboxCargoTests(SandboxCase):
     def setUp(self):
         super().setUp()
@@ -202,10 +225,10 @@ class ConformanceGateTests(unittest.TestCase):
     def test_suite_skips_without_sandbox_config(self):
         environment = {key: value for key, value in os.environ.items() if key != CONFIG}
         result = subprocess.run([sys.executable, '-m', 'unittest', '-v', 'sandbox_conformance_test.SandboxCoreTests',
-                                 'sandbox_conformance_test.SandboxCargoTests'],
+                                 'sandbox_conformance_test.SandboxBuildCacheTests', 'sandbox_conformance_test.SandboxCargoTests'],
                                 cwd=HERE, env=environment, capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
-        cases = [name for cls in (SandboxCoreTests, SandboxCargoTests) for name in unittest.TestLoader().getTestCaseNames(cls)]
+        cases = [name for cls in (SandboxCoreTests, SandboxBuildCacheTests, SandboxCargoTests) for name in unittest.TestLoader().getTestCaseNames(cls)]
         self.assertGreaterEqual(len(cases), 11)
         self.assertIn(f'OK (skipped={len(cases)})', result.stderr)
         for name in ('codex_build_vm_test.py', 'codex_tool_bridge_test.py'):

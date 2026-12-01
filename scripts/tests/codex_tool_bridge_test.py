@@ -3584,11 +3584,11 @@ class BuildCacheDirectoryTests(unittest.TestCase):
         self.assertEqual(stat_module.S_IMODE(mine.cache.stat().st_mode), 0o700)
         self.assertEqual((other.cache / 'kept').read_bytes(), b'x' * 4096)
         self.assertEqual(stat_module.S_IMODE((other.cache / 'kept').stat().st_mode), 0o640)
-        # Admission counts each directory cache's last walked usage and its room to grow.
-        mine.budget_bytes = mine.cache_bytes * 2
+        # Admission counts each directory cache's last walked usage, like an image's allocated blocks.
         third = bridge.BuildScratch(str(self.root)); third.directory_mode = True
-        third.cache_bytes, third.budget_bytes, third.statvfs = mine.cache_bytes, mine.cache_bytes * 2, mine.statvfs
+        third.cache_bytes, third.budget_bytes, third.statvfs = mine.cache_bytes, mine.cache_bytes + 2048, mine.statvfs
         other.check_cache_budget()
+        self.assertGreaterEqual(int((other.session / other.USAGE_NAME).read_text()), 4096)
         with self.assertRaises(bridge.Readiness) as raised:
             third.open()
         self.assertEqual(raised.exception.category, 'build_scratch_space')

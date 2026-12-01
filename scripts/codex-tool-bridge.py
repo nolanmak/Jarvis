@@ -2517,7 +2517,7 @@ class Policy:
         scratch.open()
         try:
             runtime = vm.Runtime.load(Path(self.build_vm_config))
-            if vm.sandbox.version(runtime.config) == vm.sandbox.GVISOR:
+            if runtime.config.get('version', 1) == 2:  # gVisor pins its dir, not QEMU's artifacts
                 artifacts = [runtime.config['gvisor_dir']]
             else:
                 artifacts = [runtime.config[key] for key in ('qemu', 'kernel', 'busybox', 'firmware',
