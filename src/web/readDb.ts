@@ -114,26 +114,52 @@ export class ReadDb {
     });
   }
 
-  /** Watcher query: latest web_turns.updated_at per thread, at or after `cursor`. */
-  turnsUpdatedSince(cursor: number): Array<{ thread_id: string; updated_at: number }> {
+  /** Watcher query: every web_turns row updated at or after `cursor`. */
+  turnsUpdatedSince(cursor: number): Array<{ turn_id: string; thread_id: string; updated_at: number }> {
     return this.read([], () =>
       this.db
-        .prepare(
-          `SELECT thread_id, max(updated_at) AS updated_at FROM web_turns
-           WHERE updated_at >= ? GROUP BY thread_id`,
-        )
-        .all(cursor) as Array<{ thread_id: string; updated_at: number }>,
+        .prepare("SELECT turn_id, thread_id, updated_at FROM web_turns WHERE updated_at >= ?")
+        .all(cursor) as Array<{ turn_id: string; thread_id: string; updated_at: number }>,
     );
   }
 
-  /** Watcher query: latest web_threads.changed_at at or after `cursor`, or null. */
-  threadsChangedSince(cursor: number): number | null {
+  /** Watcher query: every web_threads row changed at or after `cursor`. */
+  threadsChangedSince(cursor: number): Array<{ id: string; changed_at: number }> {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT id, changed_at FROM web_threads WHERE changed_at >= ?")
+        .all(cursor) as Array<{ id: string; changed_at: number }>,
+    );
+  }
+
+  /** One turn, or null (#activity). */
+  getTurn(turnId: string): (WebTurn & { thread_id: string }) | null {
     return this.read(null, () => {
       const row = this.db
-        .prepare("SELECT max(changed_at) AS changed_at FROM web_threads WHERE changed_at >= ?")
-        .get(cursor) as { changed_at: number | null };
-      return row.changed_at;
+        .prepare(`SELECT thread_id, ${TURN_COLUMNS} FROM web_turns WHERE turn_id = ?`)
+        .get(turnId) as (WebTurn & { thread_id: string }) | undefined;
+      return row ?? null;
     });
+  }
+
+  /**
+   * The native session a web thread is bound to (`surface_conversations`,
+   * platform `web`, account `owner`), or null when unbound or the table is
+   * missing. Used to tail the provider's transcript for live activity.
+   */
+  nativeSession(threadId: string): { provider: string; session_id: string; cwd: string } | null {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT provider, native_session_id AS session_id, cwd FROM surface_conversations
+           WHERE platform = 'web' AND account_id = 'owner' AND conversation_id = ?
+           ORDER BY created_at_ms DESC LIMIT 1`,
+        )
+        .get(threadId) as { provider: string; session_id: string; cwd: string } | undefined;
+      return row ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**
