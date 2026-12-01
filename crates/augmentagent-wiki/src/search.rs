@@ -1,6 +1,7 @@
 //! Bounded literal discovery of context pages. Hits locate pages; callers must
 //! read the source before treating its contents as evidence.
 use crate::migrate::split_frontmatter;
+use crate::touch::{emit, TouchEvent, TouchKind, TouchSink, SEARCH_HIT_TOUCH_CAP};
 use serde::Serialize;
 use std::{io::Read, path::Path};
 
@@ -8,6 +9,21 @@ use std::{io::Read, path::Path};
 pub struct SearchResult {
     pub paths: Vec<String>,
     pub incomplete: bool,
+}
+
+/// [`search`], reporting the top [`SEARCH_HIT_TOUCH_CAP`] hits as
+/// `search_hit` touches (#3094).
+pub fn search_touching(
+    root: &Path,
+    query: &str,
+    actor: &str,
+    touch: TouchSink,
+) -> std::io::Result<SearchResult> {
+    let result = search(root, query)?;
+    for path in result.paths.iter().take(SEARCH_HIT_TOUCH_CAP) {
+        emit(touch, TouchEvent::new(path, TouchKind::SearchHit, actor));
+    }
+    Ok(result)
 }
 
 pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
