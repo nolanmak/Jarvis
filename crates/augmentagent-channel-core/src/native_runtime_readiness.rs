@@ -39,7 +39,7 @@ pub fn inspect_at(path:Option<&Path>) -> RuntimeReport {
     }
     match verify_build_config(&policy.runtime_config) {
         Ok((config,artifacts))=>{report.build_status="build-declaration-verified".into();report.build_config_sha256=Some(config);report.build_artifact_sha256=artifacts;},
-        Err(_)=>report.build_status=if policy.runtime_config.exists() {"build-runtime-invalid"} else {"build-runtime-missing"}.into(),
+        Err(error)=>report.build_status=build_error_status(&error,&policy.runtime_config).into(),
     }
     match verify_guest(&policy.guest_runtime) {
         Ok((manifest,files,bytes))=>{
@@ -125,15 +125,52 @@ fn verify_guest(root:&Path)->std::result::Result<(String,usize,u64),&'static str
     Ok((format!("{:x}",Sha256::digest(&bytes)),entries.len(),total))
 }
 
-fn verify_build_config(path:&Path)->Result<(String,BTreeMap<String,String>)> {
-    use sha2::{Digest,Sha256};
-    use std::io::Read;
+/// D9 statuses a v2 declaration can fail with; anything else maps to the
+/// pre-existing `build-runtime-invalid` / `build-runtime-missing`.
+const GVISOR_MISMATCH:&str="build-config-gvisor-mismatch";
+const LAUNCHER_MISMATCH:&str="build-config-launcher-mismatch";
+const VERSION_UNSUPPORTED:&str="build-config-version-unsupported";
+/// The root-owned runsc launcher that `launcher_sha256` pins (spec D3, D9).
+const RUNSC_LAUNCHER:&str="/usr/local/libexec/jarvis-runsc";
+
+fn build_error_status(error:&anyhow::Error,path:&Path)->&'static str {
+    let message=error.to_string();
+    [GVISOR_MISMATCH,LAUNCHER_MISMATCH,VERSION_UNSUPPORTED].into_iter().find(|status|*status==message)
+        .unwrap_or(if path.exists() {"build-runtime-invalid"} else {"build-runtime-missing"})
+}
+
+/// The `runtime.json` digest and the digest of each pinned artifact.
+type VerifiedBuild=(String,BTreeMap<String,String>);
+
+fn verify_build_config(path:&Path)->Result<VerifiedBuild> {
+    verify_build_config_with(path,0,Path::new(RUNSC_LAUNCHER))
+}
+
+/// Migration switch (D9, Stages 1-8): the declared `version` alone selects the
+/// rules. No `version` (today's QEMU hosts) or `1` is v1, `2` is gVisor, and
+/// anything else is unsupported. `root_uid` and `launcher` are fixed in
+/// production and injectable only so tests can run unprivileged.
+fn verify_build_config_with(path:&Path,root_uid:u32,launcher:&Path)->Result<VerifiedBuild> {
     let bytes=private(path)?;
     let value:serde_json::Value=serde_json::from_slice(&bytes)?;
     let fields=value.as_object().context("runtime configuration must be an object")?;
+    match fields.get("version") {
+        None=>verify_v1_build_config(bytes,&value,false),
+        Some(version) if *version==1=>verify_v1_build_config(bytes,&value,true),
+        Some(version) if *version==2=>verify_v2_build_config(bytes,&value,root_uid,launcher),
+        Some(_)=>anyhow::bail!(VERSION_UNSUPPORTED),
+    }
+}
+
+/// Today's QEMU rules, unchanged apart from tolerating an explicit `"version": 1`.
+fn verify_v1_build_config(bytes:Vec<u8>,value:&serde_json::Value,versioned:bool)->Result<VerifiedBuild> {
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    let fields=value.as_object().context("runtime configuration must be an object")?;
     let required=["qemu","kernel","busybox","firmware","data_dir","library_dir","module_dir","modules","memory_mb"];
     let optional=["toolchain","registry","cargo_git","ort_cache"];
-    ensure!(required.iter().all(|key|fields.contains_key(*key)) && fields.keys().all(|key|required.contains(&key.as_str()) || optional.contains(&key.as_str())),"invalid runtime fields");
+    ensure!(required.iter().all(|key|fields.contains_key(*key)) && fields.keys().all(|key|required.contains(&key.as_str()) || optional.contains(&key.as_str())
+        || (versioned && key=="version")),"invalid runtime fields");
     ensure!(value["memory_mb"].as_u64().is_some_and(|memory|(512..=4096).contains(&memory)),"invalid runtime memory");
     let modules=value["modules"].as_array().filter(|modules|!modules.is_empty() && modules.len()<=32).context("invalid modules")?;
     let trusted=|path:&Path|->Result<std::fs::Metadata> {
@@ -171,6 +208,89 @@ fn verify_build_config(path:&Path)->Result<(String,BTreeMap<String,String>)> {
             && before.ctime()==after.ctime() && before.ctime_nsec()==after.ctime_nsec(),"runtime file changed while hashing");
         hashes.insert(name,format!("{:x}",digest.finalize()));
     }
+    Ok((format!("{:x}",Sha256::digest(bytes)),hashes))
+}
+
+fn is_sha256(value:&serde_json::Value)->bool {
+    value.as_str().is_some_and(|sha|sha.len()==64 && sha.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Hash one pinned file without following a final symlink. It must be a
+/// regular file owned by `root_uid` with no group or other write bit.
+fn pinned_digest(path:&Path,root_uid:u32)->Option<String> {
+    use sha2::{Digest,Sha256};
+    use std::io::Read;
+    let mut file=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path).ok()?;
+    let before=file.metadata().ok()?;
+    if !before.is_file() || before.uid()!=root_uid || before.mode() & 0o022!=0 || before.len()>512*1024*1024 {return None;}
+    let mut digest=Sha256::new();let mut buffer=[0u8;65536];let mut read=0u64;
+    loop {let count=file.read(&mut buffer).ok()?;if count==0 {break;}read+=count as u64;
+        if read>before.len() {return None;}digest.update(&buffer[..count]);}
+    let after=file.metadata().ok()?;
+    (read==before.len() && before.mtime()==after.mtime() && before.mtime_nsec()==after.mtime_nsec()
+        && before.ctime()==after.ctime() && before.ctime_nsec()==after.ctime_nsec()).then(||format!("{:x}",digest.finalize()))
+}
+
+/// D9 v2: every file in `gvisor_dir` must be declared in `gvisor_manifest`
+/// and match it, every directory and file there must be root-owned without
+/// group/other write, and no symlink or special file may appear.
+fn verify_gvisor_dir(dir:&Path,manifest:&serde_json::Value,root_uid:u32)->Option<BTreeMap<String,String>> {
+    use std::collections::BTreeSet;
+    fn walk(root:&Path,at:&Path,depth:usize,root_uid:u32,files:&mut BTreeSet<String>)->Option<()> {
+        let metadata=std::fs::symlink_metadata(at).ok()?;
+        if depth>16 || !metadata.is_dir() || metadata.uid()!=root_uid || metadata.mode() & 0o022!=0 {return None;}
+        for entry in std::fs::read_dir(at).ok()? {
+            let entry=entry.ok()?;let kind=entry.file_type().ok()?;
+            if kind.is_dir() {walk(root,&entry.path(),depth+1,root_uid,files)?;}
+            else if kind.is_file() {
+                files.insert(entry.path().strip_prefix(root).ok()?.to_str()?.to_owned());
+                if files.len()>256 {return None;}
+            } else {return None;}
+        }
+        Some(())
+    }
+    let entries=manifest.as_object().filter(|entries|!entries.is_empty() && entries.len()<=256)?;
+    for (relative,sha) in entries {
+        if relative.split('/').any(|part|part.is_empty() || part=="." || part=="..") || !is_sha256(sha) {return None;}
+    }
+    let mut actual=BTreeSet::new();walk(dir,dir,0,root_uid,&mut actual)?;
+    if actual!=entries.keys().cloned().collect::<BTreeSet<_>>() {return None;}
+    let mut hashes=BTreeMap::new();
+    for (relative,expected) in entries {
+        let digest=pinned_digest(&dir.join(relative),root_uid)?;
+        if expected.as_str()!=Some(digest.as_str()) {return None;}
+        hashes.insert(format!("gvisor/{relative}"),digest);
+    }
+    Some(hashes)
+}
+
+/// D9 v2 (gVisor). The same required, optional and forbidden keys as the
+/// Python `Runtime.load`; the QEMU keys and `data_dir` are forbidden.
+fn verify_v2_build_config(bytes:Vec<u8>,value:&serde_json::Value,root_uid:u32,launcher:&Path)->Result<VerifiedBuild> {
+    use sha2::{Digest,Sha256};
+    let fields=value.as_object().context("runtime configuration must be an object")?;
+    let required=["version","gvisor_dir","gvisor_manifest","launcher_sha256","memory_mb"];
+    let optional=["toolchain","registry","cargo_git","ort_cache"];
+    ensure!(required.iter().all(|key|fields.contains_key(*key)) && fields.keys().all(|key|required.contains(&key.as_str()) || optional.contains(&key.as_str())),"invalid runtime fields");
+    ensure!(value["memory_mb"].as_u64().is_some_and(|memory|(512..=4096).contains(&memory)),"invalid runtime memory");
+    let gvisor_dir=Path::new(value["gvisor_dir"].as_str().context("invalid gVisor directory")?);
+    ensure!(gvisor_dir.is_absolute() && gvisor_dir.components().all(|part|matches!(part,std::path::Component::RootDir|std::path::Component::Normal(_))),
+        "invalid gVisor directory");
+    for key in optional {
+        let Some(raw)=value.get(key) else {continue};
+        let path=Path::new(raw.as_str().context("runtime directory missing")?);
+        ensure!(path.is_absolute() && path.is_dir(),"invalid runtime directory");
+        if key=="ort_cache" {ensure!(path.canonicalize()?==path,"ONNX dependency cache must be a literal directory");}
+        if key=="toolchain" {
+            let metadata=path.metadata()?;
+            ensure!((metadata.uid()==0 || metadata.uid()==unsafe{libc::geteuid()}) && metadata.mode() & 0o022==0,"runtime artifact is not trusted");
+        }
+    }
+    let mut hashes=verify_gvisor_dir(gvisor_dir,&value["gvisor_manifest"],root_uid).ok_or_else(||anyhow::anyhow!(GVISOR_MISMATCH))?;
+    let expected=&value["launcher_sha256"];
+    let digest=is_sha256(expected).then(||pinned_digest(launcher,root_uid)).flatten()
+        .filter(|digest|expected.as_str()==Some(digest.as_str())).ok_or_else(||anyhow::anyhow!(LAUNCHER_MISMATCH))?;
+    hashes.insert("launcher".into(),digest);
     Ok((format!("{:x}",Sha256::digest(bytes)),hashes))
 }
 
@@ -345,6 +465,131 @@ mod tests {
                 assert_eq!(artifacts.len(),5);
                 assert_eq!(artifacts["qemu"],format!("{:x}",Sha256::digest(b"trusted fixture")));
             }
+        }
+    }
+
+    fn sha(bytes:&[u8])->String {format!("{:x}",Sha256::digest(bytes))}
+    fn mode(path:&Path,mode:u32) {std::fs::set_permissions(path,std::fs::Permissions::from_mode(mode)).unwrap();}
+    /// A v1 (QEMU) declaration exactly as hosts carry it today: no `version` key.
+    fn v1_fixture(root:&Path)->serde_json::Value {
+        let mut value=serde_json::json!({"memory_mb":1024});
+        for key in ["qemu","kernel","busybox","firmware","module"] {
+            let path=root.join(format!("v1-{key}"));write(&path,b"trusted fixture").unwrap();
+            if key=="module" {value["modules"]=serde_json::json!([path]);} else {value[key]=serde_json::to_value(path).unwrap();}
+        }
+        for key in ["data_dir","library_dir","module_dir"] {
+            let path=root.join(format!("v1-{key}"));std::fs::create_dir(&path).unwrap();mode(&path,0o700);
+            value[key]=serde_json::to_value(path).unwrap();
+        }
+        value
+    }
+    /// A v2 (gVisor) declaration: `runsc` plus `gvisor-bin/`, every file pinned, plus the launcher.
+    fn v2_fixture(root:&Path)->(serde_json::Value,PathBuf) {
+        let gvisor=root.join("gvisor");std::fs::create_dir_all(gvisor.join("gvisor-bin")).unwrap();
+        let mut manifest=serde_json::Map::new();
+        for (relative,bytes) in [("runsc",&b"runsc fixture"[..]),("gvisor-bin/gvisor_sentry",&b"sentry fixture"[..])] {
+            let path=gvisor.join(relative);std::fs::write(&path,bytes).unwrap();mode(&path,0o755);
+            manifest.insert(relative.into(),sha(bytes).into());
+        }
+        mode(&gvisor.join("gvisor-bin"),0o755);mode(&gvisor,0o755);
+        let launcher=root.join("jarvis-runsc");std::fs::write(&launcher,b"launcher fixture").unwrap();mode(&launcher,0o755);
+        (serde_json::json!({"version":2,"gvisor_dir":gvisor,"gvisor_manifest":manifest,
+            "launcher_sha256":sha(b"launcher fixture"),"memory_mb":1024}),launcher)
+    }
+    fn check(root:&Path,name:&str,value:&serde_json::Value,uid:u32,launcher:&Path)->(Result<VerifiedBuild>,String) {
+        let config=root.join(name);let _=std::fs::remove_file(&config);write(&config,value.to_string().as_bytes()).unwrap();
+        let result=verify_build_config_with(&config,uid,launcher);let status=build_status(&result,&config);(result,status)
+    }
+    fn euid()->u32 {unsafe{libc::geteuid()}}
+    fn build_status(result:&Result<VerifiedBuild>,path:&Path)->String {
+        match result {Ok(_)=>"build-declaration-verified".into(),Err(error)=>build_error_status(error,path).into()}
+    }
+    #[test]
+    fn v2_build_config_required_optional_and_forbidden_keys() {
+        let root=tempfile::tempdir().unwrap();let (base,launcher)=v2_fixture(root.path());
+        let (result,status)=check(root.path(),"valid.json",&base,euid(),&launcher);
+        let (_,artifacts)=result.unwrap();assert_eq!(status,"build-declaration-verified");
+        assert_eq!(artifacts["launcher"],sha(b"launcher fixture"));
+        assert_eq!(artifacts["gvisor/runsc"],sha(b"runsc fixture"));
+        assert_eq!(artifacts["gvisor/gvisor-bin/gvisor_sentry"],sha(b"sentry fixture"));
+        for key in ["toolchain","registry","cargo_git","ort_cache"] {
+            let dir=root.path().join(key);std::fs::create_dir(&dir).unwrap();mode(&dir,0o700);
+            let mut value=base.clone();value[key]=serde_json::to_value(&dir).unwrap();
+            let (result,_)=check(root.path(),"optional.json",&value,euid(),&launcher);
+            assert!(result.is_ok(),"optional {key}: {result:?}");
+        }
+        for key in ["version","gvisor_dir","gvisor_manifest","launcher_sha256","memory_mb"] {
+            let mut value=base.clone();value.as_object_mut().unwrap().remove(key);
+            let (result,_)=check(root.path(),"required.json",&value,euid(),&launcher);
+            assert!(result.is_err(),"required {key} missing must be rejected");
+        }
+        let v1=v1_fixture(root.path());
+        for key in ["qemu","kernel","busybox","firmware","library_dir","module_dir","modules","data_dir","unexpected"] {
+            let mut value=base.clone();value[key]=v1.get(key).cloned().unwrap_or(true.into());
+            let (result,status)=check(root.path(),"forbidden.json",&value,euid(),&launcher);
+            assert!(result.is_err(),"forbidden {key} must be rejected");
+            assert_eq!(status,"build-runtime-invalid","{key}");
+        }
+        for memory in [serde_json::json!(511),serde_json::json!(4097),serde_json::json!("1024")] {
+            let mut value=base.clone();value["memory_mb"]=memory.clone();
+            assert!(check(root.path(),"memory.json",&value,euid(),&launcher).0.is_err(),"memory {memory}");
+        }
+        let mut value=base.clone();value["gvisor_dir"]="relative/gvisor".into();
+        assert!(check(root.path(),"relative.json",&value,euid(),&launcher).0.is_err());
+    }
+    #[test]
+    fn v1_and_v2_build_configs_load_side_by_side() {
+        let root=tempfile::tempdir().unwrap();
+        let v1=v1_fixture(root.path());let (v2,launcher)=v2_fixture(root.path());
+        let (result,status)=check(root.path(),"v1.json",&v1,euid(),&launcher);
+        assert_eq!(status,"build-declaration-verified","{result:?}");
+        let (hash,artifacts)=result.unwrap();
+        assert_eq!(hash,sha(v1.to_string().as_bytes()));assert_eq!(artifacts.len(),5);
+        assert_eq!(artifacts["qemu"],sha(b"trusted fixture"));
+        // The production entry point still validates v1 exactly as before.
+        let config=root.path().join("v1-production.json");write(&config,v1.to_string().as_bytes()).unwrap();
+        assert_eq!(verify_build_config(&config).unwrap().1,artifacts);
+        let mut explicit=v1.clone();explicit["version"]=1.into();
+        assert!(check(root.path(),"v1-explicit.json",&explicit,euid(),&launcher).0.is_ok());
+        let (result,status)=check(root.path(),"v2.json",&v2,euid(),&launcher);
+        assert_eq!(status,"build-declaration-verified","{result:?}");
+        assert_eq!(result.unwrap().0,sha(v2.to_string().as_bytes()));
+        for version in [serde_json::json!(3),serde_json::json!(0),serde_json::json!("2"),serde_json::Value::Null] {
+            let mut value=v2.clone();value["version"]=version.clone();
+            assert_eq!(check(root.path(),"unknown.json",&value,euid(),&launcher).1,"build-config-version-unsupported","{version}");
+        }
+        // A v1 key set under version 2 is a schema error, not a version error.
+        let mut mixed=v1.clone();mixed["version"]=2.into();
+        assert_eq!(check(root.path(),"mixed.json",&mixed,euid(),&launcher).1,"build-runtime-invalid");
+        assert_eq!(build_status(&verify_build_config(&root.path().join("absent.json")),&root.path().join("absent.json")),"build-runtime-missing");
+    }
+    #[test]
+    fn gvisor_manifest_and_launcher_mismatches_have_distinct_statuses() {
+        for scenario in ["changed","extra","missing","group-writable","dir-writable","symlink","unpinned-owner","manifest-traversal","manifest-bad-hash",
+            "launcher-hash","launcher-writable","launcher-owner","launcher-missing","launcher-bad-hash"] {
+            let root=tempfile::tempdir().unwrap();let (mut value,mut launcher)=v2_fixture(root.path());
+            let gvisor=root.path().join("gvisor");let mut uid=euid();
+            match scenario {
+                "changed"=>std::fs::write(gvisor.join("gvisor-bin/gvisor_sentry"),b"swapped sentry").unwrap(),
+                "extra"=>{std::fs::write(gvisor.join("gvisor-bin/extra"),b"extra").unwrap();mode(&gvisor.join("gvisor-bin/extra"),0o755);},
+                "missing"=>std::fs::remove_file(gvisor.join("runsc")).unwrap(),
+                "group-writable"=>mode(&gvisor.join("runsc"),0o775),
+                "dir-writable"=>mode(&gvisor.join("gvisor-bin"),0o777),
+                "symlink"=>{std::fs::remove_file(gvisor.join("runsc")).unwrap();std::os::unix::fs::symlink(&launcher,gvisor.join("runsc")).unwrap();},
+                "unpinned-owner"=>uid=uid.wrapping_add(1),
+                "manifest-traversal"=>{value["gvisor_manifest"]["../jarvis-runsc"]=sha(b"launcher fixture").into();},
+                "manifest-bad-hash"=>value["gvisor_manifest"]["runsc"]="not-a-hash".into(),
+                "launcher-hash"=>value["launcher_sha256"]=sha(b"other launcher").into(),
+                "launcher-writable"=>mode(&launcher,0o775),
+                // A file owned by someone other than the pinned owner: the system shell.
+                "launcher-owner"=>launcher=PathBuf::from("/bin/sh"),
+                "launcher-missing"=>launcher=root.path().join("absent-launcher"),
+                "launcher-bad-hash"=>value["launcher_sha256"]="LAUNCHER".into(),
+                _=>unreachable!(),
+            }
+            let (result,status)=check(root.path(),"runtime.json",&value,uid,&launcher);
+            let expected=if scenario.starts_with("launcher") {"build-config-launcher-mismatch"} else {"build-config-gvisor-mismatch"};
+            assert_eq!(status,expected,"{scenario}: {result:?}");
         }
     }
     #[test]
