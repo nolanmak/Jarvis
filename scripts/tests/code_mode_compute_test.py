@@ -1,5 +1,6 @@
 """Compute requests must be validated before any VM or package transport exists."""
 import importlib.util
+import sys
 from pathlib import Path
 import unittest
 
@@ -532,6 +533,7 @@ print('60')
         self.assertEqual(executed['downloads']['requests'], 0)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'compute lifecycle is Linux-only; refused off Linux (#1253)')
 class TaskLifecycleContractTests(unittest.TestCase):
     class Backend:
         fingerprint = 'trusted-runtime-fixture'
@@ -824,6 +826,7 @@ class TaskLifecycleContractTests(unittest.TestCase):
 
 
 class HostProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'compute host protocol is Linux-only; refused off Linux (#1253)')
     def test_disabled_helper_rejects_compute_without_reading_runtime(self):
         import json
         import subprocess

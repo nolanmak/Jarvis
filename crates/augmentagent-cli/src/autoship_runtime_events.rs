@@ -240,7 +240,7 @@ mod tests {
     use super::*;
     use augmentagent_channel_core::autoship_workflow_contract::{WorkflowOutcome, WorkflowStage};
     fn fixture() -> (tempfile::TempDir, WorkflowStore, Lease, Binding) {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-runtime-events-").unwrap();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .args(args)
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn fresh_empty_inventory_is_complete_and_legacy_missing_events_are_unknown() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-runtime-events-").unwrap();
         let path = root.path().join("workflow.db");
         let store = WorkflowStore::open(&path).unwrap();
         assert_eq!(

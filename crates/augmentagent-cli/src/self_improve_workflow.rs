@@ -2924,7 +2924,10 @@ pub(super) async fn canonical_repository(repo_root: &Path) -> Result<String> {
     );
     Ok(name.to_owned())
     }).await?;
-    repository_identity::Policy::from_env()?.canonical(&name)
+    let canonical = repository_identity::Policy::from_env()?.canonical(&name)?;
+    // #2929: requests address the name GitHub reported; state keeps `canonical`.
+    gh_budget::note_api_repository(&canonical, &name);
+    Ok(canonical)
 }
 
 async fn untracked_evidence(worktree: &Path) -> Result<Vec<(String, String)>> {
@@ -3192,8 +3195,7 @@ mod tests {
     }
 
     fn plan_repo()->tempfile::TempDir {
-        let tmp=std::fs::canonicalize("/tmp").unwrap();
-        let root=tempfile::tempdir_in(&tmp).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("workflow-plan-repo-").unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/phone.rs"),"pub fn format(n:&str)->String {n.into()}\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","main"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
@@ -3417,13 +3419,55 @@ mod tests {
     pub(super) fn control_dir() -> tempfile::TempDir {
         // Managed Cargo puts TMPDIR inside the writable build cache. Control
         // evidence must live outside every worker write root even in fixtures.
-        let dir = tempfile::Builder::new()
-            .prefix("autoship-control-test-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    /// #2989 AC: control evidence is opened with `SQLITE_OPEN_NOFOLLOW`, so the
+    /// fixture directory must contain no symlink component even where `/tmp`
+    /// itself is one.
+    #[test]
+    fn control_dir_is_canonical() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = control_dir();
+        assert_eq!(dir.path(), std::fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    /// #2989 AC: every autoship acceptance and workflow fixture below either
+    /// holds a `SQLITE_OPEN_NOFOLLOW` database or is compared against its own
+    /// canonicalization, so none of them may root at the literal `/tmp`, which
+    /// is a symlink on macOS. `canonical_tempdir` is the only admitted root:
+    /// resolving `/tmp` by hand instead skips the descriptive prefix, the 0700
+    /// mode and the short path the helper guarantees. Only the CI fixture may
+    /// resolve `/tmp`, because its trusted root is what fixtures are compared
+    /// against.
+    #[test]
+    fn autoship_acceptance_fixtures_root_at_the_canonical_tmp() {
+        // Split so this guard does not match its own source text.
+        const LITERAL: &str = concat!("tempdir_in(\"/", "tmp\")");
+        const BY_HAND: &str = concat!("canonicalize(\"/", "tmp\")");
+        for (file, source, owns_trusted_root) in [
+            ("self_improve_workflow.rs", include_str!("self_improve_workflow.rs"), false),
+            ("self_improve_contract.rs", include_str!("self_improve_contract.rs"), false),
+            ("self_improve_scope.rs", include_str!("self_improve_scope.rs"), false),
+            ("self_improve_review.rs", include_str!("self_improve_review.rs"), false),
+            ("self_improve_readiness.rs", include_str!("self_improve_readiness.rs"), false),
+            ("self_improve_hosted_ci.rs", include_str!("self_improve_hosted_ci.rs"), false),
+            ("self_improve_baseline_witness.rs", include_str!("self_improve_baseline_witness.rs"), false),
+            ("self_improve_ci_fixture.rs", include_str!("self_improve_ci_fixture.rs"), true),
+            ("self_improve_amendment_source.rs", include_str!("self_improve_amendment_source.rs"), false),
+            ("self_improve_amendment.rs", include_str!("self_improve_amendment.rs"), false),
+        ] {
+            assert!(!source.contains(LITERAL), "{file} roots a fixture at the symlinked {LITERAL}");
+            assert!(owns_trusted_root || !source.contains(BY_HAND),
+                "{file} resolves {BY_HAND} by hand; root fixtures at augmentagent_test_support::canonical_tempdir");
+        }
     }
 
     pub(super) fn repo() -> tempfile::TempDir {
@@ -3930,7 +3974,7 @@ mod tests {
 
     #[test]
     fn interrupted_audit_generation_reopens_without_erasing_failure_or_old_approval() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -3961,7 +4005,7 @@ mod tests {
     async fn cancelled_real_worker_recovers_under_new_lease_and_executes_again() {
         use tokio::io::AsyncBufReadExt;
         assert_eq!(std::env::var("AUGMENTAGENT_RUN_RESOURCES").unwrap(),"1");
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -4006,7 +4050,7 @@ mod tests {
 
     #[test]
     fn abandoned_recovery_sink_does_not_poison_later_lease() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -4032,7 +4076,7 @@ mod tests {
 
     #[test]
     fn audit_generation_recovery_does_not_accept_tampered_history() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -5279,7 +5323,7 @@ mod initial_acceptance_hold_tests {
             assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         }
-        let root=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let root=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         let upstream=root.path().join("upstream");let candidate=root.path().join("candidate");
         std::fs::create_dir(&upstream).unwrap();
         std::fs::write(upstream.join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
@@ -5337,7 +5381,7 @@ mod initial_acceptance_hold_tests {
             ("acceptance_verifier_infrastructure_unavailable","await_verifier_infrastructure_recovery"),
         ] {
             for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-                let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+                let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
                 std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
                 for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                     let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
@@ -5413,7 +5457,7 @@ mod initial_acceptance_hold_tests {
     #[tokio::test]
     async fn all_initial_source_families_keep_precise_hold_without_false_progress() {
         for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-            let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+            let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
             std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
             for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                 let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();

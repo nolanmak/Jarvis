@@ -19,6 +19,7 @@ pub mod daemon_report;
 pub mod delivery;
 pub mod imessage;
 pub mod imessage_owner;
+pub mod whatsapp_outbox;
 pub mod models;
 pub mod linkedin_archive;
 pub mod notes;
@@ -60,7 +61,7 @@ pub use surface::{
 
 pub use models::{
     Account, ActionRecord, ActionStatus, AgentPrRun, AgentRepo, ChannelSubscription,
-    ConnectionRequestRow, DriveAccount, Email, EmailRetryFailure, FriendWatch, GmailRateRefusal, LearnedPattern,
+    ConnectionRequestRow, ConversationKind, DriveAccount, Email, EmailRetryFailure, FriendWatch, GmailRateRefusal, LearnedPattern,
     LinkedInConnectionSync,
     OwnPost, PhoneIdentity, RateAuditRow, RateEvent, RateHalt, RateWarmup, ScheduledPost,
     ScheduledPostStatus, SlackWorkspace, SocialapiAccount, SocialapiWebhookEvent, SubscriptionMode,

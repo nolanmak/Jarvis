@@ -314,8 +314,7 @@ pub(super) async fn pending_issue(repo:&Path,issue:u64)->Result<bool> {
 }
 
 fn response_pr(repository:&str,response:&str)->Option<u64> {
-    response.trim().strip_prefix(&format!("https://github.com/{repository}/pull/"))?
-        .parse::<u64>().ok().filter(|number|*number>0)
+    repository_identity::repository_url_number(response.trim(),repository,"pull")
 }
 async fn direct_publication(github:&mut impl Github,number:u64,branch:&str,head:&str)->Result<Published> {
     let row:serde_json::Value=serde_json::from_str(&github.call(&["pr","view",&number.to_string(),
@@ -671,7 +670,7 @@ pub(super) fn remote_open_unmerged_proof(
         && remote["merged"].as_bool() == Some(false)
         && remote["number"].as_u64() == Some(record.pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&record.repository))
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, &record.repository))
         && matches!(observed.len(), 40 | 64) && observed.bytes().all(|b| b.is_ascii_hexdigit());
     if !identity { return None; }
     let refused = journal.filter(|raw| crate::autoship_workflow::merge_response_refused(raw));
@@ -694,7 +693,7 @@ pub(super) fn marker_merge_receipt(
     anyhow::ensure!(remote["merged"] == true && remote["number"].as_u64() == Some(record.pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
         && remote["head"]["sha"].as_str() == Some(head)
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&record.repository)),
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, &record.repository)),
         "remote PR does not prove the dispatched identity");
     let sha = remote["merge_commit_sha"].as_str().context("remote merge commit missing")?;
     anyhow::ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit())
@@ -748,7 +747,7 @@ async fn recover_dispatched_merge(
         && remote["number"].as_u64() == Some(pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
         && remote["head"]["sha"].as_str() == Some(head)
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(repository)),
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, repository)),
         "merge-reconciliation-required: remote PR does not prove the dispatched identity");
     let sha = remote["merge_commit_sha"].as_str().context("remote merge commit missing")?;
     anyhow::ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit()), "invalid remote merge commit");
@@ -1607,7 +1606,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
             for response_mode in ["known","lost"] {
-            let root=tempfile::Builder::new().prefix("autoship-publication-fixture-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publication-fixture-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PENDING_PUBLICATION_FIXTURE']);a=sys.argv[1:]
@@ -1718,7 +1717,7 @@ else:sys.exit(2)
         const CHILD:&str="AUTOSHIP_PUBLISH_RETRY_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root=tempfile::Builder::new().prefix("autoship-publish-retry-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publish-retry-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,subprocess,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PUBLISH_RETRY_FIXTURE']);a=sys.argv[1:]

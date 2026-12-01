@@ -11,11 +11,13 @@
   <meta name="apple-mobile-web-app-title" content="Jarvis">
   <title><%= thread ? `${thread.title} · Jarvis` : 'Jarvis' %></title>
   <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
-  <link rel="icon" href="/icon-192.png">
-  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/tailwind.css">
   <script src="/vendor/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"></script>
   <script src="/vendor/sse.min.js" integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"></script>
+  <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
   <script src="/web.js" defer></script>
 </head>
 <body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
@@ -23,7 +25,7 @@
   <div class="j-app">
     <aside class="j-pane j-sidebar" data-pane-name="threads" aria-label="Threads">
       <header class="j-head">
-        <a href="/" class="j-brand"><span class="j-mark" aria-hidden="true">J</span>Jarvis</a>
+        <a href="/" class="j-brand"><img src="/logo.svg" class="j-logo" width="28" height="28" alt="">Jarvis</a>
         <details class="j-menu j-menu-right">
           <summary class="j-btn" aria-label="More pages"><span class="j-more-label">More</span></summary>
           <div class="j-menu-panel" role="menu">
@@ -49,7 +51,7 @@
           <%- include('log', Object.assign({}, locals, { inPage: true })) %>
         <% } else { %>
         <div class="j-empty">
-          <span class="j-mark j-mark-lg" aria-hidden="true">J</span>
+          <img src="/logo.svg" class="j-logo j-logo-lg" width="48" height="48" alt="">
           <p class="j-empty-title"><%= missing ? 'That thread does not exist' : 'What can Jarvis do for you?' %></p>
           <p>Pick a thread or start a new one. Press <kbd class="j-kbd">⌘K</kbd> to jump anywhere.</p>
           <button type="button" class="j-btn-text" data-action="new-thread"><%- include('icon', { name: 'plus' }) %>New thread</button>
@@ -74,7 +76,8 @@
       <% } %>
     </main>
 
-    <aside class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
+    <div class="j-rail-backdrop" data-action="close-rail" aria-hidden="true"></div>
+    <aside id="approvals-rail" class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
       <header class="j-head"><div class="j-head-title"><h1>Approvals <%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: false }) %></h1></div>
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
       <div class="j-scroll">

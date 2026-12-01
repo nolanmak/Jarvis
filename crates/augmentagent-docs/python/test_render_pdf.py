@@ -1,12 +1,21 @@
+import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from render_pdf import render_pdf
+from render_pdf import DOC_FONTS, FALLBACK_FONT_DIRS, font_dir, font_dirs, render_pdf
 
 
 def extracted(pdf):
     return subprocess.run(['pdftotext', '-', '-'], input=pdf, capture_output=True, check=True).stdout.decode()
+
+
+def stub_fonts(directory, count):
+    for _, file in DOC_FONTS[:count]:
+        (Path(directory) / file).write_bytes(b'stub')
+    return directory
 
 
 class RenderPdfTests(unittest.TestCase):
@@ -35,8 +44,17 @@ class RenderPdfTests(unittest.TestCase):
         self.assertGreater(text.count('\f'), 2)
 
     def test_table_row_taller_than_a_page_keeps_all_text(self):
-        md = '| Evidence |\n| --- |\n| ' + 'Long detail. ' * 2000 + 'FINAL CELL |'
-        self.assertIn('FINAL CELL', extracted(render_pdf(md)))
+        md = '| Evidence |\n| --- |\n| ' + ' '.join(f'Detail{i}.' for i in range(2500)) + ' FinalCell |'
+        text = extracted(render_pdf(md))
+        self.assertGreater(text.count('\f'), 2)
+        for expected in ['Detail0.', 'Detail1250.', 'Detail2499.', 'FinalCell']:
+            self.assertIn(expected, text)
+
+    def test_table_header_taller_than_a_page_keeps_all_text(self):
+        md = '| ' + ' '.join(f'Heading{i}.' for i in range(2500)) + ' FinalHeading |\n| --- |\n| Evidence row |'
+        text = extracted(render_pdf(md))
+        for expected in ['Heading0.', 'Heading2499.', 'FinalHeading', 'Evidence row']:
+            self.assertIn(expected, text)
 
     def test_numbered_list_preserves_starting_number(self):
         text = extracted(render_pdf('7. Seventh exhibit\n8. Eighth exhibit'))
@@ -46,6 +64,42 @@ class RenderPdfTests(unittest.TestCase):
     def test_empty_document_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'empty'):
             render_pdf('  \n')
+
+
+class FontDiscoveryTests(unittest.TestCase):
+    def test_env_dir_with_all_four_fonts_wins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stub_fonts(directory, 4)
+            with patch.dict(os.environ, {'AUGMENTAGENT_PDF_FONT_DIR': directory}):
+                self.assertEqual(font_dir(), Path(directory))
+
+    def test_incomplete_dir_is_skipped_and_error_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stub_fonts(directory, 3)
+            with patch.dict(os.environ, {'AUGMENTAGENT_PDF_FONT_DIR': directory}), \
+                    patch('render_pdf.FALLBACK_FONT_DIRS', ()):
+                with self.assertRaises(RuntimeError) as failure:
+                    render_pdf('# Exhibit list\n\nFirst exhibit')
+            self.assertEqual(str(failure.exception), 'PDF fonts missing: install fonts-liberation')
+
+    def test_incomplete_dir_never_hides_a_later_complete_one(self):
+        with tempfile.TemporaryDirectory() as partial, tempfile.TemporaryDirectory() as complete:
+            stub_fonts(partial, 3)
+            stub_fonts(complete, 4)
+            with patch.dict(os.environ, {'AUGMENTAGENT_PDF_FONT_DIR': partial}), \
+                    patch('render_pdf.FALLBACK_FONT_DIRS', (complete,)):
+                self.assertEqual(font_dir(), Path(complete))
+
+    def test_candidates_keep_the_documented_order_and_expand_home(self):
+        with patch.dict(os.environ, {'AUGMENTAGENT_PDF_FONT_DIR': '/configured', 'HOME': '/home/example'}):
+            self.assertEqual(font_dirs(), [Path('/configured'), Path('/usr/share/fonts/truetype/liberation'),
+                                           Path('/home/example/Library/Fonts'), Path('/Library/Fonts'),
+                                           Path('/opt/homebrew/share/fonts'), Path('/usr/local/share/fonts')])
+
+    def test_unset_env_dir_is_not_a_candidate(self):
+        with patch.dict(os.environ):
+            os.environ.pop('AUGMENTAGENT_PDF_FONT_DIR', None)
+            self.assertEqual(font_dirs(), [Path(name).expanduser() for name in FALLBACK_FONT_DIRS])
 
 
 if __name__ == '__main__':

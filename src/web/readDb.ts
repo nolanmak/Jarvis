@@ -5,6 +5,7 @@
 
 import Database from "better-sqlite3";
 import type { TurnStatus, WebThread } from "./daemonClient";
+import type { IndexRow } from "./people.logic";
 
 export const DEFAULT_MESSAGE_LIMIT = 100;
 export const MAX_MESSAGE_LIMIT = 200;
@@ -44,7 +45,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: web_/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index)/.test(err.message);
 }
 
 export class ReadDb {
@@ -113,25 +114,74 @@ export class ReadDb {
     });
   }
 
-  /** Watcher query: latest web_turns.updated_at per thread, at or after `cursor`. */
-  turnsUpdatedSince(cursor: number): Array<{ thread_id: string; updated_at: number }> {
+  /** Watcher query: every web_turns row updated at or after `cursor`. */
+  turnsUpdatedSince(cursor: number): Array<{ turn_id: string; thread_id: string; updated_at: number }> {
     return this.read([], () =>
       this.db
-        .prepare(
-          `SELECT thread_id, max(updated_at) AS updated_at FROM web_turns
-           WHERE updated_at >= ? GROUP BY thread_id`,
-        )
-        .all(cursor) as Array<{ thread_id: string; updated_at: number }>,
+        .prepare("SELECT turn_id, thread_id, updated_at FROM web_turns WHERE updated_at >= ?")
+        .all(cursor) as Array<{ turn_id: string; thread_id: string; updated_at: number }>,
     );
   }
 
-  /** Watcher query: latest web_threads.changed_at at or after `cursor`, or null. */
-  threadsChangedSince(cursor: number): number | null {
+  /** Watcher query: every web_threads row changed at or after `cursor`. */
+  threadsChangedSince(cursor: number): Array<{ id: string; changed_at: number }> {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT id, changed_at FROM web_threads WHERE changed_at >= ?")
+        .all(cursor) as Array<{ id: string; changed_at: number }>,
+    );
+  }
+
+  /** One turn, or null (#activity). */
+  getTurn(turnId: string): (WebTurn & { thread_id: string }) | null {
     return this.read(null, () => {
       const row = this.db
-        .prepare("SELECT max(changed_at) AS changed_at FROM web_threads WHERE changed_at >= ?")
-        .get(cursor) as { changed_at: number | null };
-      return row.changed_at;
+        .prepare(`SELECT thread_id, ${TURN_COLUMNS} FROM web_turns WHERE turn_id = ?`)
+        .get(turnId) as (WebTurn & { thread_id: string }) | undefined;
+      return row ?? null;
     });
+  }
+
+  /**
+   * The native session a web thread is bound to (`surface_conversations`,
+   * platform `web`, account `owner`), or null when unbound or the table is
+   * missing. Used to tail the provider's transcript for live activity.
+   */
+  nativeSession(threadId: string): { provider: string; session_id: string; cwd: string } | null {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT provider, native_session_id AS session_id, cwd FROM surface_conversations
+           WHERE platform = 'web' AND account_id = 'owner' AND conversation_id = ?
+           ORDER BY created_at_ms DESC LIMIT 1`,
+        )
+        .get(threadId) as { provider: string; session_id: string; cwd: string } | undefined;
+      return row ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * People view (#2797): message_index counts per (platform, kind, handle,
+   * direction, Monday-based week) since `sinceMs`. DMs key on the counterpart;
+   * group/channel rows count only messages the other person sent. Counts only,
+   * never bodies. A missing table (daemon not migrated) reads as empty.
+   */
+  messageIndexWeekly(sinceMs: number): IndexRow[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT platform, conv_kind,
+                  CASE WHEN conv_kind = 'dm' THEN counterpart_handle ELSE sender_handle END AS handle,
+                  from_me, (ts_ms - 345600000) / 604800000 AS wk, count(*) AS n, max(ts_ms) AS last_ms
+           FROM message_index
+           WHERE ts_ms >= ?
+             AND ((conv_kind = 'dm' AND coalesce(counterpart_handle, '') <> '')
+                  OR (conv_kind <> 'dm' AND from_me = 0 AND sender_handle <> ''))
+           GROUP BY platform, conv_kind, handle, from_me, wk`,
+        )
+        .all(sinceMs) as IndexRow[],
+    );
   }
 }
