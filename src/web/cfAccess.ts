@@ -27,7 +27,7 @@ export interface VerifyOptions extends AccessConfig {
   keys: AccessKeys;
 }
 
-export type VerifyResult = { ok: true; email: string } | { ok: false; reason: string };
+export type VerifyResult = { ok: true; email: string } | { ok: false; reason: string; email?: string };
 
 const SKEW_S = 60;
 const KEY_TTL_MS = 60 * 60 * 1000;
@@ -78,7 +78,8 @@ export function verifyAccessJwt(token: string, opts: VerifyOptions): VerifyResul
   }
 
   const email = typeof claims.email === "string" ? claims.email.toLowerCase() : "";
-  if (!email || !opts.allowEmails.includes(email)) return { ok: false, reason: "email" };
+  if (!email) return { ok: false, reason: "email" };
+  if (!opts.allowEmails.includes(email)) return { ok: false, reason: "email", email };
   return { ok: true, email };
 }
 

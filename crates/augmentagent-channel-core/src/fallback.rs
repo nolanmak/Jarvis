@@ -48,6 +48,7 @@ use chrono::Utc;
 use tracing::{info, warn};
 
 use crate::cooldown::CooldownLatch;
+use crate::gateway_breaker::{GatewayBreaker, RouteDecision, RoutedOutcome};
 use crate::providers::{allowed_for, bin_resolves, chain_from_env, classify, ProviderKind};
 use crate::reasoner::{ClaudeCliReasoner, Reasoner, ReasonerError, ReasonerOpts};
 
@@ -143,6 +144,25 @@ struct Entry {
     reasoner: Arc<dyn Reasoner>,
 }
 
+/// The gateway breaker that belongs with `latch`: one cooldown file holds
+/// both the provider cooldowns and the gateway's state (#2400).
+fn breaker_for(latch: &CooldownLatch) -> GatewayBreaker {
+    GatewayBreaker::at(latch.path().to_path_buf())
+}
+
+/// What the breaker makes of one routed call. A failure is classified from
+/// its typed provider detail where there is one, so the status the gateway
+/// reported survives the anyhow chain.
+fn routed_outcome(res: &anyhow::Result<String>) -> RoutedOutcome {
+    match res {
+        Ok(_) => RoutedOutcome::Success,
+        Err(err) => RoutedOutcome::classify_failure(
+            true,
+            &ReasonerError::find_in(err).map_or_else(|| format!("{err:#}"), |re| re.to_string()),
+        ),
+    }
+}
+
 #[derive(Default)]
 struct ReviewLifecycle {
     /// The record review decisions read and every builder is added to: the
@@ -166,6 +186,10 @@ pub struct FallbackReasoner {
     gateway_only: Vec<ProviderKind>,
     workflow_native_only: bool,
     latch: CooldownLatch,
+    /// #2401 — the shared model-gateway breaker, on the same file as
+    /// `latch`, so every reasoner in this process and the next one after a
+    /// restart read one gateway state.
+    breaker: GatewayBreaker,
     /// #803 — resource accounting for this instance: `(provider, calls
     /// attempted, calls that returned Ok)`, in chain order of first use. The
     /// auto-PR loop builds one reasoner per attempt, so this IS the attempt's
@@ -367,12 +391,14 @@ fn build_reasoner_inner(workflow:bool)->Arc<FallbackReasoner> {
     if !workflow {
         entries.push(unchecked_entry(ProviderKind::Yolo));
     }
+    let latch = CooldownLatch::system();
     Arc::new(FallbackReasoner {
         entries,
         profile_enabled: crate::model_selection::runtime_profile_enabled,
         builder_pin: None,
         gateway_only,
-        latch: CooldownLatch::system(),
+        breaker: breaker_for(&latch),
+        latch,
         usage: std::sync::Mutex::new(Vec::new()),
         mutation_providers: std::sync::Mutex::new(Vec::new()),
         workflow_native_only: workflow,
@@ -413,12 +439,14 @@ fn build_pinned_inner(kind:ProviderKind,workflow:bool)->Option<Arc<FallbackReaso
         let config = crate::model_router::load().ok().flatten()?;
         (config.enabled() && config.allows(kind)).then(|| gateway_entry_for(kind)).flatten()
     }).map(|entry| {
+        let latch = CooldownLatch::system();
         Arc::new(FallbackReasoner {
             entries: vec![entry],
             profile_enabled: crate::model_selection::runtime_profile_enabled,
         builder_pin: None,
             gateway_only,
-            latch: CooldownLatch::system(),
+            breaker: breaker_for(&latch),
+            latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
             workflow_native_only: workflow,
@@ -453,6 +481,7 @@ impl FallbackReasoner {
     /// Claude-only composite — behaviorally identical to the pre-#655
     /// `ClaudeCliReasoner` construction it replaces.
     pub fn claude_only() -> Self {
+        let latch = CooldownLatch::system();
         FallbackReasoner {
             gateway_only: Vec::new(),
             profile_enabled: crate::model_selection::runtime_profile_enabled,
@@ -461,7 +490,8 @@ impl FallbackReasoner {
                 kind: ProviderKind::Claude,
                 reasoner: Arc::new(ClaudeCliReasoner::new()),
             }],
-            latch: CooldownLatch::system(),
+            breaker: breaker_for(&latch),
+            latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
             workflow_native_only: false,
@@ -484,6 +514,7 @@ impl FallbackReasoner {
                 .into_iter()
                 .map(|(kind, reasoner)| Entry { kind, reasoner })
                 .collect(),
+            breaker: breaker_for(&latch),
             latch,
             usage: std::sync::Mutex::new(Vec::new()),
             mutation_providers: std::sync::Mutex::new(Vec::new()),
@@ -542,6 +573,14 @@ impl FallbackReasoner {
             providers.push((entry.kind, until));
         }
         providers
+    }
+
+    /// #2812 — whether `kind` could serve an owner turn right now: in the
+    /// chain, admitted for full agentic work and not latched.
+    pub fn provider_ready(&self, kind: ProviderKind) -> bool {
+        self.lane_provider_availability(crate::providers::CapabilityClass::FullAgentic)
+            .iter()
+            .any(|(provider, until)| *provider == kind && until.is_none())
     }
 
     pub fn provider_names(&self) -> Vec<&'static str> {
@@ -705,6 +744,19 @@ impl FallbackReasoner {
             })?;
             crate::model_router::select_profile_for_workflow(config, selected, required)?
         };
+        // #2401 — the breaker decides BEFORE the route is bound, so no
+        // adapter reading this snapshot can open a gateway connection while
+        // the gateway is resting. An open breaker drops the route for this
+        // call: the chain then runs exactly as it does with no gateway
+        // configured, direct providers first and gateway-only entries out,
+        // because the same request may well succeed on a provider's own
+        // login. A due probe keeps the route — it IS the probe.
+        let config = match config.as_ref().filter(|router| router.enabled())
+            .map(|_| self.breaker.decide(Utc::now()))
+        {
+            Some(RouteDecision::Direct { .. }) => None,
+            _ => config,
+        };
         #[cfg(test)]
         let _ = AFTER_ROUTE_SELECTION.try_with(|hook| hook());
         let outcome = crate::model_selection::SELECTED_PROFILE.scope(selected,
@@ -813,6 +865,15 @@ impl FallbackReasoner {
             // Account cooldowns belong to the model gateway. Native-login cooldowns must
             // neither block a fresh account pool nor be cleared by its success.
             let routed = routing.as_ref().is_some_and(|r| r.enabled());
+            // #2401 — re-read before every gateway connection: an earlier
+            // entry of this same call may have opened the breaker, and a due
+            // probe is one request, not one per entry.
+            if routed {
+                if let RouteDecision::Direct { until } = self.breaker.decide(Utc::now()) {
+                    diagnostics.push(format!("{name}: skipped (model gateway resting until {until})"));
+                    continue;
+                }
+            }
             if opts.audit_logger.as_ref().is_some_and(|logger| logger.run_resources_required())
                 && (self.workflow_native_only || entry.reasoner.defers_model_admission())
                 && !workflow_route_auth(entry.kind, routed) {
@@ -870,6 +931,11 @@ impl FallbackReasoner {
             } else {
                 entry.reasoner.call(opts, &resumed_message).await
             };
+            // Only a call that went through the gateway says anything about
+            // it; the breaker logs the open and close transitions itself.
+            if routed {
+                self.breaker.record(routed_outcome(&res), Utc::now());
+            }
             if opts.audit_logger.as_ref().is_some_and(|logger|logger.resource_capacity_seen()) {
                 return Err(ReasonerError::ResourceCapacity {provider:name.into(),message:"shared run capacity requires reconciliation before retry".into()}.into());
             }
@@ -1962,6 +2028,128 @@ mod tests {
         assert_eq!(claude.count(), 2);
         assert_eq!(codex.count(), 2);
         assert!(chain.latch.latched_until("claude").is_some(), "routing must preserve the native login cooldown");
+    }
+
+    // ---- #2401: the shared gateway breaker gates routed dispatch ----
+
+    /// A gateway-backed double: the typed `401` the gateway answers with
+    /// while `unauthorized` is set, the gateway's own answer once it clears.
+    fn gateway_double(unauthorized: Arc<std::sync::atomic::AtomicBool>) -> Arc<Scripted> {
+        Arc::new(Scripted {
+            result: Box::new(move || {
+                if unauthorized.load(Ordering::SeqCst) {
+                    Err(ReasonerError::Unavailable {
+                        provider: "claude".into(),
+                        message: "API Error: 401 Unauthorized".into(),
+                    }
+                    .into())
+                } else {
+                    Ok("gateway answer".into())
+                }
+            }),
+            calls: AtomicUsize::new(0),
+            transcript_calls: AtomicUsize::new(0),
+        })
+    }
+
+    /// One gateway-only entry and one direct entry, on `dir`'s cooldown file
+    /// so every instance built from it shares the breaker's state.
+    fn breaker_chain(
+        dir: &tempfile::TempDir,
+        gateway: Arc<Scripted>,
+        direct: Arc<Scripted>,
+    ) -> FallbackReasoner {
+        let mut chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, gateway as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, direct as Arc<dyn Reasoner>),
+        ], latch_in(dir));
+        chain.gateway_only = vec![ProviderKind::Claude];
+        chain
+    }
+
+    /// Age every persisted cooldown out, so the breaker's next decision is a
+    /// due probe. Key-agnostic: the breaker's reserved key is its own.
+    fn expire_cooldowns(path: &std::path::Path) {
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let past = serde_json::json!(Utc::now() - chrono::Duration::hours(1));
+        for (_, entry) in state.as_object_mut().expect("cooldown file holds an object") {
+            entry["until"] = past.clone();
+        }
+        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn routed_claude() -> crate::model_router::RouterConfig {
+        let mut config = crate::model_router::parse(&crate::model_router::tests::fixture().to_string()).unwrap();
+        config.mode = "claude".into();
+        config
+    }
+
+    async fn routed_call(chain: &FallbackReasoner, message: &str) -> anyhow::Result<String> {
+        crate::model_selection::SELECTED_PROFILE.scope(None,
+            crate::model_router::SNAPSHOT.scope(Some(routed_claude()),
+                chain.call(&text_only_opts(), message))).await
+    }
+
+    #[tokio::test]
+    async fn routed_dispatch_obeys_the_persisted_gateway_breaker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cooldowns = latch_in(&dir).path().to_path_buf();
+        let unauthorized = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gateway = gateway_double(unauthorized.clone());
+        let direct = Scripted::ok("direct answer");
+        let chain = breaker_chain(&dir, gateway.clone(), direct.clone());
+        let breaker = GatewayBreaker::at(cooldowns.clone());
+
+        // The routed 401 opens the breaker before the next dispatch.
+        assert!(routed_call(&chain, "first routed turn").await.is_err());
+        assert_eq!((gateway.count(), direct.count()), (1, 0));
+        assert!(matches!(breaker.decide(Utc::now()), RouteDecision::Direct { .. }),
+            "a routed 401 must open the persisted breaker");
+
+        // While it is open, routed work goes direct and never connects.
+        assert_eq!(routed_call(&chain, "second routed turn").await.unwrap(), "direct answer");
+        assert_eq!((gateway.count(), direct.count()), (1, 1));
+
+        // A reasoner constructed later on the same file honors that state.
+        let restarted_gateway = gateway_double(unauthorized.clone());
+        let restarted_direct = Scripted::ok("direct answer");
+        let restarted = breaker_chain(&dir, restarted_gateway.clone(), restarted_direct.clone());
+        assert_eq!(routed_call(&restarted, "turn after a restart").await.unwrap(), "direct answer");
+        assert_eq!((restarted_gateway.count(), restarted_direct.count()), (0, 1),
+            "a fresh reasoner must honor the persisted breaker before it connects");
+
+        // The cooldown elapsed: one probe, and its success closes the breaker.
+        expire_cooldowns(&cooldowns);
+        assert_eq!(breaker.decide(Utc::now()), RouteDecision::Probe);
+        unauthorized.store(false, Ordering::SeqCst);
+        assert_eq!(routed_call(&chain, "probe turn").await.unwrap(), "gateway answer");
+        assert_eq!((gateway.count(), direct.count()), (2, 1));
+        assert_eq!(breaker.decide(Utc::now()), RouteDecision::Gateway,
+            "a successful probe closes the breaker");
+        assert_eq!(routed_call(&chain, "routed turn after recovery").await.unwrap(), "gateway answer");
+        assert_eq!((gateway.count(), direct.count()), (3, 1));
+    }
+
+    /// One due probe is one gateway request: the breaker that an entry's
+    /// failure opens stops the rest of that same routed call.
+    #[tokio::test]
+    async fn an_open_breaker_stops_the_remaining_routed_entries_of_one_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = gateway_double(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let second = gateway_double(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let chain = FallbackReasoner::for_tests(vec![
+            (ProviderKind::Claude, first.clone() as Arc<dyn Reasoner>),
+            (ProviderKind::Codex, second.clone() as Arc<dyn Reasoner>),
+        ], latch_in(&dir));
+        let mut config = routed_claude();
+        config.mode = "auto".into();
+        let result = crate::model_selection::SELECTED_PROFILE.scope(None,
+            crate::model_router::SNAPSHOT.scope(Some(config),
+                chain.call(&text_only_opts(), "routed turn"))).await;
+        assert!(result.is_err());
+        assert_eq!((first.count(), second.count()), (1, 0),
+            "the 401 the first entry hit must close the gateway for the rest of the call");
     }
 
     /// #2539 — a Discord FullAgentic turn with Claude in cooldown must be

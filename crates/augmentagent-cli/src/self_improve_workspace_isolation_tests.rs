@@ -76,10 +76,7 @@ async fn unmerged_controller_commit_is_preserved_before_refresh() {
 async fn replaced_checkout_cannot_reuse_live_publication_or_model_authority() {
     use crate::autoship_workflow::{OperationKind, WorkflowStore};
     let root = repository();
-    let state = tempfile::Builder::new()
-        .prefix("autoship-isolation-control-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let state = augmentagent_test_support::canonical_tempdir("autoship-isolation-control-").unwrap();
     let db = state.path().join("workflow.db");
     let candidate = candidate_parent(root.path())
         .await
@@ -164,10 +161,7 @@ async fn replaced_checkout_cannot_reuse_live_publication_or_model_authority() {
 #[tokio::test]
 async fn checkout_identity_survives_release_and_restart() {
     let root = repository();
-    let state = tempfile::Builder::new()
-        .prefix("autoship-isolation-control-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let state = augmentagent_test_support::canonical_tempdir("autoship-isolation-control-").unwrap();
     let db = state.path().join("workflow.db");
     let candidate = candidate_parent(root.path())
         .await
@@ -234,10 +228,7 @@ mod entry_tests;
 #[tokio::test]
 async fn dirty_checkpoint_resumes_without_changing_files_or_index() {
     let root = repository();
-    let state = tempfile::Builder::new()
-        .prefix("autoship-resume-control-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let state = augmentagent_test_support::canonical_tempdir("autoship-resume-control-").unwrap();
     let db = state.path().join("workflow.db");
     let candidate = candidate_parent(root.path())
         .await
@@ -295,10 +286,7 @@ async fn foreign_and_symlinked_checkouts_never_receive_workflow_authority() {
     for symlink in [false, true] {
         let root = repository();
         let foreign = repository();
-        let state = tempfile::Builder::new()
-            .prefix("autoship-foreign-control-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let state = augmentagent_test_support::canonical_tempdir("autoship-foreign-control-").unwrap();
         let db = state.path().join("workflow.db");
         let candidate = if symlink {
             let parent = candidate_parent(root.path()).await.unwrap();

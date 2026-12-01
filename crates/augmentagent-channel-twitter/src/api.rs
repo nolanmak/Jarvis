@@ -930,6 +930,12 @@ fn parse_user_tweets(payload: &serde_json::Value, author_id: &str) -> Vec<Tweet>
 /// `inbox_initial_state.entries[].message.message_data` + a `users` map.
 /// Tolerant of unknown shapes. REQUIRES LIVE OPERATOR VALIDATION for the
 /// exact entry nesting on large inboxes.
+///
+/// #1721 — each entry carries its own `message_data.sender_id`, so a group
+/// DM's messages are attributed to the member who sent them, never to the
+/// conversation. Twitter is still absent from
+/// `team_coverage::CHAT_PLATFORMS`: the feed states nothing about group vs
+/// 1:1 (docs/twitter-protocol.md).
 fn parse_dm_inbox(payload: &serde_json::Value) -> Vec<TwitterDm> {
     let state = payload
         .get("inbox_initial_state")
@@ -1153,6 +1159,38 @@ mod tests {
         assert_eq!(d.sender_handle, "janedoe");
         assert_eq!(d.text, "hey got a sec?");
         assert_eq!(d.created_at_ms, 1776630000000);
+    }
+
+    /// #1721 — two members of one group DM each get their own row, under
+    /// their own sender, on the one conversation id.
+    #[test]
+    fn parse_dm_inbox_attributes_each_group_entry_to_its_sender() {
+        let entry = |id: &str, sender: &str| {
+            serde_json::json!({ "message": { "id": id, "message_data": {
+                "sender_id": sender, "conversation_id": "55-99-77",
+                "text": "hey got a sec?", "time": "1776630000000"
+            }}})
+        };
+        let payload = serde_json::json!({
+            "inbox_initial_state": {
+                "users": {
+                    "55": { "name": "Jane Doe", "screen_name": "janedoe" },
+                    "77": { "name": "Bo Roe", "screen_name": "boroe" }
+                },
+                "entries": [entry("1", "55"), entry("2", "77")]
+            }
+        });
+        let got: Vec<_> = parse_dm_inbox(&payload)
+            .iter()
+            .map(|d| (d.event_id.clone(), d.sender_handle.clone(), d.conversation_id.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("1".into(), "janedoe".into(), "55-99-77".into()),
+                ("2".into(), "boroe".into(), "55-99-77".into())
+            ]
+        );
     }
 
     #[test]

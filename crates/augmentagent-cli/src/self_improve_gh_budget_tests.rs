@@ -90,7 +90,7 @@ fn calls(root: &Path) -> std::collections::BTreeMap<String, usize> {
 }
 
 async fn measure(open: u64) -> std::collections::BTreeMap<String, usize> {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = augmentagent_test_support::canonical_tempdir("gh-budget-").unwrap();
     let base = dir.path().canonicalize().unwrap();
     let root = base.join("repo");
     std::fs::create_dir(&root).unwrap();

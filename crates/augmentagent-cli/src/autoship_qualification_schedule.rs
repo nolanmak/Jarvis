@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn contract_invalid_metadata_hold_enters_only_free_inspection() {
         for attached in [false,true] {
-            let dir=tempfile::tempdir_in("/tmp").unwrap();let mut store=WorkflowStore::open(&dir.path().join("state.db")).unwrap();
+            let dir=augmentagent_test_support::canonical_tempdir("autoship-qualification-").unwrap();let mut store=WorkflowStore::open(&dir.path().join("state.db")).unwrap();
             let id="owner/repo#7";let binding=Binding {head:"head".into(),contract:"contract".into(),evidence_hash:"environment".into()};
             store.register(id,"candidate",binding.clone(),1).unwrap();let lease=store.claim(id,"original",2,1000).unwrap().unwrap();
             if attached {store.attach_pr_in_repo(&lease,"owner/repo",42,2).unwrap();}

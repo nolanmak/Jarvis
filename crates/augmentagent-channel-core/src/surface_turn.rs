@@ -207,7 +207,34 @@ where
     H: FnOnce() -> History,
     History: Future<Output = anyhow::Result<String>>,
 {
-    run_surface_turn_waiting(store, request, select, cancel, answer, load_history, None).await
+    run_surface_turn_inner(store, request, select, cancel, answer, load_history, None, None).await
+}
+
+/// [`run_surface_turn_with_history`] for a surface that falls back like a
+/// Discord owner turn (#2812). When the conversation has no explicit model
+/// selection and its native provider (bound, else Claude) is not `ready`,
+/// the turn takes the legacy route: no native session, the fallback history
+/// in the prompt and the full provider chain. A provider other than the
+/// bound one never resumes its session; after such an answer the binding is
+/// dropped, so the next turn starts a new session with the fallback history.
+pub async fn run_surface_turn_with_fallback<S, R, F, Fut, H, History>(
+    store: &Store,
+    request: SurfaceTurnRequest<'_>,
+    select: S,
+    ready: R,
+    cancel: Option<&CancellationToken>,
+    answer: F,
+    load_history: H,
+) -> anyhow::Result<SurfaceTurnOutcome>
+where
+    S: FnOnce() -> anyhow::Result<Option<ProviderKind>>,
+    R: Fn(ProviderKind) -> bool + Sync,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<String>>,
+    H: FnOnce() -> History,
+    History: Future<Output = anyhow::Result<String>>,
+{
+    run_surface_turn_inner(store, request, select, cancel, answer, load_history, None, Some(&ready)).await
 }
 
 /// How a caller hears about a long wait for the shared conversation queue
@@ -281,6 +308,27 @@ where
     H: FnOnce() -> History,
     History: Future<Output = anyhow::Result<String>>,
 {
+    run_surface_turn_inner(store, request, select, cancel, answer, load_history, wait, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_surface_turn_inner<S, F, Fut, H, History>(
+    store: &Store,
+    request: SurfaceTurnRequest<'_>,
+    select: S,
+    cancel: Option<&CancellationToken>,
+    answer: F,
+    load_history: H,
+    wait: Option<QueueWait<'_>>,
+    ready: Option<&(dyn Fn(ProviderKind) -> bool + Sync)>,
+) -> anyhow::Result<SurfaceTurnOutcome>
+where
+    S: FnOnce() -> anyhow::Result<Option<ProviderKind>>,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = anyhow::Result<String>>,
+    H: FnOnce() -> History,
+    History: Future<Output = anyhow::Result<String>>,
+{
     let turn = request.turn;
     let chat = turn.conversation();
     // Text and phone enter through different transport queues. Serialize at
@@ -321,7 +369,13 @@ where
     // with the transcript like any new session. The binding is left alone,
     // so the conversation resumes its own session once the cooldown ends.
     let failover = provider.and_then(cooldown_failover);
-    let history = if binding.is_none() || failover.is_some() {
+    // #2812 — no explicit selection, no other native provider to fail over
+    // to, and the native provider is down: fall back for this turn exactly
+    // as the legacy (Discord) route does.
+    let fall_back = failover.is_none()
+        && selection.is_none()
+        && ready.zip(provider).is_some_and(|(ready, native)| !ready(native));
+    let history = if binding.is_none() || failover.is_some() || fall_back {
         match cancel {
             Some(token) => tokio::select! {
                 biased;
@@ -333,6 +387,24 @@ where
     } else {
         String::new()
     };
+
+    if fall_back {
+        tracing::warn!(turn_id = %turn.turn_id(), provider = ?provider,
+            "native provider unavailable; turn falls back without its native session");
+        let run = answer(legacy_prompt(&history, request.current));
+        let answered = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Ok(SurfaceTurnOutcome::Cancelled),
+                result = run => result?,
+            },
+            None => run.await?,
+        };
+        if binding.is_some() && !discord {
+            store.reset_surface_conversation(chat)?;
+        }
+        return Ok(SurfaceTurnOutcome::Answered(answered));
+    }
     let Some(preferred) = provider else {
         return Ok(SurfaceTurnOutcome::Answered(
             answer(legacy_prompt(&history, request.current)).await?,

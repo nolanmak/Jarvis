@@ -118,6 +118,7 @@ with b.CommandStorage(json.loads(sys.argv[2]),sys.argv[3]):
             with bridge.CommandStorage(self.config, self.root): self.fail('unsafe lock admitted')
         self.assertTrue(self.available())
 
+    @unittest.skipUnless(sys.platform == 'linux', 'build storage descendant reaping is Linux-only; refused off Linux (#1253)')
     def test_cancellation_keeps_lock_until_detached_descendants_reaped(self):
         receipt = self.root / 'cleanup'
         pids = self.root / 'pids'
@@ -151,6 +152,7 @@ with b.CommandStorage(json.loads(sys.argv[2]),sys.argv[3]):
                 supervisor.terminate()
                 supervisor.wait(timeout=8)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'build storage descendant reaping is Linux-only; refused off Linux (#1253)')
     def test_supervisor_retains_global_and_target_descriptor_set(self):
         paths = [self.root / 'disk-build.lock', self.root / 'target-inode.lock', self.root / 'target-path.lock']
         descriptors = [os.open(path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600) for path in paths]

@@ -921,7 +921,7 @@ mod tests {
     fn verifier_toolchain_child(test:&str)->Option<PathBuf> {
         const CHILD:&str="AUTOSHIP_VERIFIER_TOOLCHAIN_CHILD";
         if let Some(root)=std::env::var_os(CHILD) {return Some(root.into());}
-        let root=tempfile::tempdir_in("/tmp").unwrap();let home=root.path().join("operator");std::fs::create_dir(&home).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("verifier-toolchain-").unwrap();let home=root.path().join("operator");std::fs::create_dir(&home).unwrap();
         let output=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact",&format!("self_improve::acceptance::tests::{test}"),"--nocapture","--test-threads=1"])
             .env_clear().env("PATH","/usr/bin:/bin").env("HOME",home).env(CHILD,root.path())
@@ -1176,8 +1176,8 @@ mod tests {
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let target = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("acceptance-root-").unwrap();
+        let target = augmentagent_test_support::canonical_tempdir("acceptance-target-").unwrap();
         std::fs::write(root.path().join("test_case.py"), "import unittest\nclass Case(unittest.TestCase):\n def test_behavior(self):\n  self.assertEqual(1, 2, 'intended regression witness')\n").unwrap();
         let invocation = crate::autoship_contract::VerifierCommand::PythonUnittest {
             test: "test_case.Case.test_behavior".into(),
@@ -1465,7 +1465,7 @@ mod initial_diagnostic_tests {
     }
 
     async fn fixture()->(tempfile::TempDir,tempfile::TempDir,workflow::WorkflowGuard) {
-        let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("acceptance-control-").unwrap();
         std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
             let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
@@ -2169,8 +2169,8 @@ mod workflow_tests {
 
     #[tokio::test]
     async fn candidate_only_test_markers_cannot_certify_a_production_red_green_transition() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let target = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("acceptance-root-").unwrap();
+        let target = augmentagent_test_support::canonical_tempdir("acceptance-target-").unwrap();
         trusted_git(root.path(), &["init", "-q"]).await.unwrap();
         std::fs::create_dir(root.path().join("tests")).unwrap();
         let production = "def warning_visible():\n    return True\n";
@@ -2224,7 +2224,7 @@ mod workflow_tests {
         let candidate = vec![registration.observe(root.path(), "observe", registration.binding(&head).unwrap(), &green).unwrap()];
         assert!(registration.candidate_passes(&baseline,&candidate,&registration.binding(&head).unwrap()).unwrap(),
             "keep the raw counterexample: data comparison alone cannot establish production semantics");
-        let control=tempfile::tempdir_in("/tmp").unwrap();
+        let control=augmentagent_test_support::canonical_tempdir("acceptance-control-").unwrap();
         let prepared=PreparedAcceptance {proposal,baseline:BaselineEvidence {registration,receipts:baseline}};
         baseline_witness::persist_scripted(root.path(),control.path(),&prepared,false).unwrap();
         let qualified=baseline_witness::candidate_passes(root.path(),control.path(),&prepared,&candidate,&prepared.baseline.registration.binding(&head).unwrap());
@@ -2234,8 +2234,8 @@ mod workflow_tests {
 
     #[tokio::test]
     async fn real_baseline_noop_candidate_green_and_harness_tamper() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let target = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("acceptance-root-").unwrap();
+        let target = augmentagent_test_support::canonical_tempdir("acceptance-target-").unwrap();
         trusted_git(root.path(), &["init", "-q"]).await.unwrap();
         std::fs::write(root.path().join("behavior.py"), "READY = False\n").unwrap();
         trusted_git(root.path(), &["add", "behavior.py"])
@@ -2328,7 +2328,7 @@ mod workflow_tests {
         assert!(registration
             .candidate_passes(&baseline, &candidate, &registration.binding(&head).unwrap())
             .unwrap());
-        let control=tempfile::tempdir_in("/tmp").unwrap();
+        let control=augmentagent_test_support::canonical_tempdir("acceptance-control-").unwrap();
         let qualified=PreparedAcceptance {proposal:proposal.clone(),baseline:BaselineEvidence {registration:registration.clone(),receipts:baseline.clone()}};
         assert!(baseline_witness::assert_current(root.path(),control.path(),&qualified).is_err());
         baseline_witness::persist_scripted(root.path(),control.path(),&qualified,true).unwrap();
@@ -3177,7 +3177,7 @@ print('[]')
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path();
             // Managed TMPDIR is writable build storage, never audit authority.
-            let control = tempfile::tempdir_in("/tmp").unwrap();
+            let control = augmentagent_test_support::canonical_tempdir("acceptance-control-").unwrap();
             trusted_git(root, &["init", "-q"]).await.unwrap();
             std::fs::create_dir(root.join("autoship_verifiers")).unwrap();
             let adapter = "autoship_verifiers/observe.py";

@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart the AugmentAgent daemon if it is active but silent (wedged)
+Documentation=https://github.com/Ship-Systems/Jarvis/blob/main/scripts/augmentagent-liveness.sh
+
+[Service]
+Type=oneshot
+ExecStart="@REPO_ROOT@/scripts/augmentagent-liveness.sh"

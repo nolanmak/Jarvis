@@ -1446,3 +1446,43 @@ These receipts precede the subsequent main integration and help-snapshot fix;
 new-head CI is required. They provide no Intel macOS or live audio qualification.
 The separate Rust job reached 912 passing CLI tests but failed the stale
 `wiki_ask_help` snapshot, which omitted the implemented `--daemon` option.
+
+### Streamed answers: offline completion and deferred live gate (#2412, 2026-11-29)
+
+Streaming to ConversationRelay (#1547) stays as merged in #1563. The offline
+suites that carry its acceptance map were re-run on this Linux workspace and
+pass on current main: `augmentagent-phone` lib (49), `--test relay` (24),
+`--test speech` (14), `--test service` (52), `--test fast` (32) and
+`augmentagent-channel-core --test phone_agent` (24). These are the streaming
+targets of the required `scripts/phone-offline-tests.py` runner.
+
+| #1547 criteria | Offline evidence |
+| --- | --- |
+| AC1 | `relay::ac01_streamed_partials_then_finish_emit_ordered_frames_with_one_last`, `relay::ac01_last_chunk_may_carry_last_true_and_empty_partials_are_not_sent` |
+| AC2 | `speech::ac02_chunks_concatenate_to_the_input_byte_for_byte` |
+| AC3 | `speech::ac03_chunks_respect_cap_and_end_at_sentence_punctuation`, `speech::ac03_cap_splits_at_the_last_whitespace_or_not_at_all` |
+| AC4 | `relay::ac04_interrupt_drops_all_partials_of_the_stale_generation`, `service::ac04_real_websocket_interrupt_silences_the_stale_stream_until_the_next_turn` |
+| AC5 | `service::ac05_real_websocket_streams_first_sentence_before_the_agent_completes`, `fast::step1_first_sentence_is_spoken_before_the_model_completes` |
+| AC6 | None. Deferred, see below |
+| AC7 | `relay::ac07_final_utterance_suppresses_later_stream_for_the_same_turn`, `phone_agent::phone_turn_streams_the_sanitized_answer_then_finishes` |
+| AC8 | `speech::ac08_markdown_inputs_sanitize_to_exact_plain_text`, `speech::ac08_sanitized_output_never_contains_markup_or_urls`, `speech::ac08_markdown_shaped_input_never_contains_markup_or_urls` |
+| AC9 | `speech::ac09_streaming_transform_matches_whole_string_within_hold_back`, `speech::ac09_random_split_points_do_not_change_sanitized_output` |
+| AC10 | `speech::ac10_boundary_table_splits_at_expected_positions`, `speech::ac10_bullet_always_splits_and_is_never_emitted` |
+| AC11 | `speech::ac11_sanitized_then_chunked_matches_sanitized_whole_text` |
+
+Every result above is offline-only: scripted agents, loopback WebSockets and
+synthetic frames, with no credentials and no provider involved. None of them
+can observe Twilio validation error 64107, because that code only reaches a
+session from the real provider; the harness never emits it as a verdict on the
+frames Jarvis writes. Passing these suites therefore says nothing about live
+audio, latency or provider acceptance of streamed frames.
+
+AC6 (no `error` frames for streamed frames in a live owner call, call completes
+normally) is deferred to the #1554 live gate as a non-blocking owner follow-up.
+It is not claimed as offline-verified here. Remaining streaming follow-ups (idle
+flush and `finish` retirement) are tracked in #1580.
+
+This record changes no rollout path: no credential, live call, deployment,
+production switch or runtime default was touched, and the phone runtime stays
+default-off under `AUGMENTAGENT_PHONE_ENABLED`. The broader #1496 acceptance
+audit above stays open.

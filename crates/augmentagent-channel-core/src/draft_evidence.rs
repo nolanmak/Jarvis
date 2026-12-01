@@ -121,20 +121,25 @@ pub struct EvidenceOutcome {
 }
 
 impl EvidenceOutcome {
+    /// Measured time this check spent in one kind of step, so a receipt can
+    /// separate model latency from retrieval latency (#1730).
+    pub fn elapsed_ms_for(&self, kind: StepKind) -> u64 {
+        self.step_timings
+            .iter()
+            .filter(|step| step.kind == kind)
+            .map(|step| step.elapsed_ms)
+            .sum()
+    }
+
     pub fn budget_consumer(&self) -> BudgetConsumer {
-        let total = |kind| {
-            self.step_timings
-                .iter()
-                .filter(|step| step.kind == kind)
-                .map(|step| step.elapsed_ms)
-                .sum::<u64>()
-        };
-        let model = total(StepKind::ModelDecision);
+        let model = self.elapsed_ms_for(StepKind::ModelDecision);
         if self.step_timings.is_empty() {
             BudgetConsumer::None
-        } else if total(StepKind::GateWait) > model.max(total(StepKind::Retrieval)) {
+        } else if self.elapsed_ms_for(StepKind::GateWait)
+            > model.max(self.elapsed_ms_for(StepKind::Retrieval))
+        {
             BudgetConsumer::GateWait
-        } else if total(StepKind::Retrieval) > model {
+        } else if self.elapsed_ms_for(StepKind::Retrieval) > model {
             BudgetConsumer::Retrieval
         } else {
             BudgetConsumer::ModelDecision
@@ -474,12 +479,14 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
     match std::fs::read_to_string(source) {
         Ok(raw) => {
             use sha2::{Digest, Sha256};
-            if offset > 0 && offset >= raw.chars().count() {
+            let visible = raw.as_str();
+            let len = visible.chars().count();
+            if offset > 0 && offset >= len {
                 return json!({"error":"Read offset beyond source length"});
             }
-            let text: String = raw.chars().skip(offset).take(PAGE_CHARS).collect();
+            let text: String = visible.chars().skip(offset).take(PAGE_CHARS).collect();
             let next = offset.saturating_add(text.chars().count());
-            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<raw.chars().count()).then_some(next)})
+            json!({"path":relative,"sha256":format!("{:x}",Sha256::digest(raw.as_bytes())),"text":text,"next_offset":(next<len).then_some(next)})
         }
         Err(_) => json!({"error":"Wiki source unreadable"}),
     }

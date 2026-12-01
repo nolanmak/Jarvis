@@ -3,7 +3,8 @@
  *  served by Express static at /tailwind.css. See views/partials/header.ejs.
  */
 module.exports = {
-  content: ["./views/**/*.ejs"],
+  // web.js builds the live activity panel (j-live-*, j-step-*) in the browser.
+  content: ["./views/**/*.ejs", "./public/web.js"],
   darkMode: "class",
   theme: {
     extend: {

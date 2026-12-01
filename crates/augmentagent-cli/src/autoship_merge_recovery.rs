@@ -150,7 +150,7 @@ pub async fn resolve(
         ensure!(
             repository["full_name"]
                 .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(&record.repository)),
+                .is_some_and(|name| crate::self_improve::same_repository(name, &record.repository)),
             "GitHub repository identity differs"
         );
         if repository["permissions"]["admin"] != true {
@@ -176,7 +176,7 @@ pub async fn resolve(
         || remote["node_id"].as_str() != Some(record.node.as_str())
         || !remote["base"]["repo"]["full_name"]
             .as_str()
-            .is_some_and(|name| name.eq_ignore_ascii_case(&record.repository))
+            .is_some_and(|name| crate::self_improve::same_repository(name, &record.repository))
     {
         return failure(
             operation,
@@ -260,7 +260,7 @@ pub async fn resolve(
                     && remote["head"]["sha"] == receipt["expected_head"]
                     && remote["merge_commit_sha"] == receipt["merge_commit"]
                     && remote["merged_at"] == receipt["merged_at"]
-                    && remote["merged_by"]["login"] == receipt["merged_by"],
+                    && same_merge_actor(&remote["merged_by"]["login"], &receipt["merged_by"]),
                 "remote merge contradicts accepted controller response"
             );
             return Ok((Some(receipt), None));
@@ -460,4 +460,26 @@ pub async fn run(operation: &str, classification: &str, evidence: &Path, json_ou
         );
     }
     code
+}
+
+/// The REST merge actor against the GraphQL receipt actor. GraphQL names a
+/// GitHub App's bot `<slug>`; REST names it `<slug>[bot]`.
+fn same_merge_actor(remote: &Value, receipt: &Value) -> bool {
+    match (remote.as_str(), receipt.as_str()) {
+        (Some(remote), Some(receipt)) => crate::self_improve::same_github_actor(remote, receipt),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod merge_actor_tests {
+    use serde_json::json;
+
+    #[test]
+    fn app_merge_actor_matches_across_rest_and_graphql_spellings() {
+        assert!(super::same_merge_actor(&json!("autoship-app[bot]"), &json!("autoship-app")));
+        assert!(super::same_merge_actor(&json!("owner"), &json!("owner")));
+        assert!(!super::same_merge_actor(&json!("other-app[bot]"), &json!("autoship-app")));
+        assert!(!super::same_merge_actor(&json!(null), &json!(null)));
+    }
 }

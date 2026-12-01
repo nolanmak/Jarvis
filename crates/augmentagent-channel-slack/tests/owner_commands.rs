@@ -96,6 +96,29 @@ impl ConversationControl for FakeControl {
     }
 }
 
+/// A running turn whose end lets the dispatcher claim the conversation's next
+/// event at once, before `cancel_running` returns.
+struct ClaimsOnCancel {
+    store: Arc<Store>,
+    claimed: Mutex<Vec<String>>,
+}
+
+impl ConversationControl for ClaimsOnCancel {
+    fn is_running(&self, _conversation: &SurfaceConversationRef) -> bool {
+        true
+    }
+    fn cancel_running(&self, conversation: &SurfaceConversationRef) -> bool {
+        if let Some(event) = self
+            .store
+            .claim_next_inbound_event_for(conversation.account().platform(), 1, 5)
+            .unwrap()
+        {
+            self.claimed.lock().unwrap().push(event.event_id);
+        }
+        true
+    }
+}
+
 struct FakeProcs {
     procs: Vec<ClaudeProc>,
     self_pid: i32,
@@ -558,6 +581,41 @@ async fn cancel_all_stops_the_running_request_and_drops_the_queue() {
         nothing.contains("Nothing is running or queued"),
         "{nothing}"
     );
+}
+
+#[tokio::test]
+async fn cancel_all_drops_the_queue_before_stopping_the_turn() {
+    let f = Fixture::new();
+    let c = f.commands();
+    for (i, id) in ["D00000001:1", "D00000001:2"].iter().enumerate() {
+        f.store
+            .record_inbound_event(
+                &NewInboundEvent {
+                    conversation: dm(),
+                    event_id: (*id).into(),
+                    kind: "message".into(),
+                    occurred_at_ms: i as i64,
+                    payload: "{}".into(),
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let busy = ClaimsOnCancel {
+        store: Arc::clone(&f.store),
+        claimed: Mutex::default(),
+    };
+    let reply = run(&c, &dm(), &busy, "cancel all").await;
+    let claimed = busy.claimed.lock().unwrap().clone();
+    assert!(
+        claimed.is_empty(),
+        "a queued message would run: {claimed:?}"
+    );
+    assert_eq!(
+        reply,
+        "Stopped the running request and dropped 2 queued message(s)."
+    );
+    assert_eq!(f.store.queued_inbound_events(&dm()).unwrap(), 0);
 }
 
 #[tokio::test]
