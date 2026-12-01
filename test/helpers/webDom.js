@@ -84,6 +84,7 @@ function loadWebJs(opts = {}) {
     localStorage: { getItem: () => null, setItem() {} },
     navigator: {}, crypto: require("node:crypto").webcrypto, getComputedStyle: () => ({ display: "block" }),
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
+    setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},
     Date: opts.Date || Date, Intl, console,
   };
   window.document = document;
