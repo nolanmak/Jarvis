@@ -376,6 +376,18 @@
   .j-revise { display: flex; flex-direction: column; gap: 8px; }
   .j-revise[hidden] { display: none; }
   .j-revise .j-btn-text { justify-content: center; }
+  /* #2818 needs-input asks on an approval card */
+  .j-asks { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 10px;
+    border-left: 3px solid rgb(var(--j-warn)); background: rgb(var(--j-warn) / .08); }
+  .j-asks-title { font-size: 13px; font-weight: 600; color: rgb(var(--j-warn)); }
+  .j-asks-list { display: flex; flex-direction: column; gap: 4px; font-size: 14px; overflow-wrap: anywhere; }
+  .j-asks-kind { font-weight: 600; }
+  .j-asks-fill > summary { list-style: none; justify-content: center; cursor: pointer; }
+  .j-asks-fill > summary::-webkit-details-marker { display: none; }
+  .j-asks-fields { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .j-asks-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: rgb(var(--j-muted)); overflow-wrap: anywhere; }
+  .j-asks-fields .j-btn-text { justify-content: center; }
+  .j-ask-warn { font-size: 13px; font-weight: 550; color: rgb(var(--j-warn)); }
   /* #2816 — Schedule picker, proposed send time, Scheduled section */
   .j-schedule { display: flex; flex-direction: column; gap: 8px; }
   .j-schedule[hidden] { display: none; }
