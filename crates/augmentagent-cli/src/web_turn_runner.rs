@@ -7,7 +7,9 @@
 //! it; inside the answer closure a global semaphore caps concurrent web
 //! turns, then `queued → running` is compared-and-swapped (a failed swap
 //! means the turn was cancelled). Exactly one terminal write follows. An
-//! owner command (#2874) is answered before all of this, with no model call.
+//! owner command (#2874) is answered before all of this, with no model
+//! call, but only after the same `queued → running` swap, so a cancelled
+//! command never runs.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,9 +133,10 @@ impl WebTurnRunner {
     }
 
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
-        // #2874 — an owner command is answered without a model call.
-        if let Some(reply) = self.handler.web_owner_command(thread_id, turn_id, text).await {
-            return self.answer_command(turn_id, &reply);
+        // #2874 — an owner command is answered without a model call, after
+        // the same claim, so a cancelled turn runs no command.
+        if self.handler.is_web_owner_command(text) {
+            return self.run_command(thread_id, turn_id, text).await;
         }
         let turn = web_turn_ref(thread_id, turn_id);
         let request = SurfaceTurnRequest {
@@ -193,17 +196,32 @@ impl WebTurnRunner {
         end_browser_session(thread_id, turn_id).await;
     }
 
-    /// Record a command reply as the turn's answer. A turn cancelled while
-    /// queued stays cancelled and gets no reply.
-    fn answer_command(&self, turn_id: &str, reply: &str) {
+    /// Claim the turn, then run the owner command and record its reply as
+    /// the turn's answer. A turn cancelled while queued stays cancelled and
+    /// the command never runs, so a cancelled turn changes no state and
+    /// kills no process.
+    async fn run_command(&self, thread_id: &str, turn_id: &str, text: &str) {
         match self.store.web_start_turn(turn_id) {
-            Ok(true) => self.end(turn_id, WebTurnEnd::Done(reply)),
+            Ok(true) => {}
             Ok(false) => {
                 self.registry().remove(turn_id);
+                return;
             }
             Err(error) => {
                 let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
-                self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+                return self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+            }
+        }
+        match self.handler.web_owner_command(thread_id, turn_id, text).await {
+            Some(reply) => self.end(turn_id, WebTurnEnd::Done(&reply)),
+            // `is_web_owner_command` accepted the text, so this cannot
+            // happen; the claimed turn still needs its one terminal write.
+            None => {
+                tracing::error!(turn_id, "web owner command gave no reply");
+                self.end(
+                    turn_id,
+                    WebTurnEnd::Failed(WebTurnErrorCode::Internal, "owner command gave no reply"),
+                );
             }
         }
     }

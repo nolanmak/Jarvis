@@ -12537,6 +12537,10 @@ impl QueryHandler for WikiQuerier {
         )
     }
 
+    fn is_web_owner_command(&self, text: &str) -> bool {
+        web_commands::is_command(text)
+    }
+
     async fn web_owner_command(&self, thread_id: &str, turn_id: &str, text: &str) -> Option<String> {
         web_commands::run(self, thread_id, turn_id, text).await
     }

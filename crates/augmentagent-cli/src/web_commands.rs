@@ -19,8 +19,20 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
     ("help", "help"),
 ];
 
+/// Whether `text` is one of this surface's commands. Pure, so the turn
+/// runner can ask it before it claims the turn: a command may change state
+/// (`/model set`) or kill a process (`!loops stop`), so it must not run for
+/// a turn that was cancelled while queued. Every command is recognised by
+/// its first token, which is what [`run`] dispatches on, so `run` answers
+/// whatever this accepts.
+pub(crate) fn is_command(text: &str) -> bool {
+    let text = text.trim();
+    is_help(text) || is_model(text) || is_search(text) || is_loops(text)
+}
+
 /// The reply to an owner command typed in web thread `thread_id` as turn
-/// `turn_id`, or `None` for ordinary text that goes to the model.
+/// `turn_id`, or `None` for ordinary text that goes to the model. Called
+/// only for text [`is_command`] accepted, once the turn is claimed.
 pub(crate) async fn run(
     querier: &crate::WikiQuerier,
     thread_id: &str,
@@ -32,20 +44,20 @@ pub(crate) async fn run(
     if is_help(text) {
         return Some(help());
     }
-    if matches!(text.split_whitespace().next(), Some("/model" | "model")) {
+    if is_model(text) {
         return model(querier, thread_id, &scope, text);
     }
-    let (availability, _) =
-        crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
-    if let Some(reply) = crate::web::command::run(
-        text,
-        &scope,
-        &crate::web::pins::PinStore::new(crate::web::pins::config_path()),
-        &availability,
-    ) {
-        return Some(reply);
+    if is_search(text) {
+        let (availability, _) =
+            crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key);
+        return crate::web::command::run(
+            text,
+            &scope,
+            &crate::web::pins::PinStore::new(crate::web::pins::config_path()),
+            &availability,
+        );
     }
-    if text == "!loops" || text.starts_with("!loops ") {
+    if is_loops(text) {
         return Some(augmentagent_approval_discord::handle_process_command(text, true).await);
     }
     None
@@ -53,6 +65,18 @@ pub(crate) async fn run(
 
 fn is_help(text: &str) -> bool {
     matches!(text, "help" | "/help" | "!help" | "commands")
+}
+
+fn is_model(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/model" | "model"))
+}
+
+fn is_search(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/search")
+}
+
+fn is_loops(text: &str) -> bool {
+    text == "!loops" || text.starts_with("!loops ")
 }
 
 /// `/model` for the thread. A thread bound to a native session refuses a
