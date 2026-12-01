@@ -19,6 +19,8 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
             "Wiki search requires a topic",
         ));
     }
+    let normalized_query = terms.join(" ");
+    let matches = |value: &str| terms.iter().all(|term| value.contains(term));
     let mut pending: Vec<_> = ["threads", "projects", "about", "orgs", "people"]
         .iter()
         .map(|p| root.join(p))
@@ -84,6 +86,14 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                         .to_string_lossy()
                         .into_owned();
                     let text = String::from_utf8_lossy(&raw);
+                    let body = text.to_lowercase();
+                    let relative_lower = relative.to_lowercase();
+                    if !terms
+                        .iter()
+                        .all(|term| body.contains(term) || relative_lower.contains(term))
+                    {
+                        continue;
+                    }
                     let frontmatter = split_frontmatter(&text).and_then(|(header, _)| {
                         serde_yaml_ng::from_str::<serde_yaml_ng::Value>(header).ok()
                     });
@@ -108,21 +118,17 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                         .to_string_lossy()
                         .to_lowercase()
                         .replace(['-', '_'], " ");
-                    let body = text.to_lowercase();
                     let title = body
                         .lines()
                         .find_map(|line| line.strip_prefix("# "))
                         .unwrap_or("");
-                    let matches = |value: &str| terms.iter().all(|term| value.contains(term));
                     let identity = format!("{slug} {title} {names}");
-                    let rank = if slug == terms.join(" ") || title == terms.join(" ") {
+                    let rank = if slug == normalized_query || title == normalized_query {
                         0
                     } else if matches(&identity) {
                         1
-                    } else if matches(&format!("{relative} {body}")) {
-                        2
                     } else {
-                        continue;
+                        2
                     };
                     hits.push((rank, relative));
                 }
