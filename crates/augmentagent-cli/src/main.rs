@@ -3993,6 +3993,13 @@ async fn main() -> Result<()> {
                 install_owner_image_archive();
             }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
+            // #3108 — one conversation viewer (one live-fetch cache) behind
+            // both the dashboard drawer and the Discord card's "Show
+            // conversation".
+            let conversation_viewer = Arc::new(augmentagent_channel_core::conversation_view::ConversationViewer::new(
+                store.clone(),
+                conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+            ));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
                 Arc::clone(&store),
@@ -4003,6 +4010,7 @@ async fn main() -> Result<()> {
                 interrupted_discord_turns,
                 Some(discord_phone_pending.clone()),
                 true,
+                Some(conversation_viewer.clone() as Arc<dyn augmentagent_approval_discord::ConversationReader>),
             )
             .await
             {
@@ -4272,7 +4280,7 @@ async fn main() -> Result<()> {
                 }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
                     "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
                     as Arc<dyn ApprovalActionHandler>),
-                    conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+                    conversation_viewer.clone(),
                     shutdown.clone()) {
                     tasks.push(worker);
                 }
@@ -17077,6 +17085,7 @@ async fn build_broker(
         Vec::new(),
         None,
         false,
+        None,
     )
     .await
 }
@@ -17097,6 +17106,7 @@ async fn build_approval_surfaces(
     interrupted_discord_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     start_owner_worker: bool,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<(Arc<dyn ApprovalBroker>, Option<Arc<ReplyApprover>>)> {
     if dry_run {
         return Ok((Arc::new(NoopBroker), None));
@@ -17198,6 +17208,7 @@ async fn build_approval_surfaces(
             interrupted_discord_turns,
             phone_pending,
             shared_query.clone(),
+            conversations,
         )
         .await
         {
@@ -17291,6 +17302,7 @@ async fn start_discord_broker(
     interrupted_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     shared_query: Option<Arc<WikiQuerier>>,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<DiscordApprovalBroker> {
     let channel_id: u64 = std::env::var("DISCORD_CHANNEL_ID")
         .context("DISCORD_CHANNEL_ID env var required")?
@@ -17339,6 +17351,7 @@ async fn start_discord_broker(
         journal_ops,
         voice_socket_path,
         interrupted_turns,
+        conversations,
     })
     .await
     .context("start discord broker")?;

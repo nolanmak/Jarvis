@@ -376,6 +376,30 @@ pub fn merge(
     out
 }
 
+/// #3108 — the Discord card's "Show conversation" reads through the same
+/// viewer as the dashboard (shared cache, same scope rules).
+#[async_trait]
+impl augmentagent_approval_discord::ConversationReader for ConversationViewer {
+    async fn recent(
+        &self,
+        action_id: &str,
+        limit: usize,
+    ) -> Result<Option<augmentagent_approval_discord::ConversationSnapshot>, String> {
+        match self.read(action_id, None, Some(limit)).await {
+            Ok(view) => Ok(Some(augmentagent_approval_discord::ConversationSnapshot {
+                counterpart: view.counterpart,
+                compose: view.compose,
+                messages: view.messages,
+                has_more: view.has_more,
+                partial: view.partial,
+                reason: view.reason,
+            })),
+            Err(ViewError::NotFound) => Ok(None),
+            Err(ViewError::Store(e)) => Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +692,17 @@ mod tests {
             "",
         );
         assert_eq!(merged.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn discord_reader_returns_the_newest_page_and_none_for_unknown() {
+        use augmentagent_approval_discord::ConversationReader;
+        let (_dir, store, id) = seeded();
+        let viewer = ConversationViewer::new(store, ConversationSources::default());
+        let snap = viewer.recent(&id, 2).await.unwrap().expect("action exists");
+        let bodies: Vec<_> = snap.messages.iter().map(|m| m.body.as_str()).collect();
+        assert_eq!(bodies, ["hello back", "are you free?"]);
+        assert!(snap.has_more);
+        assert!(viewer.recent("nope", 15).await.unwrap().is_none());
     }
 }
