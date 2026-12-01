@@ -265,18 +265,29 @@ pub(super) async fn claimed_by_pr(
 static AUTOSHIP_LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The GitHub account autoship acts as (the `gh` login), cached once known.
-/// The one lookup of the controller identity: every caller shares it, so
-/// `gh api user` runs at most once per process after a success. A failure is
+/// The one lookup of the controller identity: every caller shares it, so the
+/// viewer query runs at most once per process after a success. A failure is
 /// not cached. `None` when it cannot be read; claim callers then treat every
-/// assignee as foreign.
+/// assignee as foreign. GraphQL `viewer`, unlike REST `/user`, also answers
+/// for a GitHub App installation token (as `<slug>[bot]`).
 pub(super) async fn autoship_login(root: &Path) -> Option<String> {
     if let Some(login) = AUTOSHIP_LOGIN.get() {
         return Some(login.clone());
     }
-    let (ok, out, _) = run(&gh_bin(), &["api", "user", "--jq", ".login"], root)
-        .await
-        .ok()?;
-    let login = out.trim();
+    let (ok, out, _) = run(
+        &gh_bin(),
+        &[
+            "api",
+            "graphql",
+            "-f",
+            "query=query AutoshipViewer { viewer { login } }",
+        ],
+        root,
+    )
+    .await
+    .ok()?;
+    let identity: serde_json::Value = serde_json::from_str(&out).ok()?;
+    let login = identity.pointer("/data/viewer/login")?.as_str()?.trim();
     if !ok
         || login.is_empty()
         || !login
