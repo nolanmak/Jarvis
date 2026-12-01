@@ -196,7 +196,7 @@ class UnsignallableDescendantTests(unittest.TestCase):
                     marker = root / f'descendant-{lifetime}'
                     grandchild = f"import os,time; open({str(marker)!r},'w').write(str(os.getpid())); time.sleep({lifetime})"
                     child = ("import os,subprocess,sys,time; subprocess.Popen([sys.executable,'-c',"
-                             f"{grandchild!r}],start_new_session=True)\n"
+                             f"{grandchild!r}],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
                              f"while not os.path.exists({str(marker)!r}): time.sleep(0.01)")
                     result = subprocess.run([sys.executable, '-I', '-c', driver, str(SUPERVISOR), str(receipt),
                                              sys.executable, '-I', '-c', child],
