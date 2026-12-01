@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import selectors
 import signal
 import stat
@@ -99,16 +100,151 @@ class RawCapture:
         os.close(self.directory)
 
 
+PROCESS_TABLE_BINARIES = ('/bin/ps', '/usr/bin/ps')
+PROCESS_TABLE_ARGUMENTS = ('-A', '-o', 'pid=,ppid=,lstart=')
+
+
+def process_snapshot():
+    """Raw process-table bytes, or None when the table cannot be read."""
+    for binary in PROCESS_TABLE_BINARIES:
+        try:
+            listing = subprocess.run((binary,) + PROCESS_TABLE_ARGUMENTS, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if listing.returncode == 0:
+            return listing.stdout
+    return None
+
+
+def process_table(output):
+    """{pid: (ppid, start)} from `ps -A -o pid=,ppid=,lstart=`, or None.
+
+    `lstart` contains spaces, so it is the whole remainder of a row. One
+    unreadable row makes the table untrusted: a missed parent link would
+    silently drop a descendant from cleanup.
+    """
+    if output is None:
+        return None
+    table = {}
+    for line in output.decode('utf-8', 'replace').splitlines():
+        fields = line.split(None, 2)
+        if len(fields) != 3 or not fields[0].isdigit() or not fields[1].isdigit() or not fields[2].strip():
+            return None
+        table[int(fields[0])] = (int(fields[1]), fields[2].strip())
+    return table or None
+
+
+def descendant_identities(table, root):
+    """Every pid below root, with the start time that proves its identity.
+
+    A child that called setsid keeps its parent link, so this walk still
+    reaches descendants that left the provider's session.
+    """
+    children = {}
+    for pid, (parent, _) in table.items():
+        children.setdefault(parent, set()).add(pid)
+    found = {}
+    pending = [root]
+    while pending:
+        for candidate in children.get(pending.pop(), ()):
+            if candidate != root and candidate not in found:
+                found[candidate] = table[candidate][1]
+                pending.append(candidate)
+    return found
+
+
+def live_identities(table, tracked):
+    """Tracked pids whose start time still matches, so no reused pid is hit."""
+    return {pid for pid, start in tracked.items() if table.get(pid, (None, None))[1] == start}
+
+
+def parent_exit_watch(parent):
+    """Darwin's stand-in for the Linux parent-death signal."""
+    queue = select.kqueue()
+    event = select.kevent(parent, filter=select.KQ_FILTER_PROC,
+                          flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE, fflags=select.KQ_NOTE_EXIT)
+    try:
+        queue.control([event], 0, 0)
+    except ProcessLookupError:
+        queue.close()
+        return lambda: True
+    return lambda: bool(queue.control(None, 1, 0))
+
+
+class DarwinTree:
+    """Descendant ownership where there is no subreaper and no /proc.
+
+    Polling is weaker than Linux reparenting (#1252): a descendant born and
+    detached between two polls was never observed, so this backend reports
+    cleanup as verified only for identities it actually saw.
+    """
+    backend = 'darwin-pgroup-poll'
+    poll_interval = 0.25
+
+    def __init__(self, parent):
+        self.tracked = {}
+        self.verified = True
+        self.polled = 0.0
+        self.orphaned = parent_exit_watch(parent)
+        if os.getppid() != parent:
+            raise RuntimeError('provider supervision lost its parent')
+        if self.table() is None:  # readiness before any provider can run
+            raise RuntimeError('provider supervision requires a readable process table')
+
+    def table(self):
+        table = process_table(process_snapshot())
+        if table is None:
+            self.verified = False
+        return table
+
+    def observe(self, root):
+        """Keep the tracked set growing while the provider runs."""
+        now = time.monotonic()
+        if now - self.polled < self.poll_interval:
+            return
+        self.polled = now
+        table = self.table()
+        if table is not None:
+            self.tracked.update(descendant_identities(table, root))
+
+    def sweep(self):
+        """Signal every tracked identity still alive, or None if unprovable."""
+        if not self.tracked:
+            return set() if self.verified else None
+        table = self.table()
+        if table is None:
+            return None
+        live = live_identities(table, self.tracked)
+        for pid in live:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return live if self.verified else None
+
+    def publish(self, path):
+        """Name the backend that proved the cleanup the receipt reports."""
+        path.write_text(json.dumps({'version': 1, 'backend': self.backend, 'tracked': len(self.tracked)}, sort_keys=True))
+        path.chmod(0o600)
+
+
+def platform_tree(parent):
+    """Only darwin needs a replacement for the subreaper and /proc path."""
+    return DarwinTree(parent) if sys.platform == 'darwin' else None
+
+
 def supervise(receipt, argv):
     libc = ctypes.CDLL(None, use_errno=True)
     stopping = False
+    tree = None
     cancel_path = Path(receipt).with_name('cancel-requested')
 
     def stopped():
         nonlocal stopping
         # SIGTERM may set the latch while exists() is checking the filesystem.
         # Never overwrite that stop with a stale false probe result.
-        if not stopping and cancel_path.exists():
+        if not stopping and (cancel_path.exists() or (tree is not None and tree.orphaned())):
             stopping = True
         return stopping
 
@@ -126,14 +262,17 @@ def supervise(receipt, argv):
     if capture_path and (os.environ.get('JARVIS_SUPERVISOR_ADMISSION') != '1' or os.environ.get('JARVIS_SUPERVISOR_VM_PREFLIGHT') == '1'):
         raise RuntimeError('raw capture requires a non-VM admitted command')
     capture = RawCapture(capture_path) if capture_path else None
-    # Orphaned grandchildren are reparented here, not to init, so detached
-    # sessions remain enumerable and reapable by this invocation alone.
-    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
-        raise RuntimeError('provider supervision requires Linux subreaper support')
-    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:
-        raise RuntimeError('provider supervision lost its parent')
-    children_path = Path(f'/proc/self/task/{os.getpid()}/children')
-    children_path.read_text()  # readiness before any provider can run
+    tree = platform_tree(parent)
+    children_path = None
+    if tree is None:
+        # Orphaned grandchildren are reparented here, not to init, so detached
+        # sessions remain enumerable and reapable by this invocation alone.
+        if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            raise RuntimeError('provider supervision requires Linux subreaper support')
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != parent:
+            raise RuntimeError('provider supervision lost its parent')
+        children_path = Path(f'/proc/self/task/{os.getpid()}/children')
+        children_path.read_text()  # readiness before any provider can run
     resource_path = Path(receipt).with_name('resource-accounting.json')
     scope = None
     if 'JARVIS_RUN_RESOURCE_POLICY' in os.environ:
@@ -252,6 +391,8 @@ def supervise(receipt, argv):
             ready.write_text('ready\n')
             ready.chmod(0o600)
         while not stopped():
+            if tree is not None:
+                tree.observe(child.pid)
             if capture:
                 capture.drain(0.05)
                 if capture.limited:
@@ -268,6 +409,11 @@ def supervise(receipt, argv):
                 pass
     finally:
         forced = False
+        if tree is not None and child.poll() is None:
+            # A cancelled provider is still the live root of its own tree, so
+            # take one current poll of it. A reaped pid is never re-walked.
+            tree.polled = 0.0
+            tree.observe(child.pid)
         try:
             os.killpg(child.pid, signal.SIGKILL)
             forced = True
@@ -275,23 +421,36 @@ def supervise(receipt, argv):
             pass
         deadline = time.monotonic() + 2
         while True:
-            # Each killed parent's remaining descendants are adopted here.
-            # Iterate until waitpid proves there are no children left.
-            for raw in children_path.read_text().split():
-                try:
-                    os.kill(int(raw), signal.SIGKILL)
-                    forced = True
-                except ProcessLookupError:
-                    pass
+            survivors = set()
+            if tree is not None:
+                # Nothing is adopted here, so the identities polled while the
+                # provider ran are all cleanup can prove anything about.
+                survivors = tree.sweep()
+                forced = forced or bool(survivors)
+            else:
+                # Each killed parent's remaining descendants are adopted here.
+                # Iterate until waitpid proves there are no children left.
+                for raw in children_path.read_text().split():
+                    try:
+                        os.kill(int(raw), signal.SIGKILL)
+                        forced = True
+                    except ProcessLookupError:
+                        pass
             while True:
                 try:
                     pid, _ = os.waitpid(-1, os.WNOHANG)
                 except ChildProcessError:
+                    if survivors is None or survivors:
+                        break  # unreadable table or a live descendant: unverified
                     observation = {}
                     if scope:
                         observation = scope.observation()
                         scope.close()
                         resource_path.write_text(json.dumps({'phase':'completed', **observation}))
+                    if tree is not None:
+                        # The receipt bytes are the shared cleanup contract;
+                        # which backend proved them is recorded beside it.
+                        tree.publish(Path(receipt).with_name('cleanup-receipt.json'))
                     descriptor = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     with os.fdopen(descriptor, 'w') as stream:
                         stream.write('all-descendants-reaped\n')
