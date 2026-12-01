@@ -500,6 +500,44 @@ class GvisorStartTests(unittest.TestCase):
             with self.subTest(outcome_mode=oct(mode)):
                 self.assertNotIn('result', self.run_build(outcome_mode=mode), 'a writable outcome was trusted')
 
+    def test_kill_path_deletes_by_recorded_id_before_the_proof_check(self):
+        """SUP's killpg reaches the wrapper first on a timeout; BVM deletes by id as the wrapper would."""
+        wrapper = vm.sandbox._wrapper()
+        state = self.root / 'run'; calls = []
+        def quiet(argv):
+            calls.append(argv)
+            return 0 if leave is None else leave
+        wrapper.quiet, wrapper.STATE_BASE = quiet, str(state)
+        for leave, verified in [(None, True), (1, False)]:
+            with self.subTest(delete_status=leave), patch.object(vm.sandbox, '_wrapper', return_value=wrapper):
+                del calls[:]
+                seen = {}
+                def launch_then_record(argv, **kwargs):
+                    seen['dir'] = Path(argv[7])
+                    (seen['dir'] / 'sandbox-id').write_bytes(b'0123456789abcdef\n'); (seen['dir'] / 'sandbox-id').chmod(0o600)
+                    return process
+                from unittest.mock import Mock
+                process = Mock(); process.wait.return_value = 0; process.poll.return_value = 0
+                def wait(**kwargs):
+                    Path(seen['argv'][3]).write_bytes(b'all-descendants-reaped\n'); Path(seen['argv'][3]).chmod(0o600)
+                    control = next(Path(a) for a in seen['argv'][9:] if Path(a).name == 'control')
+                    (control / 'outcome.json').write_text('{"exit_code":0,"stdout":"","stderr":""}'); (control / 'outcome.json').chmod(0o644)
+                    return 0
+                process.wait.side_effect = wait
+                def popen(argv, **kwargs):
+                    seen['argv'] = argv
+                    return launch_then_record(argv, **kwargs)
+                with patch.object(vm.subprocess, 'run', side_effect=certificate), patch.object(vm.subprocess, 'Popen', side_effect=popen):
+                    try:
+                        outcome = vm.run(self.runtime, self.workspace, ['true'], {}, scratch_dir=str(self.scratch))
+                    except vm.CleanupUnverified:
+                        outcome = None
+                self.assertEqual(outcome is not None, verified)
+                # Delete is idempotent: a failed recovery may try again on the final proof check.
+                self.assertTrue(calls and all(argv[-2:] == ['delete', '0123456789abcdef'] for argv in calls), calls)
+                self.assertEqual(calls[0][:3], ['sudo', '-n', '/usr/local/libexec/jarvis-runsc'])
+                self.assertEqual(seen['dir'].exists(), not verified)
+
     def test_mount_modes_unchanged_worker_is_service_uid_and_host_chown_skipped(self):
         before = self.workspace.stat().st_mode
         seen = self.run_build()

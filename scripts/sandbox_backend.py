@@ -156,8 +156,11 @@ def new_private_dir(mode):
     root = sandbox_root()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = root.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
         raise Unavailable('sandbox directory is not private')
+    if info.st_mode & 0o077:
+        # Made earlier under a looser umask; it's ours, so tighten it rather than refuse.
+        os.chmod(root, 0o700)
     return Path(tempfile.mkdtemp(prefix=mode + '-', dir=root))
 
 
@@ -179,6 +182,50 @@ def prepare_gvisor(spec):
     # The wrapper drives the launcher; no runsc argv or flag is built here.
     argv = ['/usr/bin/python3', '-I', str(WRAPPER), str(directory), str(config_path.parent), *writable]
     return Launch(spec=spec, argv=argv, environment=dict(spec.environment), sandbox_dir=directory)
+
+
+def _wrapper():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('jarvis_gvisor_wrapper', WRAPPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def recover(launch):
+    """Kill path: SUP's killpg reached the wrapper before it could delete (D7, B3).
+
+    Do what the wrapper would have done, by the id it recorded: launcher `delete`, then
+    check the launcher state is gone and clear setuid/setgid bits in the writable mounts.
+    Only then write the proof. Without an id, or on any failure, cleanup stays unverified.
+    """
+    if launch.sandbox_dir is None or cleanup_proven(launch):
+        return
+    wrapper = _wrapper()
+    try:
+        descriptor = os.open(launch.sandbox_dir / 'sandbox-id', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            raw = stream.read(18)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return
+        sandbox_id = raw.decode('ascii')
+    except (OSError, UnicodeDecodeError):
+        return
+    if not re.fullmatch(r'[0-9a-f]{16}\n', sandbox_id):
+        return
+    sandbox_id = sandbox_id.strip()
+    if wrapper.quiet(wrapper.launcher('delete', sandbox_id)) != 0:
+        return
+    if os.path.lexists(os.path.join(wrapper.STATE_BASE, str(os.getuid()), sandbox_id)):
+        return
+    writable = [str(source) for _destination, source, readonly in launch.spec.mounts if not readonly]
+    try:
+        if not wrapper.strip_privilege_bits(writable):
+            return
+        wrapper.private_write(launch.sandbox_dir / 'sandbox-proof', b'sandbox-deleted\n')
+    except OSError:
+        return
 
 
 def cleanup_proven(launch):
