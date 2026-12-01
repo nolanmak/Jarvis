@@ -3409,6 +3409,30 @@ mod tests {
         );
     }
 
+    /// #2989 AC: every autoship acceptance and workflow fixture below either
+    /// holds a `SQLITE_OPEN_NOFOLLOW` database or is compared against its own
+    /// canonicalization, so none of them may root at the literal `/tmp`, which
+    /// is a symlink on macOS. `canonical_tempdir` is the only admitted root.
+    #[test]
+    fn autoship_acceptance_fixtures_root_at_the_canonical_tmp() {
+        // Split so this guard does not match its own source text.
+        const LITERAL: &str = concat!("tempdir_in(\"/", "tmp\")");
+        for (file, source) in [
+            ("self_improve_workflow.rs", include_str!("self_improve_workflow.rs")),
+            ("self_improve_contract.rs", include_str!("self_improve_contract.rs")),
+            ("self_improve_scope.rs", include_str!("self_improve_scope.rs")),
+            ("self_improve_review.rs", include_str!("self_improve_review.rs")),
+            ("self_improve_readiness.rs", include_str!("self_improve_readiness.rs")),
+            ("self_improve_hosted_ci.rs", include_str!("self_improve_hosted_ci.rs")),
+            ("self_improve_baseline_witness.rs", include_str!("self_improve_baseline_witness.rs")),
+            ("self_improve_ci_fixture.rs", include_str!("self_improve_ci_fixture.rs")),
+            ("self_improve_amendment_source.rs", include_str!("self_improve_amendment_source.rs")),
+            ("self_improve_amendment.rs", include_str!("self_improve_amendment.rs")),
+        ] {
+            assert!(!source.contains(LITERAL), "{file} roots a fixture at the symlinked {LITERAL}");
+        }
+    }
+
     pub(super) fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
