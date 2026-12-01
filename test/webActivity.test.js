@@ -14,7 +14,7 @@ const {
   phase,
   turnStart,
 } = require("../dist/web/activity.logic");
-const { tailSince, resetActivityCaches } = require("../dist/web/activity");
+const { tailSince, resetActivityCaches, turnActivity } = require("../dist/web/activity");
 
 const T0 = Date.parse("2026-12-01T07:51:00.000Z");
 const iso = (ms) => new Date(ms).toISOString();
@@ -64,6 +64,24 @@ test("turnStart skips earlier turns and waits for the turn's own prompt", () => 
   assert.equal(turnStart(lines.slice(0, 3), T0), -1, "no prompt yet: still queued");
 });
 
+test("a follow-up trace starts at its native claim, even with an earlier prompt inside the old skew window", () => {
+  const shared = [
+    prompt(T0 - 1000, "previous request"),
+    assistant(T0 - 500, [{ type: "text", text: "previous response" }]),
+    prompt(T0 + 100, "follow-up"),
+    assistant(T0 + 250, [{ type: "text", text: "follow-up response" }]),
+  ];
+  assert.deepEqual(transcriptActivity(shared, T0, null).steps.map((s) => s.detail), ["follow-up response"]);
+});
+
+test("a queued follow-up does not read the shared native session or expose a browser", async () => {
+  const turn = { status: "queued", thread_id: "thread", created_at: T0, finished_at: null };
+  const view = await turnActivity({ getTurn: () => turn }, "follow-up");
+  assert.equal(view.status, "queued");
+  assert.deepEqual(view.steps, []);
+  assert.equal(view.browser, null);
+});
+
 test("a running turn shows thinking, notes, finished and in-flight tool calls", () => {
   const a = transcriptActivity(lines, T0, null);
   assert.equal(a.source, "transcript");
@@ -111,10 +129,13 @@ test("the next turn's prompt ends the window", () => {
 
 test("phase reads the latest step", () => {
   const base = { source: "transcript", model: null, usage: null };
-  assert.equal(phase("queued", { ...base, steps: [] }), "Waiting for its turn");
+  assert.equal(phase("queued", { ...base, steps: [] }), "Your message will run when Jarvis is ready");
   assert.equal(phase("running", { ...base, steps: [] }), "Reading your message");
   assert.equal(phase("running", { ...base, steps: [{ kind: "thought", status: "ok" }] }), "Thinking");
   assert.equal(phase("running", { ...base, steps: [{ kind: "note", status: "ok" }] }), "Writing");
+  const handoff = { kind: "tool", status: "running", title: toolLabel("mcp__tabagent__auth_handoff").title };
+  assert.equal(phase("running", { ...base, steps: [handoff] }), "Waiting for you to finish in the browser");
+  assert.equal(phase("running", { ...base, steps: [{ ...handoff, status: "ok" }] }), "Thinking about the result");
 });
 
 test("audit fallback: only the turn's own records", () => {
