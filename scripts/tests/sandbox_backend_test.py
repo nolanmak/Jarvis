@@ -136,7 +136,9 @@ class SandboxBackendTests(unittest.TestCase):
                 return sandbox.Spec(runtime={'version': 2, 'memory_mb': 1024}, mode='build', entries=[], mounts=mounts,
                                     memory_mb=1024, private_dir=private, stdio={}, environment={'PATH': '/usr/bin:/bin'})
             with patch.object(sandbox, 'sandbox_root', lambda: home):
+                home.mkdir(parents=True, mode=0o775); home.chmod(0o775)
                 private = sandbox.new_private_dir('build')
+                self.assertEqual(stat.S_IMODE(home.stat().st_mode), 0o700, 'a loose sandbox dir was not tightened')
                 self.assertEqual((private.parent, stat.S_IMODE(private.stat().st_mode)), (home, 0o700))
                 launch = sandbox.prepare(spec(private))
                 self.assertEqual(launch.argv, ['/usr/bin/python3', '-I', str(sandbox.WRAPPER), str(private),
