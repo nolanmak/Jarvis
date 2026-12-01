@@ -124,6 +124,57 @@ class SandboxBackendTests(unittest.TestCase):
             self.assertIs(calls[1][1].spec, spec)
             self.assertEqual(calls[2][1][4:], vm.qemu_command(runtime.config, spec.private_dir / 'initrd.gz', spec.mounts, None))
 
+    def test_gvisor_prepare_uses_only_a_private_dir_under_the_sandbox_dir(self):
+        import os
+        sandbox = load('sandbox_backend_gvisor', 'sandbox_backend.py')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(os.path.realpath(temporary)); home = root / 'home/.local/state/augmentagent/sandbox'
+            work = root / 'work'; work.mkdir(); control = root / 'control'; control.mkdir(mode=0o700)
+            mounts = [('/usr', '/usr', True), ('/etc/alternatives', '/etc/alternatives', True),
+                      ('/workspace', str(work), False), ('/root/control', str(control), False)]
+            def spec(private):
+                return sandbox.Spec(runtime={'version': 2, 'memory_mb': 1024}, mode='build', entries=[], mounts=mounts,
+                                    memory_mb=1024, private_dir=private, stdio={}, environment={'PATH': '/usr/bin:/bin'})
+            with patch.object(sandbox, 'sandbox_root', lambda: home):
+                private = sandbox.new_private_dir('build')
+                self.assertEqual((private.parent, stat.S_IMODE(private.stat().st_mode)), (home, 0o700))
+                launch = sandbox.prepare(spec(private))
+                self.assertEqual(launch.argv, ['/usr/bin/python3', '-I', str(sandbox.WRAPPER), str(private),
+                                               str(private / 'bundle'), str(work), str(control)])
+                self.assertEqual(launch.environment, {'PATH': '/usr/bin:/bin'})
+                self.assertEqual(launch.sandbox_dir, private)
+                outside = root / 'outside'; outside.mkdir(mode=0o700)
+                loose = sandbox.new_private_dir('build'); loose.chmod(0o750)
+                for refused in (outside, loose, home / 'missing'):
+                    with self.subTest(private=refused), self.assertRaises((sandbox.Unavailable, OSError)):
+                        sandbox.prepare(spec(refused))
+
+    def test_sandbox_uid_comes_only_from_the_trusted_launcher_config(self):
+        import json, os
+        sandbox = load('sandbox_backend_uid', 'sandbox_backend.py')
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(os.path.realpath(temporary)) / 'config.json'
+            with patch.object(sandbox, 'LAUNCHER_CONFIG', str(config)), patch.object(sandbox, 'CONFIG_OWNER', os.getuid()):
+                with self.assertRaises(sandbox.Unavailable):
+                    sandbox.sandbox_uid()
+                for value in (994, 0, -1, '994', None, os.getuid()):
+                    with self.subTest(sandbox_uid=value):
+                        config.write_text(json.dumps({'sandbox_uid': value})); config.chmod(0o644)
+                        if value == 994:
+                            self.assertEqual(sandbox.sandbox_uid(), 994)
+                            self.assertEqual(sandbox.trusted_owners({'version': 2}), {os.getuid(), 994})
+                        else:
+                            with self.assertRaises(sandbox.Unavailable):
+                                sandbox.sandbox_uid()
+                config.write_text(json.dumps({'sandbox_uid': 994})); config.chmod(0o664)
+                with self.assertRaises(sandbox.Unavailable):
+                    sandbox.sandbox_uid()
+            with patch.object(sandbox, 'LAUNCHER_CONFIG', str(config)):
+                config.chmod(0o644)
+                with self.assertRaises(sandbox.Unavailable):
+                    sandbox.sandbox_uid()  # not root-owned
+            self.assertIsNone(sandbox.trusted_owners({'memory_mb': 512}), 'v1 must not read the launcher config')
+
 
 if __name__ == '__main__':
     unittest.main()
