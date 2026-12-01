@@ -183,6 +183,52 @@ turn's sessions were opened with this token, so no viewer token is needed.
 - The CSP allows `blob:` images for the panel; scripts and connections stay
   `'self'`.
 
+## Live status in Discord
+
+Off by default; `JARVIS_DISCORD_LIVE=1` in `.env` turns it on (#3091,
+`src/discord_live.rs`). It applies only to an owner's Discord message turn
+that has the TabAgent tools, and only in the channel or thread the message
+came from.
+
+- Such a turn sends the run id `discord:<message_id>` to TabAgent (web turns
+  send `web:<turn_id>`). The daemon reads
+  `GET /v1/live?run=discord:<message_id>&fps=1&format=jpeg` with the
+  `tabagent-tool` token. 1 fps is TabAgent's lowest, and only the newest frame
+  is kept.
+- On the first browser activity it posts one message:
+  "🔴 Live · <tool> <action> · `<host and path>`", the latest frame as a JPEG,
+  and a link to `<dashboard>/web/discord-turns/<message_id>?live=1`. The
+  dashboard address is `AUGMENTAGENT_PUBLIC_URL`, else
+  `http://localhost:<DASHBOARD_PORT>`.
+- It edits that message (text and picture) at most once every 4 s, which is
+  0.25 fps. On a 429 it waits for `retry_after` (serenity's rate limiter
+  handles most of these). When the turn ends, however it ends, it edits the
+  message to "Done · <n> steps" with the last frame and the replay link
+  `<dashboard>/web/discord-turns/<message_id>`.
+- Captions show the host and the path TabAgent already sanitised. The path is
+  cleaned again here: no query or fragment, long or id-like segments become
+  `…`, and it is cut to 80 characters. A placeholder page (password and
+  account pages, denylisted sites) shows its host only. Embeds and mentions
+  are suppressed.
+- **LOT1 (edit or repost).** Discord's Edit Message docs say files in an edit
+  are appended, and that the `attachments` array lists every file to keep:
+  "Any previously-added files that aren't included will be removed." Each edit
+  lists only the new frame, so the message never holds more than one picture.
+  The docs do not say whether removed files stay stored, either after an edit
+  or after a deleted message. Reposting and deleting every 20 s would
+  therefore not store less, and it would notify the channel every time. Jarvis
+  edits in place.
+- It is best effort. It never delays the answer. It stops quietly when
+  TabAgent refuses the stream (live view off, old extension), when Discord
+  refuses the first post, or after three failed edits in a row. A turn that
+  never uses the browser posts nothing.
+
+The dashboard page `/web/discord-turns/<message_id>` (behind the dashboard's
+auth) shows the live stream through the same proxy as a dashboard turn
+(`/web/discord-turns/<message_id>/live`) while `?live=1` is set and the turn's
+recording is still open. Otherwise it shows the TabAgent replay of run
+`discord:<message_id>`.
+
 ## Approvals and the kill switch
 
 TabAgent asks for approval in its Chrome side panel. These prompts appear on
@@ -197,6 +243,8 @@ return `KILLED`, and Jarvis stops using TabAgent for that turn.
 
 ```sh
 scripts/cargo-managed.sh test -p augmentagent-cli --bin augmentagent tabagent_tool
+scripts/cargo-managed.sh test -p augmentagent-cli --bin augmentagent discord_live
+node --test test/webLive.test.js test/webDiscordTurn.test.js
 ```
 
 The owner-run live test needs a paired TabAgent and the `jarvis` token on the

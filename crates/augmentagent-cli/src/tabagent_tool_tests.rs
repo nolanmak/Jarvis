@@ -1099,7 +1099,15 @@ fn run_id_is_the_web_turn_ref_and_only_for_web_turns() {
         run_id(&web).as_deref(),
         Some(format!("web:{turn}").as_str())
     );
-    // Discord and other surfaces send none.
+    // A Discord message turn (session `<channel>:<message>`) is tagged with
+    // its message id (#3091); other Discord-shaped sessions send none.
+    let mut discord = ctx(true);
+    discord.session_id = "42:1234567890123456789".into();
+    assert_eq!(run_id(&discord).as_deref(), Some("discord:1234567890123456789"));
+    for session in ["43:123", "42:voice-start-9", "42:", "42:12a", "discord:42:123"] {
+        discord.session_id = session.into();
+        assert_eq!(run_id(&discord), None, "{session}");
+    }
     assert_eq!(run_id(&ctx(true)), None);
     let mut local = ctx(true);
     local.channel_id = None;

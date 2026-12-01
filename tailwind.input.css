@@ -242,6 +242,13 @@
   .j-stream { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .j-stream:not(:has(> :not([hidden]))) { display: none; }
   .j-stream-note { padding: 0; font-size: 12px; }
+  /* #3091: the standalone page of a Discord turn's browser. */
+  .j-page { flex: 1; min-height: 0; overflow-y: auto; width: 100%; max-width: 760px; margin: 0 auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 12px; }
+  .j-page-head { display: flex; align-items: center; gap: 12px; }
+  .j-page-title { margin: 0; font-size: 14px; font-weight: 600; color: rgb(var(--j-muted)); }
+  .j-page-hint { padding: 0; }
+  .j-stream.is-streaming > .j-page-hint, .j-stream-note:not([hidden]) ~ .j-page-hint { display: none; }
   .j-steps { display: flex; flex-direction: column; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
   .j-steps:empty { display: none; }
   .j-step { display: grid; grid-template-columns: 22px 1fr; column-gap: 10px; position: relative; padding: 4px 0 8px; animation: j-fade .2s ease-out; }

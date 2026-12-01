@@ -21,6 +21,14 @@ export function runIdForTurn(turnId: string): string | null {
   return RUN_ID_RE.test(run) ? run : null;
 }
 
+/**
+ * The run id Jarvis sends for a Discord message turn (#3091):
+ * `discord:<message_id>`, the id being a Discord snowflake.
+ */
+export function runIdForDiscord(messageId: string): string | null {
+  return /^\d{1,20}$/.test(messageId) ? `discord:${messageId}` : null;
+}
+
 export interface Recording {
   id: string;
   runId: string;

@@ -317,6 +317,9 @@ pub static PRODUCERS: &[Producer] = &[
     // nolanmak/tabagent#61: a one-time link that takes over one browser tab.
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "send_message(&", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff link (ID check, passkey, payment step)"),
     p("tabagent_handoff_link", "crates/augmentagent-cli/src/tabagent_handoff.rs", "CreateMessage::new(", 1, Route::DiscordOnly("one-time tab takeover link: the owner's private Discord channel only, never Slack or a webhook"), "TabAgent remote-handoff message"),
+    // #3091: a Discord turn's browser, live, in the channel or thread it came from.
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "send_message(&", 1, REPLY, "live TabAgent browser status of a Discord turn (JARVIS_DISCORD_LIVE=1), edited in place"),
+    p("discord_live_status", "crates/augmentagent-cli/src/discord_live.rs", "CreateMessage::new(", 1, REPLY, "live TabAgent browser status message"),
     p("cli_discord_posts", CLI, "CreateMessage::new(", 4, Route::DiscordOnly("explicit `--post` Discord commands and Discord loop output"), "one-shot Discord posts"),
 ];
 // producer-scan: on

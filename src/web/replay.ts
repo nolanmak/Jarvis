@@ -24,6 +24,7 @@ import {
   frameFile,
   parseRecordingList,
   parseStepsJsonl,
+  runIdForDiscord,
   runIdForTurn,
   stepRows,
   thumbnails,
@@ -279,8 +280,18 @@ export interface ReplayView {
   player?: { manifest: Record<string, unknown>; steps: ReplayStep[] };
 }
 
-function frameBase(turnId: string, recId: string): string {
-  return `/web/turns/${encodeURIComponent(turnId)}/replay/${recId}/frames/`;
+/** A dashboard turn's pages: `/web/turns/<id>`. */
+function turnPrefix(turnId: string): string {
+  return `/web/turns/${encodeURIComponent(turnId)}`;
+}
+
+/** A Discord turn's pages (#3091): `/web/discord-turns/<message_id>`. */
+export function discordPrefix(messageId: string): string {
+  return `/web/discord-turns/${encodeURIComponent(messageId)}`;
+}
+
+function frameBase(prefix: string, recId: string): string {
+  return `${prefix}/replay/${recId}/frames/`;
 }
 
 /** The turn's replay views; `error` when the recordings could not be listed at all. */
@@ -290,6 +301,15 @@ export async function turnReplay(
 ): Promise<{ views: ReplayView[]; error?: string; final: boolean }> {
   const runId = runIdForTurn(turnId);
   if (!runId) return { views: [], final: true };
+  return runReplay(runId, turnPrefix(turnId), settled);
+}
+
+/** A run's replay views, with frame URLs under `prefix`. */
+export async function runReplay(
+  runId: string,
+  prefix: string,
+  settled: boolean,
+): Promise<{ views: ReplayView[]; error?: string; final: boolean }> {
   let recordings: Recording[];
   try {
     recordings = await listRecordings(runId, settled);
@@ -298,7 +318,7 @@ export async function turnReplay(
   }
   const views = await Promise.all(
     recordings.map(async (rec): Promise<ReplayView> => {
-      const base: ReplayView = { rec, rows: [], thumbs: [], frameBase: frameBase(turnId, rec.id) };
+      const base: ReplayView = { rec, rows: [], thumbs: [], frameBase: frameBase(prefix, rec.id) };
       try {
         const r = await loadRecording(rec);
         return {
@@ -354,7 +374,7 @@ export async function liveBrowser(turnId: string, running: boolean): Promise<Liv
   const framed = [...steps].reverse().find((st) => frameFile(st.frame));
   const file = framed ? frameFile(framed.frame) : null;
   return {
-    frameUrl: file ? frameBase(turnId, rec.id) + file : null,
+    frameUrl: file ? frameBase(turnPrefix(turnId), rec.id) + file : null,
     where: last?.where ?? "",
     label: last?.label ?? "",
     outcome: last?.outcome ?? "ok",
@@ -382,17 +402,17 @@ function timeOfDay(ms: number): string {
 export function createReplayRoutes(): Router {
   const router = Router();
 
-  router.get("/web/turns/:id/replay", async (req: Request, res: Response) => {
-    const turnId = String(req.params.id);
-    const slot = `replay-${turnId}`;
+  // The fragment for one run: `slot` is its element id, `prefix` its pages.
+  async function fragment(req: Request, res: Response, run: { runId: string; slot: string; prefix: string } | null) {
     res.set("Cache-Control", "no-store");
-    if (!TURN_ID_RE.test(turnId)) {
+    if (!run) {
       res.status(200).render("web/replay", { slot: null, views: [], error: null, final: true, duration, timeOfDay });
       return;
     }
+    const { slot } = run;
     const settled = req.query.settled === "1";
     try {
-      const { views, error, final } = await turnReplay(turnId, settled);
+      const { views, error, final } = await runReplay(run.runId, run.prefix, settled);
       // Nothing recorded for a settled turn: keep the empty slot too.
       const keep = final || (settled && !error && views.length === 0);
       res.status(200).render("web/replay", { slot, views, error: error ?? null, final: keep, duration, timeOfDay });
@@ -407,13 +427,11 @@ export function createReplayRoutes(): Router {
         timeOfDay,
       });
     }
-  });
+  }
 
-  router.get("/web/turns/:id/replay/:rec/frames/:file", async (req: Request, res: Response) => {
-    const turnId = String(req.params.id);
+  async function frame(req: Request, res: Response, runId: string | null) {
     const recId = String(req.params.rec);
     const file = String(req.params.file);
-    const runId = TURN_ID_RE.test(turnId) ? runIdForTurn(turnId) : null;
     if (!runId || !RECORDING_ID_RE.test(recId) || !FRAME_FILE_RE.test(file)) {
       res.status(404).type("text/plain").send("Not found");
       return;
@@ -427,7 +445,24 @@ export function createReplayRoutes(): Router {
       const status = err instanceof ReplayError ? err.status : 502;
       res.status(status).type("text/plain").set("Cache-Control", "no-store").send(replayMessage(err));
     }
-  });
+  }
+
+  const turnRun = (req: Request) => {
+    const turnId = String(req.params.id);
+    const runId = TURN_ID_RE.test(turnId) ? runIdForTurn(turnId) : null;
+    return runId ? { runId, slot: `replay-${turnId}`, prefix: turnPrefix(turnId) } : null;
+  };
+  const discordRun = (req: Request) => {
+    const messageId = String(req.params.msg);
+    const runId = runIdForDiscord(messageId);
+    return runId ? { runId, slot: `replay-discord-${messageId}`, prefix: discordPrefix(messageId) } : null;
+  };
+
+  router.get("/web/turns/:id/replay", (req, res) => fragment(req, res, turnRun(req)));
+  router.get("/web/turns/:id/replay/:rec/frames/:file", (req, res) => frame(req, res, turnRun(req)?.runId ?? null));
+  // A Discord message turn's browser (#3091), tagged `discord:<message_id>`.
+  router.get("/web/discord-turns/:msg/replay", (req, res) => fragment(req, res, discordRun(req)));
+  router.get("/web/discord-turns/:msg/replay/:rec/frames/:file", (req, res) => frame(req, res, discordRun(req)?.runId ?? null));
 
   return router;
 }

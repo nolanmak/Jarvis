@@ -196,11 +196,17 @@ pub fn valid_run_id(run: &str) -> bool {
 
 /// The run id for a turn: the dashboard's turn ref `web:<turn_id>` for a web
 /// turn (session `web:<thread_id>:<turn_id>`, see
-/// [`crate::web_turn_runner::web_audit_ctx`]). Other surfaces have no replay
-/// view yet and send no run id.
+/// [`crate::web_turn_runner::web_audit_ctx`]), and `discord:<message_id>` for
+/// a Discord message turn (session `<channel_id>:<message_id>`), which the
+/// dashboard's Discord turn page and the Discord live status read (#3091).
+/// Other surfaces send no run id.
 pub fn run_id(ctx: &AuditCtx) -> Option<String> {
-    if ctx.channel_id.is_some() {
-        return None;
+    if let Some(channel) = ctx.channel_id {
+        let message = ctx
+            .session_id
+            .strip_prefix(&format!("{}:", channel.get()))?;
+        let numeric = (1..=20).contains(&message.len()) && message.bytes().all(|b| b.is_ascii_digit());
+        return numeric.then(|| format!("discord:{message}"));
     }
     let (_thread, turn) = ctx.session_id.strip_prefix("web:")?.rsplit_once(':')?;
     let run = format!("web:{turn}");
