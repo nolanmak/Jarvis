@@ -163,44 +163,12 @@ mod autoship_worker;
 #[cfg(test)]
 mod autoship_role_tests;
 mod autoship_discord_relay;
-/// #3036 host role, read on every call and never cached. A private stand-in
-/// for the shared `autopr_host_role` reader (#3037) with the same file and
-/// semantics: `${XDG_CONFIG_HOME:-$HOME/.config}/augmentagent/autopr-host-role`
-/// holds `combined`, `daemon-only` or `worker-only`; an absent file is
-/// `combined` (today's behaviour) and anything else fails closed.
-pub(crate) mod host_role_compat {
-    use anyhow::{bail, ensure, Context as _, Result};
-    use std::os::unix::fs::MetadataExt;
-    use std::path::{Path, PathBuf};
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum HostRole { Combined, DaemonOnly, WorkerOnly }
-    pub(crate) fn path() -> Result<PathBuf> {
-        #[cfg(test)]
-        if let Some(path) = crate::autoship_role_override::role_path() { return Ok(path); }
-        let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())
-                .context("autopr-host-role-invalid: HOME unset")?).join(".config"),
-        };
-        Ok(config.join("augmentagent/autopr-host-role"))
-    }
-    pub(crate) fn current() -> Result<HostRole> { read_at(&path()?) }
-    pub(crate) fn read_at(path: &Path) -> Result<HostRole> {
-        let meta = match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HostRole::Combined),
-            other => other.context("autopr-host-role-invalid")?,
-        };
-        ensure!(meta.file_type().is_file() && meta.uid() == unsafe { libc::geteuid() } && meta.len() <= 64,
-            "autopr-host-role-invalid: not a small regular file owned by this user");
-        let text = std::fs::read(path).context("autopr-host-role-invalid")?;
-        ensure!(text.len() <= 64, "autopr-host-role-invalid: oversized");
-        Ok(match std::str::from_utf8(&text).unwrap_or("").trim() {
-            "combined" => HostRole::Combined,
-            "daemon-only" => HostRole::DaemonOnly,
-            "worker-only" => HostRole::WorkerOnly,
-            _ => bail!("autopr-host-role-invalid: unknown role"),
-        })
-    }
+/// #3036 host role for the autoship Discord paths, read on every call via
+/// the shared `autopr_host_role` reader. Tests point it at a per-thread file.
+pub(crate) fn autoship_host_role() -> anyhow::Result<autopr_host_role::HostRole> {
+    #[cfg(test)]
+    if let Some(path) = autoship_role_override::role_path() { return autopr_host_role::read(&path); }
+    autopr_host_role::current()
 }
 /// Test-only per-thread override of the role file and workflow DB paths, so
 /// tests never mutate the process environment.
@@ -12175,8 +12143,8 @@ fn extract_md_section<'a>(md: &'a str, heading: &str) -> Option<&'a str> {
 /// owns Discord, so every autoship method is inert there. The role is read
 /// on every call; an unreadable role fails closed the same way.
 fn wiki_autoship_db() -> anyhow::Result<PathBuf> {
-    match host_role_compat::current() {
-        Ok(host_role_compat::HostRole::DaemonOnly) => anyhow::bail!("autoship-hosted-remotely"),
+    match autoship_host_role() {
+        Ok(autopr_host_role::HostRole::DaemonOnly) => anyhow::bail!("autoship-hosted-remotely"),
         Ok(_) => {}
         Err(error) => {
             tracing::warn!(error = %format!("{error:#}"), "autopr-host-role-invalid: autoship Discord path inert");
