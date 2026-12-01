@@ -627,6 +627,7 @@ prs=json.loads((root/'prs.json').read_text());issues=json.loads((root/'issues.js
 case=os.environ['MANUAL_PR_CASE']
 with (root/'calls').open('a') as out:out.write(json.dumps(a)+'\n')
 if a[:2]==['repo','view']: print(('READ' if case=='explicit-revoked' else 'ADMIN') if 'viewerPermission' in a else 'owner/repo')
+elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:print(json.dumps({'data':{'viewer':{'login':'owner'}}}))
 elif a[:2]==['pr','list']:
  if case.startswith('create-manual-'):print('[]');sys.exit(0)
  if case=='late-fresh-recheck':
@@ -702,7 +703,6 @@ elif a[:2] in (['pr','comment'],['issue','comment']) and (case.startswith('post-
  with (root/'note-writes').open('a') as out:out.write(json.dumps(a)+'\n')
  (root/'manual-after-admission').write_text('owner changed routing during publication note');print('ok')
 elif a[:2]==['pr','close'] and case=='source-reopened-during-close-routing':(root/'close-writes').write_text('closed');print('')
-elif a[:2]==['api','user']:print('owner')
 elif a[:2]==['pr','ready'] and case=='late-mutation' and '--undo' in a:(root/'draft-restored').write_text('restored')
 else:raise AssertionError('Unexpected or mutating GitHub call: '+repr(a))
 "#).unwrap();

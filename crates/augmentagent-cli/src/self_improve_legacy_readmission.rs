@@ -437,11 +437,11 @@ mod tests {
 import json,os,pathlib,sys
 r=pathlib.Path(os.environ['AUTOSHIP_LEGACY_READMISSION_FIXTURE']);a=sys.argv[1:]
 if a[:2]==['repo','view']: print('controller/repo')
-elif a[:2]==['api','user']:
+elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:
  calls=r/'api-user-calls';n=len(calls.read_text().splitlines()) if calls.exists() else 0
  with calls.open('a') as f:f.write('x\n')
  if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='login-retry' and n==0:sys.exit(1)
- print('controller')
+ print(json.dumps({'data':{'viewer':{'login':'controller'}}}))
 elif a[:1]==['api'] and '/timeline?' in a[1]:print((r/'timeline.json').read_text())
 elif a[:1]==['api'] and '/issues/' in a[1]:
  if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='owner-corrupt-late-peer' and a[1].endswith('/issues/7'):
@@ -551,7 +551,7 @@ else:sys.exit(2)
             assert_eq!(
                 calls(),
                 if case == "login-retry" { 2 } else { 1 },
-                "`gh api user` repeated after a successful lookup"
+                "the viewer login lookup repeated after a successful lookup"
             );
             return;
         }

@@ -69,11 +69,40 @@ async fn authorized_repository_name(repo:&Path,requested:&str)->Result<String> {
         ],
     )
     .await?;
-    anyhow::ensure!(
-        matches!(permission.trim(), "ADMIN" | "MAINTAIN" | "WRITE"),
-        "repository write access required"
-    );
+    if !matches!(permission.trim(), "ADMIN" | "MAINTAIN" | "WRITE") {
+        // GitHub reports no viewerPermission for a GitHub App installation
+        // token: the installation is the grant. Only an App the owner listed
+        // as a trusted author stands in for a write collaborator.
+        anyhow::ensure!(
+            permission.trim().is_empty() && trusted_app(repo, &authenticated_actor(repo).await?).await,
+            "repository write access required"
+        );
+    }
     Ok(repository)
+}
+
+async fn trusted_app(repo: &Path, actor: &str) -> bool {
+    actor.ends_with("[bot]")
+        && trusted_authors(repo).await.iter().any(|login| {
+            super::canonical_login(login) == super::canonical_login(actor)
+        })
+}
+
+/// The account the `gh` credential acts as: a user login, or `<slug>[bot]`
+/// for a GitHub App installation token.
+async fn authenticated_actor(repo: &Path) -> Result<String> {
+    // Repository identity and permissions already use authenticated GraphQL.
+    // REST has a separate quota; exhausting it must not turn a valid owner
+    // control into a misleading authentication refusal.
+    let raw = read(repo, &["api", "graphql", "-f",
+        "query=query AutoshipViewer { viewer { login } }"]).await?;
+    let identity: serde_json::Value = serde_json::from_str(&raw)
+        .context("invalid authenticated GitHub identity response")?;
+    let actor = identity["data"]["viewer"]["login"].as_str()
+        .context("authenticated GitHub actor unavailable")?.trim();
+    let name = actor.strip_suffix("[bot]").unwrap_or(actor);
+    anyhow::ensure!(!name.is_empty() && actor.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid authenticated GitHub actor");
+    Ok(actor.to_owned())
 }
 
 /// Authenticate before looking up a replay; closed targets may replay their
@@ -85,16 +114,7 @@ pub(crate) async fn authorize_command(repo: &Path, request: &Request) -> Result<
 
 pub(crate) async fn authorize_repository(repo:&Path,repository:&str)->Result<String> {
     authorized_repository_name(repo,repository).await?;
-    // Repository identity and permissions above already use authenticated
-    // GraphQL. REST has a separate quota; exhausting it must not turn a valid
-    // owner control into a misleading authentication refusal.
-    let raw = read(repo, &["api", "graphql", "-f",
-        "query=query AutoshipViewer { viewer { login } }"]).await?;
-    let identity: serde_json::Value = serde_json::from_str(&raw)
-        .context("invalid authenticated GitHub identity response")?;
-    let actor = identity["data"]["viewer"]["login"].as_str()
-        .context("authenticated GitHub actor unavailable")?.trim();
-    anyhow::ensure!(!actor.is_empty() && actor.len() <= 100 && actor.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "invalid authenticated GitHub actor");
+    let actor = authenticated_actor(repo).await?;
     Ok(format!("github:{}", actor.to_ascii_lowercase()))
 }
 
@@ -735,6 +755,14 @@ mod tests {
             }
             scenario(serde_json::json!({"permission":"READ","issue":issue}));
             assert!(authorize_command(&root, &request).await.is_err(), "read-only access cannot authorize controls");
+            // A GitHub App installation token has no viewerPermission. The
+            // App the owner trusts acts under its own `<slug>[bot]` identity.
+            scenario(serde_json::json!({"permission":"","issue":issue,"actor":"autoship-app[bot]"}));
+            assert_eq!(authorize_command(&root, &request).await.unwrap(), "github:autoship-app[bot]");
+            for (permission, actor) in [("", "other-app[bot]"), ("", "owner"), ("READ", "autoship-app[bot]"), ("", "autoship-app[bot]x"), ("", "[bot]")] {
+                scenario(serde_json::json!({"permission":permission,"issue":issue,"actor":actor}));
+                assert!(authorize_command(&root, &request).await.is_err(), "{actor} with {permission:?} authorized controls");
+            }
             scenario(serde_json::json!({"permission":"WRITE","issue":issue}));
             let Resolved::Issue(selected) = resolve(&root, &request).await.unwrap() else {
                 panic!("wrong target kind")
@@ -1017,8 +1045,11 @@ else:raise Exception('unexpected request '+repr(a))
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let output=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::targeted::tests::explicit_targets_are_authorized_and_bound_before_execution","--nocapture"])
+            // The child runs the whole command and Discord flow on the test
+            // thread; its futures outgrow the default 2 MiB stack.
+            .env("RUST_MIN_STACK","16777216")
             .env_remove("AUGMENTAGENT_NATIVE_VM_POLICY")
-            .env(CHILD,root).env("GH_BIN",gh).env("AUGMENTAGENT_SELFIMPROVE_TRUSTED_AUTHORS","owner")
+            .env(CHILD,root).env("GH_BIN",gh).env("AUGMENTAGENT_SELFIMPROVE_TRUSTED_AUTHORS","owner,autoship-app[bot]")
             .env("XDG_STATE_HOME",root.join("state")).env("AUGMENTAGENT_AUTOPR_WORKFLOW_DB",root.join("state/workflow.db"))
             .output().unwrap();
         assert!(
