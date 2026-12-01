@@ -520,17 +520,28 @@ class LauncherIdempotentDeleteTests(Fixture):
 
 class LauncherSchemaTests(Fixture):
     def test_accepts_every_config_oci_bundle_writes(self):
-        configs = {'build': self.build_config(), 'native': self.native_config(), 'compute': self.compute_config()}
-        backend = SCRIPTS / 'sandbox_backend.py'
-        if backend.exists():  # #3000: the real writer, when it has landed
-            spec = importlib.util.spec_from_file_location('sandbox_backend', backend)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            self.assertTrue(hasattr(module, 'oci_bundle'))
-        for mode, cfg in configs.items():
+        """B10: the real writer, not hand-written fixtures, must pass the launcher's own schema check."""
+        spec = importlib.util.spec_from_file_location('sandbox_backend', SCRIPTS / 'sandbox_backend.py')
+        sandbox = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sandbox)
+        src = self.src
+        mounts = {
+            'build': [('/usr', '/usr', True), ('/etc/alternatives', '/etc/alternatives', True),
+                      ('/workspace', src['ws'], False), ('/root/control', src['control'], False),
+                      ('/toolchain', src['toolchain'], True), ('/cargo/registry', src['registry'], True),
+                      ('/workspace/web/node_modules', src['nm'], True), ('/build-cache', src['cache'], False)],
+            'native': [('/usr', src['guest-usr'], True), ('/native', src['native'], True)],
+            'compute': [('/usr', '/usr', True), ('/ort-cache', src['cache'], True)],
+        }
+        entries = [('etc', 0o040755, b'', 0, 0), ('etc/hosts', 0o100644, b'127.0.0.1 localhost\n', 0, 0),
+                   ('guest.py', 0o100400, b'pass\n', 0, 0)]
+        for mode, rows in mounts.items():
             with self.subTest(mode=mode):
-                self.write_bundle(copy.deepcopy(cfg))
+                shutil.rmtree(self.bundle)
+                config_path, _ = sandbox.oci_bundle(entries, rows, mode, private_dir=self.bundle.parent, memory_mb=2048)
+                self.assertEqual(config_path, self.bundle / 'config.json')
                 self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
+                self.assertEqual(self.written()['process']['args'], json.loads(config_path.read_text())['process']['args'])
                 self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
 
 
