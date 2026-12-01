@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Actual subprocess fixtures for durable raw-verifier output, without models."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,53 @@ import unittest
 
 SUPERVISOR = Path(__file__).resolve().parents[1] / 'provider-supervisor.py'
 
+# Only the kqueue parent watch is darwin-only, so the polled descendant
+# tracking, signalling and receipt decisions are exercised on any platform.
+DARWIN_DRIVER = """
+import importlib.util, sys
+script, receipt, fault = sys.argv[1:4]
+spec = importlib.util.spec_from_file_location('supervisor_fixture', script)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.parent_exit_watch = lambda parent: (lambda: False)
+module.platform_tree = lambda parent, backend=module.DarwinTree: backend(parent)
+if fault == 'survivor':
+    module.DarwinTree.sweep = lambda self: {2 ** 22}
+elif fault == 'unprovable':
+    module.DarwinTree.sweep = lambda self: None
+elif fault == 'snapshot':
+    module.process_snapshot = lambda: None
+sys.exit(module.supervise(receipt, sys.argv[4:]))
+"""
 
-class CaptureTests(unittest.TestCase):
+DETACHED_CHILD = ("import os,sys,time; from pathlib import Path; os.setsid(); "
+                  "Path(sys.argv[1]).write_text(f'{os.getpid()} {os.getsid(0)}'); "
+                  "time.sleep(1.5); Path(sys.argv[2]).write_text('escaped')")
+
+PROVIDER_DETACHING_A_CHILD = ("import subprocess,sys,time; "
+                              "subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2],sys.argv[3]]); "
+                              "time.sleep(0.8)")
+
+
+def load_supervisor():
+    spec = importlib.util.spec_from_file_location('supervisor_fixture', SUPERVISOR)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def alive(pid):
+    """Liveness without /proc; a process pending reaping is not alive."""
+    state = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)], capture_output=True).stdout.split()
+    return bool(state) and not state[0].startswith(b'Z')
+
+
+def command_line(pid):
+    """What the process was started as, so a reused pid is not signalled."""
+    return subprocess.run(['ps', '-o', 'command=', '-p', str(pid)], capture_output=True).stdout
+
+
+class SupervisorFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -44,6 +90,8 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(path.exists(), 'the supervisor lost the actual command result')
         return json.loads(path.read_text())
 
+
+class CaptureTests(SupervisorFixture):
     def test_completed_command_is_recorded_before_controller_consumption(self):
         result = self.launch("import os,sys; assert 'JARVIS_RAW_VERIFIER_CAPTURE' not in os.environ; print('false'); print('diagnostic',file=sys.stderr)")
         record = self.manifest()
@@ -156,18 +204,99 @@ sys.exit(module.supervise(receipt, sys.argv[3:]))
             self.assertTrue(record['interrupted'])
             self.assertEqual(record['command'], self.command)
             self.assertIn(b'before owner exit', (self.capture / 'stdout').read_bytes())
-            self.assertFalse(Path(f'/proc/{child}').exists(), 'result published before the child was reaped')
+            self.assertFalse(alive(child), 'result published before the child was reaped')
             self.assertEqual((self.session / 'cleanup-complete').read_bytes(), b'all-descendants-reaped\n')
         finally:
             if owner.poll() is None:
                 owner.kill()
                 owner.communicate(timeout=5)
             try:
-                command = Path(f'/proc/{supervisor}/cmdline').read_bytes()
-                if str(self.session).encode() in command:
+                if str(self.session).encode() in command_line(supervisor):
                     os.kill(supervisor, signal.SIGTERM)
-            except (FileNotFoundError, ProcessLookupError):
+            except ProcessLookupError:
                 pass
+
+
+class DarwinBackendTests(unittest.TestCase):
+    """Descendant identity discovery for the platform without /proc."""
+    def setUp(self):
+        self.module = load_supervisor()
+
+    def test_a_detached_descendant_stays_in_the_tracked_chain(self):
+        listing = ('  100     1 Mon Dec  1 10:00:00 2026\n'
+                   '  101   100 Mon Dec  1 10:00:01 2026\n'
+                   '  102   101 Mon Dec  1 10:00:02 2026\n'
+                   '  200     1 Mon Dec  1 10:00:03 2026\n').encode()
+        table = self.module.process_table(listing)
+        self.assertEqual(self.module.descendant_identities(table, 100),
+                         {101: 'Mon Dec  1 10:00:01 2026', 102: 'Mon Dec  1 10:00:02 2026'})
+
+    def test_an_unreadable_process_table_is_never_trusted(self):
+        for listing in [None, b'', b'100 1\n', b'oops 1 Mon Dec  1 10:00:00 2026\n', b'100 1 \n']:
+            self.assertIsNone(self.module.process_table(listing), listing)
+
+    def test_a_reused_pid_is_not_a_live_tracked_identity(self):
+        table = self.module.process_table(b'  101   100 Mon Dec  1 10:00:01 2026\n')
+        self.assertEqual(self.module.live_identities(table, {101: 'Mon Dec  1 10:00:01 2026'}), {101})
+        self.assertEqual(self.module.live_identities(table, {101: 'Tue Dec  2 10:00:01 2026'}), set())
+        self.assertEqual(self.module.live_identities(table, {999: 'Mon Dec  1 10:00:01 2026'}), set())
+
+
+class DarwinSupervisionTests(SupervisorFixture):
+    """The darwin backend end to end: no prctl, no /proc, polled identities."""
+    def launch(self, code, *arguments, fault='none'):
+        return subprocess.run([sys.executable, '-I', '-c', DARWIN_DRIVER, str(SUPERVISOR),
+                               str(self.session / 'cleanup-complete'), fault,
+                               sys.executable, '-I', '-c', code, *arguments],
+                              env=self.environment, capture_output=True, timeout=20)
+
+    def test_completed_command_is_recorded_with_its_cleanup_backend(self):
+        result = self.launch("import sys; print('false'); print('diagnostic',file=sys.stderr)")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        record = self.manifest()
+        self.assertEqual(record['command'], self.command)
+        self.assertEqual(record['exit_code'], 0)
+        self.assertFalse(record['interrupted'])
+        self.assertEqual((self.capture / 'stdout').read_bytes(), b'false\n')
+        self.assertEqual((self.session / 'cleanup-complete').read_bytes(), b'all-descendants-reaped\n')
+        self.assertEqual(json.loads((self.session / 'cleanup-receipt.json').read_text())['backend'],
+                         'darwin-pgroup-poll')
+
+    def test_a_descendant_that_left_the_session_is_still_signalled(self):
+        detached = self.root / 'detached-identity'
+        marker = self.root / 'unexpected-detached-effect'
+        result = self.launch(PROVIDER_DETACHING_A_CHILD, DETACHED_CHILD, str(detached), str(marker))
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        pid, session = (int(value) for value in detached.read_text().split())
+        self.assertEqual(pid, session, 'the fixture never left the provider session')
+        self.assertFalse(alive(pid), 'the detached descendant outlived its tracked identity')
+        self.assertEqual((self.session / 'cleanup-complete').read_bytes(), b'all-descendants-reaped\n')
+        self.assertEqual(json.loads((self.session / 'cleanup-receipt.json').read_text())['backend'],
+                         'darwin-pgroup-poll')
+        time.sleep(1.2)
+        self.assertFalse(marker.exists(), 'the detached descendant still did its work')
+
+    def unproven_cleanup(self, fault):
+        result = self.launch("print('false')", fault=fault)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('provider descendant cleanup did not complete', result.stderr.decode())
+        self.assertFalse((self.session / 'cleanup-complete').exists())
+        self.assertFalse((self.session / 'cleanup-receipt.json').exists())
+        self.assertFalse((self.capture / 'result.json').exists())
+
+    def test_a_surviving_tracked_descendant_publishes_no_success_receipt(self):
+        self.unproven_cleanup('survivor')
+
+    def test_an_unreadable_descendant_chain_publishes_no_success_receipt(self):
+        self.unproven_cleanup('unprovable')
+
+    def test_an_unreadable_process_table_refuses_before_the_provider_runs(self):
+        touched = self.root / 'child-ran'
+        result = self.launch(f"from pathlib import Path; Path({str(touched)!r}).touch()", fault='snapshot')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('readable process table', result.stderr.decode())
+        self.assertFalse(touched.exists())
+        self.assertFalse((self.session / 'cleanup-complete').exists())
 
 
 if __name__ == '__main__':

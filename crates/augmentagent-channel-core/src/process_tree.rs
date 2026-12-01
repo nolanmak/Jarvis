@@ -739,6 +739,11 @@ mod tests {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    /// macOS ships no `setsid` binary, so detached-session fixtures start a
+    /// new session themselves and then exec the work.
+    const DETACH_SESSION: &str =
+        "/usr/bin/python3 -I -c \"import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])\"";
+
     #[test]
     fn cleanup_waits_for_complete_receipt_after_path_is_created() {
         for prefix in [b"".as_slice(),b"all-descendants-".as_slice()] {
@@ -1221,9 +1226,10 @@ mod tests {
         // This fixture owns its supervisor; an outer managed build's admission
         // or resource variables must not create a second admission protocol.
         controller.env_clear().env("PATH", "/usr/bin:/bin");
+        let detached = format!("{DETACH_SESSION} sh -c 'printf \"ready\\n\"; sleep 0.5; printf escaped > \"$1\"' sh \"$1\" & wait");
         controller.args(["-I", "-c", "import subprocess,sys,time; subprocess.Popen(sys.argv[1:]); time.sleep(30)",
             "python3", "-I"]).arg(&helper).arg(&receipt)
-            .args(["sh", "-c", "setsid sh -c 'printf \"ready\\n\"; sleep 0.5; printf escaped > \"$1\"' sh \"$1\" & wait", "sh"])
+            .args(["sh", "-c", &detached, "sh"])
             .arg(&unexpected).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         let mut controller = controller.spawn().unwrap();
         let mut output = BufReader::new(controller.stdout.take().unwrap()).lines();
@@ -1295,7 +1301,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("unexpected-after-success");
         let mut command = Command::new("sh");
-        command.args(["-c", "setsid sh -c 'sleep 0.3; printf escaped > \"$1\"' sh \"$1\" & printf 'result\\n'", "sh"])
+        let detached = format!("{DETACH_SESSION} sh -c 'sleep 0.3; printf escaped > \"$1\"' sh \"$1\" & printf 'result\\n'");
+        command.args(["-c", &detached, "sh"])
             .arg(&marker);
         let clean = Arc::new(AtomicBool::new(true));
         let (child, group) = spawn_supervised(&command, false, clean.clone(), None).unwrap();
@@ -1335,7 +1342,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("unexpected-detached-effect");
         let mut command = Command::new("sh");
-        command.args(["-c", "setsid sh -c 'printf \"ready\\n\"; sleep 0.3; printf escaped > \"$1\"' sh \"$1\" & wait", "sh"])
+        let detached = format!("{DETACH_SESSION} sh -c 'printf \"ready\\n\"; sleep 0.3; printf escaped > \"$1\"' sh \"$1\" & wait");
+        command.args(["-c", &detached, "sh"])
             .arg(&marker).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
         let (mut child, group) = spawn(&mut command).unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
