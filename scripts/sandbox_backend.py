@@ -12,9 +12,12 @@ version 1 (no `version` key) is the QEMU guest, unchanged. Nothing here
 probes the host to choose.
 """
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
+import re
 import socket
+import stat
 import subprocess
 import time
 
@@ -177,3 +180,158 @@ def abort_channel(reader, writer):
         writer.close()
     except (OSError, ValueError):
         pass
+
+
+# gVisor OCI bundle (spec D5, §6, D6; v7 B10). Pure apart from writing into the private dir.
+
+MIB = 1 << 20
+OVERHEAD_MB = 64
+OCI_VERSION = '1.0.2'
+PROCESS_ENV = ['PATH=/usr/bin:/bin', 'LANG=C.UTF-8']
+NAMESPACES = ['pid', 'ipc', 'uts', 'mount', 'network']
+# Sandbox root needs these to seed the worker's files, drop to it, stop its
+# group and serve the registry gateway on loopback 443.
+CAPABILITIES = ['CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL', 'CAP_SETGID',
+                'CAP_SETUID', 'CAP_NET_BIND_SERVICE']
+PROCESS_ARGS = {'build': ['/usr/bin/python3', '-I', '/guest.py'],
+                'native': ['/usr/bin/python3', '-I', '-S', '/root/guest.py'],
+                'compute': ['/usr/bin/python3', '-I', '-S', '/guest.py']}
+RO, RW, RW_NOEXEC = 'ro', 'rw', 'rw-noexec'
+MOUNT_OPTIONS = {RO: ['ro', 'nosuid', 'nodev', 'bind'], RW: ['rw', 'nosuid', 'nodev', 'bind'],
+                 RW_NOEXEC: ['rw', 'nosuid', 'nodev', 'noexec', 'bind']}
+# §6 bind rows: guest path -> (access, modes that mount it).
+BIND_ROWS = {
+    '/usr': (RO, MODES), '/etc/alternatives': (RO, ('build',)),
+    '/workspace': (RW, ('build',)), '/root/control': (RW_NOEXEC, ('build',)),
+    '/toolchain': (RO, ('build',)), '/cargo/registry': (RO, ('build',)), '/cargo/git': (RO, ('build',)),
+    '/ort-cache': (RO, ('build', 'compute')), '/ci-runtime': (RW, ('build',)),
+    '/ci-git-objects': (RO, ('build',)), '/build-cache': (RW, ('build',)), '/native': (RO, ('native',)),
+}
+REQUIRED_BINDS = {'build': {'/usr', '/etc/alternatives', '/workspace', '/root/control'},
+                  'native': {'/usr', '/native'}, 'compute': {'/usr'}}
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
+TMPFS_ROWS = {'build': ['/tmp', '/home/worker'], 'native': ['/tmp', '/home/worker', '/workspace'],
+              'compute': ['/tmp', '/home/worker']}
+DROPPED_ENTRIES = ('dev/console', 'init')
+DROPPED_TREES = ('bootstrap', 'modules')
+
+
+def d6_resources(memory_mb):
+    """D6: guest memory plus the sentry and gofer overhead, 2 CPUs, 512 pids."""
+    if type(memory_mb) is not int or not 512 <= memory_mb <= 4096:
+        raise Unavailable('invalid sandbox memory')
+    return {'memory': {'limit': (memory_mb + OVERHEAD_MB) * MIB},
+            'cpu': {'quota': 200000, 'period': 100000}, 'pids': {'limit': 512}}
+
+
+def _tmpfs(destination):
+    options = ['nosuid', 'nodev'] + (['mode=1777'] if destination == '/tmp' else [])
+    return {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs', 'options': options}
+
+
+def _binds(mounts, mode):
+    """§6 bind rows from (guest path, host source, readonly) triples. Anything else refuses."""
+    rows, seen, node_modules = [], set(), 0
+    for row in mounts:
+        if not (isinstance(row, (tuple, list)) and len(row) == 3 and type(row[2]) is bool):
+            raise Unavailable('invalid sandbox mount')
+        destination, source, readonly = str(row[0]), str(row[1]), row[2]
+        if destination in seen or not Path(source).is_absolute():
+            raise Unavailable('invalid sandbox mount')
+        seen.add(destination)
+        if mode == 'build' and NODE_MODULES.match(destination):
+            node_modules += 1
+            if node_modules > 16:
+                raise Unavailable('too many sandbox dependency mounts')
+            access = RO
+        elif destination in BIND_ROWS and mode in BIND_ROWS[destination][1]:
+            access = BIND_ROWS[destination][0]
+        else:
+            raise Unavailable('sandbox mount is not in the mount table')
+        if (access == RO) != readonly:
+            raise Unavailable('sandbox mount access differs from the mount table')
+        if destination == '/etc/alternatives' or (destination, mode) == ('/usr', 'build'):
+            if source != destination:
+                raise Unavailable('sandbox system mount must be the host path')
+        rows.append({'destination': destination, 'type': 'bind', 'source': source,
+                     'options': list(MOUNT_OPTIONS[access])})
+    if not REQUIRED_BINDS[mode] <= seen:
+        raise Unavailable('sandbox mount table is incomplete')
+    return rows
+
+
+def bundle_config(mounts, mode, memory_mb):
+    """The exact config.json for one launch: the launcher's allowlisted shape (B10)."""
+    if mode not in MODES:
+        raise Unavailable('invalid sandbox mode')
+    return {
+        'ociVersion': OCI_VERSION,
+        'process': {'terminal': False, 'user': {'uid': 0, 'gid': 0}, 'args': list(PROCESS_ARGS[mode]),
+                    'env': list(PROCESS_ENV), 'cwd': '/',
+                    'capabilities': {key: list(CAPABILITIES) for key in ('bounding', 'effective', 'permitted')},
+                    'noNewPrivileges': False},
+        'root': {'path': 'rootfs', 'readonly': False},
+        'hostname': 'jarvis-sandbox',
+        'mounts': [{'destination': '/proc', 'type': 'proc', 'source': 'proc'},
+                   *[_tmpfs(path) for path in TMPFS_ROWS[mode]], *_binds(mounts, mode)],
+        # B5: the launcher, never the bundle, sets linux.cgroupsPath.
+        'linux': {'namespaces': [{'type': name} for name in NAMESPACES], 'resources': d6_resources(memory_mb)},
+    }
+
+
+def check_bundle_config(config, mode, memory_mb):
+    """Refuse any config that is not exactly what bundle_config writes for its own mounts."""
+    try:
+        resources = config['linux']['resources']
+        env = config['process']['env']
+        binds = [(row['destination'], row['source'], 'ro' in row['options'])
+                 for row in config['mounts'] if row['type'] == 'bind']
+    except (KeyError, TypeError):
+        raise Unavailable('malformed sandbox bundle config') from None
+    if env != PROCESS_ENV:
+        raise Unavailable('sandbox process environment is PATH and LANG only')
+    if resources != d6_resources(memory_mb):
+        raise Unavailable('sandbox resources differ from D6')
+    if config != bundle_config(binds, mode, memory_mb):
+        raise Unavailable('sandbox bundle config differs from the launcher schema')
+
+
+def _write_rootfs(rootfs, entries):
+    """The entry list minus what only a KVM boot needs: console, busybox, modules and /init."""
+    for name, mode, data, _major, _minor in entries:
+        parts = Path(name).parts
+        if not parts or Path(name).is_absolute() or any(part in ('.', '..') for part in parts):
+            raise Unavailable('invalid sandbox rootfs entry')
+        if name in DROPPED_ENTRIES or parts[0] in DROPPED_TREES:
+            continue
+        path = rootfs.joinpath(*parts)
+        kind = stat.S_IFMT(mode)
+        if kind == stat.S_IFDIR:
+            path.mkdir()
+            path.chmod(stat.S_IMODE(mode))
+        elif kind == stat.S_IFREG:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(data)
+            path.chmod(stat.S_IMODE(mode))
+        elif kind == stat.S_IFLNK:
+            os.symlink(data.decode(), path)
+        else:
+            raise Unavailable('sandbox rootfs holds no device entries')
+
+
+def oci_bundle(entries, mounts, mode, *, private_dir, memory_mb):
+    """Write <private dir>/bundle/{config.json,rootfs}; return (config_path, rootfs_dir)."""
+    config = bundle_config(mounts, mode, memory_mb)
+    check_bundle_config(config, mode, memory_mb)
+    bundle = Path(private_dir) / 'bundle'
+    bundle.mkdir(mode=0o700)
+    rootfs = bundle / 'rootfs'
+    rootfs.mkdir()
+    rootfs.chmod(0o755)
+    _write_rootfs(rootfs, entries)
+    config_path = bundle / 'config.json'
+    descriptor = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(descriptor, 'w') as stream:
+        json.dump(config, stream)
+    return config_path, rootfs
