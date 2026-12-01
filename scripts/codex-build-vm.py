@@ -84,16 +84,93 @@ def private_json(path):
         return json.load(stream)
 
 
+# runtime.json v2 (spec D9): every pinned gVisor file and the root launcher are
+# root-owned, never group or other writable, and hashed on every load.
+PINNED_OWNER = 0
+LAUNCHER = Path('/usr/local/libexec/jarvis-runsc')
+V2_REQUIRED = {'version', 'gvisor_dir', 'gvisor_manifest', 'launcher_sha256', 'memory_mb'}
+
+
+def _sha256(path):
+    import hashlib
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != PINNED_OWNER or info.st_mode & 0o022:
+            raise OSError('pinned file is not a trusted regular file')
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def verify_gvisor_dir(directory, manifest):
+    """Every file under the dir, no more and no less, matches the manifest; no link, no loose mode."""
+    status = 'build-config-gvisor-mismatch'
+    try:
+        if not isinstance(directory, str) or not isinstance(manifest, dict) or not manifest:
+            raise Unavailable(status)
+        root = Path(directory)
+        if not root.is_absolute() or os.path.normpath(directory) != directory:
+            raise Unavailable(status)
+        seen = {}
+        for base, dirs, files in os.walk(root, followlinks=False):
+            info = os.lstat(base)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != PINNED_OWNER or info.st_mode & 0o022:
+                raise Unavailable(status)
+            for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(base, d))]):
+                path = Path(base) / name
+                seen[path.relative_to(root).as_posix()] = _sha256(path)
+        if seen != manifest:
+            raise Unavailable(status)
+    except OSError:
+        raise Unavailable(status) from None
+
+
+def verify_launcher(expected):
+    try:
+        if not isinstance(expected, str) or _sha256(LAUNCHER) != expected:
+            raise Unavailable('build-config-launcher-mismatch')
+    except OSError:
+        raise Unavailable('build-config-launcher-mismatch') from None
+
+
 class Runtime:
     @classmethod
     def load(cls, path):
         config = private_json(path)
-        expected = {'qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir', 'modules', 'memory_mb'}
+        version = config.get('version', 1)
+        if type(version) is not int or version not in (1, 2):
+            raise Unavailable('build-config-version-unsupported')
         optional = {'toolchain', 'registry', 'cargo_git', 'ort_cache'}
+        if version == 2:
+            # The version alone picks the launch path; the QEMU keys are forbidden here.
+            if (set(config) - optional != V2_REQUIRED or type(config['memory_mb']) is not int
+                    or not 512 <= config['memory_mb'] <= 4096):
+                raise Unavailable('invalid VM runtime configuration')
+            verify_gvisor_dir(config['gvisor_dir'], config['gvisor_manifest'])
+            verify_launcher(config['launcher_sha256'])
+            cls.check_dependencies(config, optional)
+            instance = cls()
+            instance.config = config
+            return instance
+        expected = {'qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir', 'modules', 'memory_mb'}
         if not expected <= set(config) or set(config) - expected - optional or type(config['memory_mb']) is not int or not 512 <= config['memory_mb'] <= 4096:
             raise Unavailable('invalid VM runtime configuration')
         if not isinstance(config['modules'], list) or not 1 <= len(config['modules']) <= 32:
             raise Unavailable('invalid VM kernel modules')
+        cls.check_dependencies(config, optional)
+        for raw in [config[key] for key in expected - {'modules', 'memory_mb'}] + config['modules']:
+            candidate = Path(raw)
+            info = candidate.stat()
+            if not candidate.is_absolute() or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                raise Unavailable('VM runtime artifact is not trusted')
+        instance = cls()
+        instance.config = config
+        return instance
+
+    @staticmethod
+    def check_dependencies(config, optional):
         for key in optional & set(config):
             # Dependency trees are untrusted guest inputs, not host executables.
             # Cargo commonly creates them group-writable; export them read-only.
@@ -108,14 +185,6 @@ class Runtime:
                 info = candidate.stat()
                 if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
                     raise Unavailable('VM executable toolchain is not trusted')
-        for raw in [config[key] for key in expected - {'modules', 'memory_mb'}] + config['modules']:
-            candidate = Path(raw)
-            info = candidate.stat()
-            if not candidate.is_absolute() or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
-                raise Unavailable('VM runtime artifact is not trusted')
-        instance = cls()
-        instance.config = config
-        return instance
 
 
 def initrd(entries, max_bytes=None, max_image_bytes=None):

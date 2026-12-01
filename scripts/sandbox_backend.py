@@ -23,6 +23,7 @@ import time
 
 MODES = ('build', 'native', 'compute')
 QEMU = 1
+GVISOR = 2
 BOOT_DEADLINE = 30
 
 
@@ -97,11 +98,25 @@ def qemu_command(config, image, shares, build_cache):
 
 
 def prepare(spec):
-    """Write the guest image into the caller's private dir."""
+    """Write the guest image or bundle into the caller's private dir.
+
+    The runtime config's version is the only switch: 1 is QEMU, 2 is gVisor.
+    """
     if spec.mode not in MODES:
         raise Unavailable('invalid sandbox mode')
-    if version(spec.runtime) != QEMU:
-        raise Unavailable('unsupported sandbox runtime version')
+    chosen = version(spec.runtime)
+    if chosen == QEMU:
+        return prepare_qemu(spec)
+    if chosen == GVISOR:
+        return prepare_gvisor(spec)
+    raise Unavailable('build-config-version-unsupported')
+
+
+def prepare_gvisor(spec):
+    raise Unavailable('the gVisor launch path is not available yet')
+
+
+def prepare_qemu(spec):
     if spec.archive is None and spec.write_image is None:
         raise Unavailable('sandbox image encoder is missing')
     private = Path(spec.private_dir)
