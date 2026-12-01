@@ -3,26 +3,62 @@
   <div class="j-empty"><p class="j-empty-title">Nothing to review</p><p>Drafts that need your approval show up here, including ones drafted in Discord.</p></div>
 <% } %>
 <% actions.forEach((a) => { const id = encodeURIComponent(a.id); %>
-  <form class="j-card" data-action-id="<%= a.id %>" hx-post="/web/approvals/<%= id %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
+  <% const fresh = locals.freshId === a.id; const subject = cardSubject(a); %>
+  <form class="j-card<%= fresh ? ' is-fresh' : '' %>" data-action-id="<%= a.id %>" hx-post="/web/approvals/<%= id %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
     <div class="j-card-head">
       <span class="j-tag"><%= platformLabel(a.platform) %></span>
-      <span class="j-card-to">To <%= a.recipientEmail || a.fromEmail %></span>
+      <% const to = cardRecipients(a); %><span class="j-card-to" title="<%= to %>"><%= to %></span>
       <time class="j-card-time" datetime="<%= new Date(a.createdAt).toISOString() %>"><%= shortTime(a.createdAt, now) %></time>
     </div>
-    <p class="j-card-subject"><%= a.subject %></p>
+    <% if (fresh) { %><p class="j-card-fresh" role="status">Revised just now</p><% } %>
+    <% if (subject) { %><p class="j-card-subject"><%= subject %></p><% } %>
     <% if (a.draftBody) { %><div class="j-card-preview" data-action="expand"><%- renderPlainText(stripDraftAnnotations(a.draftBody)) %></div><% } %>
     <%- include('approval-asks', { a, id, asks: parseNeedsInput(a.draftBody), askLabel }) %>
+    <% if (a.scheduledAtMs) { %><p class="j-card-sends" title="Approve schedules this send"><%- include('icon', { name: 'clock' }) %>Sends <%= sendTime(a.scheduledAtMs) %></p><% } %>
     <div class="j-card-actions">
-      <button type="submit" name="verb" value="approve" class="j-btn-text j-btn-solid">Approve</button>
-      <button type="submit" name="verb" value="skip" class="j-btn-text">Skip</button>
+      <button type="submit" name="verb" value="approve" class="j-btn-text j-btn-solid" data-busy-label="Sending…">Approve</button>
+      <button type="submit" name="verb" value="skip" class="j-btn-text" data-busy-label="Skipping…">Skip</button>
       <button type="button" class="j-btn-text" data-action="revise">Revise</button>
+      <button type="button" class="j-btn-text" data-action="schedule">Schedule</button>
     </div>
     <div class="j-revise" hidden>
-      <textarea name="note" class="j-input j-note" rows="2" placeholder="What should Jarvis change?" aria-label="Revision note"></textarea>
-      <button type="submit" name="verb" value="revise" class="j-btn-text j-btn-solid">Send note</button>
+      <textarea name="note" class="j-input j-note" rows="2" placeholder="What should Jarvis change?" aria-label="What to change"></textarea>
+      <button type="submit" name="verb" value="revise" class="j-btn-text j-btn-solid" data-busy-label="Revising…">Send revision</button>
+    </div>
+    <div class="j-schedule" hidden>
+      <p class="j-schedule-label">Send at (<%= zoneLabel %>)</p>
+      <div class="j-schedule-presets">
+      <% schedulePresets.forEach((p) => { %><button type="button" class="j-chip" name="when" value="<%= p.token %>" hx-post="/web/approvals/<%= id %>" hx-vals='{"verb":"schedule"}' hx-disabled-elt="this"><%= p.label %></button><% }) %>
+      </div>
+      <div class="j-schedule-custom">
+        <input name="when_text" class="j-input" placeholder="tomorrow 2pm, fri 9am" aria-label="Custom send time" autocomplete="off" autocapitalize="off" enterkeyhint="send" maxlength="200">
+        <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
+      </div>
     </div>
   </form>
 <% }) %>
+<% if (scheduled.length) { %>
+  <section class="j-scheduled" aria-label="Scheduled sends">
+    <h2 class="j-section">Scheduled <span class="j-badge j-badge-quiet"><%= scheduled.length %></span></h2>
+  <% scheduled.forEach((a) => { const id = encodeURIComponent(a.id); %>
+    <form class="j-card j-card-scheduled" data-action-id="<%= a.id %>" hx-post="/web/approvals/<%= id %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <div class="j-card-head">
+        <span class="j-tag"><%= platformLabel(a.platform) %></span>
+        <span class="j-card-to">To <%= a.recipientEmail || a.fromEmail %></span>
+        <span class="j-card-time"><%= sendsIn(a.scheduledAtMs) %></span>
+      </div>
+      <p class="j-card-when"><%- include('icon', { name: 'clock' }) %><time class="j-card-sendtime" datetime="<%= new Date(a.scheduledAtMs).toISOString() %>"><%= sendTime(a.scheduledAtMs) %></time></p>
+      <p class="j-card-subject"><%= a.subject %></p>
+      <% if (a.draftBody) { %><div class="j-card-preview" data-action="expand"><%- renderPlainText(stripDraftAnnotations(a.draftBody)) %></div><% } %>
+      <div class="j-card-actions">
+        <button type="submit" name="verb" value="send_now" class="j-btn-text j-btn-solid">Send now</button>
+        <button type="submit" name="verb" value="back_to_queue" class="j-btn-text">Back to queue</button>
+        <button type="submit" name="verb" value="cancel_schedule" class="j-btn-text j-btn-danger">Cancel</button>
+      </div>
+    </form>
+  <% }) %>
+  </section>
+<% } %>
 </div>
 <% if (locals.oob) { %><%- include('approvals-count', { count: actions.length, oob: true }) %><%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: true }) %><% } %>
 <% if (locals.outcome) { %>

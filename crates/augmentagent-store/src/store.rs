@@ -1393,6 +1393,12 @@ impl Store {
                 [],
             )?;
         }
+        // #1721: NULL means the source adapter never stated whether the
+        // conversation is a group or a 1:1 — every legacy row, and every row
+        // from an adapter that cannot classify. Coverage fails closed on it.
+        if !column_exists(conn, "emails", "conversationKind")? {
+            conn.execute("ALTER TABLE emails ADD COLUMN conversationKind TEXT", [])?;
+        }
         // #472: NULL means legacy guard evidence must be fetched again.
         if !column_exists(conn, "emails", "retryGuardContext")? {
             conn.execute("ALTER TABLE emails ADD COLUMN retryGuardContext TEXT", [])?;
@@ -2922,6 +2928,7 @@ impl Store {
         )?;
 
         crate::imessage::migrate(conn)?;
+        crate::whatsapp_outbox::migrate(conn)?;
         crate::draft_context_receipts::migrate(conn)?;
         crate::owner_alerts::migrate(conn)?;
         crate::alert_schedule::migrate(conn)?;
@@ -4963,11 +4970,23 @@ impl Store {
     /// Reserve initial card posting for one minute so the daemon cannot race
     /// the one-shot CLI. A failed post releases it; a crash expires the lease.
     pub fn create_imessage_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
-        if email.platform != "imessage" || email.kind != "compose" || body.trim().is_empty() {
-            return Err(StoreError::InvalidInput("invalid iMessage compose".into()));
+        self.create_compose("imessage", "imessage:", email, body)
+    }
+
+    /// #2829 — the same for a WhatsApp compose: an archive-shaped card
+    /// (`whatsapp-history:<jid>` thread) whose Approve hands the owner the
+    /// text to send, as an archive reply card does.
+    pub fn create_whatsapp_compose(&self, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        self.create_compose("whatsapp", "whatsapp-history:", email, body)
+    }
+
+    fn create_compose(&self, platform: &str, thread_prefix: &str, email: &Email, body: &str) -> StoreResult<(String, Vec<String>)> {
+        if email.platform != platform || email.kind != "compose" || body.trim().is_empty() {
+            return Err(StoreError::InvalidInput(format!("invalid {platform} compose")));
         }
-        let thread = email.thread_id.as_deref().filter(|s| s.starts_with("imessage:"))
-            .ok_or_else(|| StoreError::InvalidInput("invalid iMessage compose thread".into()))?;
+        let thread = email.thread_id.as_deref()
+            .filter(|s| s.len() > thread_prefix.len() && s.starts_with(thread_prefix))
+            .ok_or_else(|| StoreError::InvalidInput(format!("invalid {platform} compose thread")))?;
         let id = Uuid::new_v4().to_string();
         let now = now_millis();
         let context = serde_json::to_string(&(email.to.clone(),email.cc.clone(),email.attachments.clone()))
@@ -4975,15 +4994,19 @@ impl Store {
         let mut guard = self.conn.lock().expect("store mutex poisoned");
         let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let superseded = {
-            let mut q = tx.prepare("SELECT a.id FROM actions a JOIN emails e ON e.messageId=a.messageId
-                WHERE a.threadId=?1 AND e.platform='imessage' AND e.kind='compose'
-                AND a.status='pending' AND a.scheduledAtMs IS NULL ORDER BY a.createdAt,a.id")?;
+            // Every pending card on the conversation, reply cards included:
+            // the compose the owner just asked for is their reply now, so an
+            // older auto-drafted card would only be a duplicate (#1635 keeps
+            // the reverse: a new inbound never replaces an owner compose).
+            let mut q = tx.prepare("SELECT a.id FROM actions a
+                WHERE a.threadId=?1 AND a.status='pending' AND a.scheduledAtMs IS NULL
+                ORDER BY a.createdAt,a.id")?;
             let rows = q.query_map([thread], |r| r.get::<_,String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         tx.execute("INSERT INTO emails(messageId,threadId,fromEmail,subject,body,receivedAt,accountEntityId,firstSeenAt,platform,kind,retryGuardContext)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'imessage','compose',?9)",
-            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context])?;
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10,'compose',?9)",
+            params![email.message_id,thread,email.from,email.subject,redact::mask(&email.body).as_ref(),email.date,email.account_entity_id,now,context,platform])?;
         for old in &superseded {
             tx.execute("UPDATE actions SET status='superseded',errorMessage='superseded by follow-up compose',updatedAt=?2 WHERE id=?1 AND status='pending'",params![old,now])?;
         }
@@ -5386,6 +5409,21 @@ impl Store {
             )
             .optional()?;
         Ok(hit.is_some())
+    }
+
+    /// Source-backed evidence of a sent reply in this Gmail account and thread.
+    pub fn gmail_thread_has_owner_send(&self, entity_id: &str, thread_id: &str) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM outbound_thread_log WHERE entity_id = ?1 AND thread_id = ?2
+                     UNION ALL
+                     SELECT 1 FROM self_sent_messages WHERE entity_id = ?1 AND thread_id = ?2
+                 )",
+                params![entity_id, thread_id],
+                |row| row.get(0),
+            )
+        })
     }
 
     /// Load a single action row plus its email body. Used by the Discord
@@ -6585,10 +6623,10 @@ impl Store {
         let mut stmt = guard.prepare(
             "SELECT id, COALESCE(draftBody, ''), updatedAt FROM actions \
               WHERE threadId = ?1 AND ((status = 'approved' AND errorMessage = ?2) \
-                                    OR (status = 'error' AND errorMessage = ?3)) \
+                                    OR (status = 'error' AND errorMessage IN (?3, ?4))) \
               ORDER BY updatedAt",
         )?;
-        let rows = stmt.query_map(params![thread_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED], |r| {
+        let rows = stmt.query_map(params![thread_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -6601,8 +6639,8 @@ impl Store {
         let n = guard.execute(
             "UPDATE actions SET status = 'sent', errorMessage = NULL, updatedAt = ?4 \
               WHERE id = ?1 AND ((status = 'approved' AND errorMessage = ?2) \
-                              OR (status = 'error' AND errorMessage = ?3))",
-            params![action_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, now_millis()],
+                              OR (status = 'error' AND errorMessage IN (?3, ?5)))",
+            params![action_id, MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, now_millis(), crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
         )?;
         Ok(n == 1)
     }
@@ -6613,11 +6651,12 @@ impl Store {
     pub fn expire_manual_sends(&self, before_ms: i64) -> StoreResult<Vec<String>> {
         let guard = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = guard.prepare(
-            "UPDATE actions SET status = 'error', errorMessage = ?3 \
+            "UPDATE actions SET status = 'error', errorMessage = CASE WHEN EXISTS \
+                (SELECT 1 FROM whatsapp_outbox w WHERE w.action_id = actions.id) THEN ?4 ELSE ?3 END \
               WHERE status = 'approved' AND errorMessage = ?1 AND updatedAt < ?2 RETURNING id",
         )?;
         let rows = stmt.query_map(
-            params![MANUAL_SEND_PENDING, before_ms, MANUAL_SEND_UNCONFIRMED],
+            params![MANUAL_SEND_PENDING, before_ms, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
             |r| r.get(0),
         )?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -6629,8 +6668,8 @@ impl Store {
         let guard = self.conn.lock().expect("store mutex poisoned");
         Ok(guard.query_row(
             "SELECT COALESCE(SUM(status = 'approved' AND errorMessage = ?1), 0), \
-                    COALESCE(SUM(status = 'error' AND errorMessage = ?2), 0) FROM actions",
-            params![MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED],
+                    COALESCE(SUM(status = 'error' AND errorMessage IN (?2, ?3)), 0) FROM actions",
+            params![MANUAL_SEND_PENDING, MANUAL_SEND_UNCONFIRMED, crate::whatsapp_outbox::AUTO_SEND_UNCONFIRMED],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }

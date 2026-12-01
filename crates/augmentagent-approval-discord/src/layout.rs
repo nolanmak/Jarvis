@@ -562,14 +562,25 @@ fn approval_embed_and_rows(
     // the owner started) has no inbound. Its address field is the recipient,
     // so label it To, and show the draft alone instead of an empty quoted
     // message above the separator.
-    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack");
+    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack" | "whatsapp");
     let description = if composed {
         truncate_within(&human_draft, MAX_EMBED_DESCRIPTION)
     } else {
         format_body(&discord_body(&email.body), &human_draft)
     };
     let mut embed = CreateEmbed::new()
-        .title(if composed && email.platform == "imessage" { "New message · iMessage".to_string() } else { truncate(&email.subject, 256) })
+        .title(match (composed, email.platform.as_str()) {
+            // #2283 — an SMS/RCS compose names its service after " · via " in
+            // the To field (`imessage_compose::COMPOSE_SERVICE_SEPARATOR`).
+            (true, "imessage") => match email.from.rsplit_once(" · via ") {
+                Some((_, service)) if !service.trim().is_empty() => {
+                    truncate(&format!("New message · {}", service.trim()), 256)
+                }
+                _ => "New message · iMessage".to_string(),
+            },
+            (true, "whatsapp") => "New message · WhatsApp".to_string(),
+            _ => truncate(&email.subject, 256),
+        })
         .description(description)
         .field(if composed { "To" } else { "From" }, truncate(&email.from, 256), true);
     // #1738/#1764 — a group reply goes to every member; say so.
@@ -2332,6 +2343,21 @@ mod tests {
             serde_json::from_str(&json(&approval_message("act-r1", &email(), "ok", 0))).unwrap();
         assert_eq!(reply["embeds"][0]["fields"][0]["name"], "From");
         assert!(reply["embeds"][0]["description"].as_str().unwrap().contains("— DRAFT —"));
+    }
+
+    /// #2283 — an SMS/RCS compose shows its service in the title and To.
+    #[test]
+    fn composed_sms_card_names_the_service_before_approval() {
+        let mut e = email();
+        e.kind = "compose".into();
+        e.platform = "imessage".into();
+        e.from = "Sam Lee <+15555550141> · via SMS (Android)".into(); // pii-ok synthetic
+        let v: serde_json::Value =
+            serde_json::from_str(&json(&approval_message("act-c2", &e, "on my way", 0))).unwrap();
+        let embed = &v["embeds"][0];
+        assert_eq!(embed["title"], "New message · SMS (Android)");
+        assert_eq!(embed["fields"][0]["name"], "To");
+        assert!(embed["fields"][0]["value"].as_str().unwrap().ends_with("SMS (Android)"));
     }
 
     // ---------------------------------------------------------------------

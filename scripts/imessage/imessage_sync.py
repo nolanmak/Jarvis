@@ -433,6 +433,56 @@ def _migrate(out_dir, index, contacts):
             _rewrite_frontmatter(md_path, entry)
 
 
+def _effective_service(message_service, chat_service):
+    """#2283: the service of a conversation is the one its latest message
+    used. macOS keeps `chat.service_name` as the service the thread started
+    on, so it is only a fallback."""
+    return message_service or chat_service or "iMessage"
+
+
+def _set_service(out_dir, entry, service):
+    """Record `service` on an index entry, keeping the description and the
+    messages.md frontmatter in step. Returns True when anything changed."""
+    old = entry.get("service")
+    if old == service:
+        return False
+    entry["service"] = service
+    desc = entry.get("description")
+    if desc and old and desc.endswith(f" over {old}"):
+        entry["description"] = desc[: -len(old)] + service
+    md_path = out_dir / "conversations" / entry.get("dir", "") / "messages.md"
+    if (entry.get("dir") and md_path.exists()
+            and all(k in entry for k in ("title", "identifier", "participants"))):
+        _rewrite_frontmatter(md_path, entry)
+    return True
+
+
+def _latest_services(cur):
+    """Map each conversation identifier to the service of its latest normal
+    message, across every chat row sharing that identifier."""
+    normal = " OR ".join(
+        "m.associated_message_type IS NULL" if t is None
+        else f"m.associated_message_type = {int(t)}"
+        for t in _NORMAL_ASSOC_TYPES
+    )
+    latest = {}
+    for identifier, message_service, chat_service in cur.execute(
+        "SELECT chat_identifier, service, service_name FROM ("
+        " SELECT c.chat_identifier, m.service, c.service_name,"
+        "  ROW_NUMBER() OVER (PARTITION BY c.chat_identifier"
+        "   ORDER BY m.date DESC, m.ROWID DESC) AS rn"
+        " FROM message m"
+        " JOIN chat_message_join cmj ON cmj.message_id = m.ROWID"
+        " JOIN chat c ON c.ROWID = cmj.chat_id"
+        f" WHERE {normal}"
+        ") WHERE rn = 1"
+    ):
+        if identifier:
+            latest[slugify(identifier)] = _effective_service(
+                message_service, chat_service)
+    return latest
+
+
 def _frontmatter(info):
     lines = ["---", "type: iMessage Conversation"]
     lines.append(f"title: {_yq(info['title'])}")
@@ -564,10 +614,17 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
         if not entry.get("chat_guid") and guids.get(ident):
             entry["chat_guid"] = guids[ident]
             renamed = True  # the index must be rewritten
+    # #2283: refresh every known conversation's service on every run, so a
+    # thread that moved between iMessage and SMS/RCS is corrected even
+    # when no new message arrives.
+    latest = _latest_services(cur)
+    for ident, entry in index.items():
+        if ident in latest and _set_service(out_dir, entry, latest[ident]):
+            renamed = True
     rows = cur.execute(
         "SELECT m.ROWID, m.text, m.attributedBody, m.date, m.is_from_me,"
         " h.id, c.ROWID, c.chat_identifier, c.display_name, c.service_name,"
-        " m.cache_has_attachments, m.associated_message_type"
+        " m.cache_has_attachments, m.associated_message_type, m.service"
         " FROM message m"
         " JOIN chat_message_join cmj ON cmj.message_id = m.ROWID"
         " JOIN chat c ON c.ROWID = cmj.chat_id"
@@ -582,7 +639,8 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
     last_rowid = state["last_rowid"]
 
     for (rowid, text, blob, date, is_from_me, handle, chat_rowid,
-         identifier, display_name, service, has_attach, assoc_type) in rows:
+         identifier, display_name, chat_service, has_attach, assoc_type,
+         message_service) in rows:
         last_rowid = max(last_rowid, rowid)
         if assoc_type not in _NORMAL_ASSOC_TYPES:
             continue
@@ -593,12 +651,13 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
             continue
 
         ident = slugify(identifier)
+        service = _effective_service(message_service, chat_service)
         if ident not in index:
             participants = _participants(cur, chat_rowid)
             entry = {
                 "identifier": ident,
                 "display_name": display_name or None,
-                "service": service or "iMessage",
+                "service": service,
                 "participants": participants,
             }
             if guids.get(ident):
@@ -608,6 +667,9 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
             ))
             entry["path"] = f"conversations/{entry['dir']}/messages.md"
             index[ident] = entry
+        else:
+            # Rows arrive oldest first, so the last appended message wins.
+            _set_service(out_dir, index[ident], service)
 
         conv_dir = out_dir / "conversations" / index[ident]["dir"]
         md_path = conv_dir / "messages.md"

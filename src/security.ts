@@ -195,6 +195,11 @@ function isLocalBrowser(req: Request): boolean {
 // needs a valid Cf-Access-Jwt-Assertion, the API key, or the loopback admit.
 // The session cookie and /login are off. Partial config refuses to start.
 
+/** True when Access mode is on (all AUGMENTAGENT_CF_ACCESS_* set). */
+export function accessModeEnabled(): boolean {
+  return accessConfigFromEnv(process.env) !== null;
+}
+
 /** Call at startup; throws on partial Access config. */
 export function assertAccessConfig(): void {
   accessConfigFromEnv(process.env);
@@ -214,16 +219,76 @@ export function resetAccessJwksCache(): void {
   accessJwks = null;
 }
 
+/** Why a presented Access token was refused (for the log and the 403 page). */
+interface AccessRejection {
+  reason: string;
+  email?: string;
+}
+
+// One log line per reason per window: a redirect loop or a scanner replaying a
+// bad token must not flood stderr.
+const REJECT_LOG_WINDOW_MS = 10_000;
+const rejectLoggedAt = new Map<string, number>();
+
+function logAccessRejection(req: Request, why: AccessRejection): void {
+  const now = Date.now();
+  const last = rejectLoggedAt.get(why.reason) ?? 0;
+  if (now - last < REJECT_LOG_WINDOW_MS) return;
+  rejectLoggedAt.set(why.reason, now);
+  const who = why.email ? ` email=${why.email}` : "";
+  console.warn(`[security] Access token rejected: reason=${why.reason}${who} ${req.method} ${req.path}`);
+}
+
+/** Reset the rejection log throttle (tests). */
+export function resetAccessRejectLog(): void {
+  rejectLoggedAt.clear();
+}
+
+const REJECT_PAGE_REASONS: Record<string, string> = {
+  email: "this email is not on Jarvis's allow list (AUGMENTAGENT_CF_ACCESS_EMAILS)",
+  aud: "the token is for a different Access application (AUGMENTAGENT_CF_ACCESS_AUD)",
+  iss: "the token comes from a different Access team (AUGMENTAGENT_CF_ACCESS_TEAM_DOMAIN)",
+  signature: "the token signature did not verify",
+  unknown_kid: "the token was signed with a key Access does not publish",
+  alg: "the token uses an unexpected algorithm",
+  malformed: "the token is malformed",
+};
+
+function htmlEscape(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
 /** A rejected top-level navigation goes to the Access login; everything else
- *  (API, htmx, SSE) gets 401 JSON so the page can reload through the login. */
-function rejectAccess(req: Request, res: Response, cfg: AccessConfig): void {
+ *  (API, htmx, SSE) gets 401 JSON so the page can reload through the login.
+ *  When Access already admitted the browser but Jarvis refuses its token
+ *  (`why` set, other than an expired token), a redirect would just come
+ *  straight back: an endless loop. The navigation gets a 403 page that says
+ *  why instead, and the refusal is logged. */
+function rejectAccess(req: Request, res: Response, cfg: AccessConfig, why?: AccessRejection): void {
+  if (why) logAccessRejection(req, why);
   const navigate =
     req.header("sec-fetch-mode") === "navigate" &&
     !req.header("hx-request") &&
     !(req.header("accept") || "").includes("text/event-stream");
-  if (navigate) {
+  const renewable = !why || why.reason === "expired" || why.reason === "not_yet_valid";
+  if (navigate && renewable) {
     const host = (req.header("host") || "").toLowerCase();
     res.redirect(302, `https://${cfg.teamDomain}/cdn-cgi/access/login/${host}`);
+    return;
+  }
+  if (navigate && why) {
+    const as = why.email ? ` as <b>${htmlEscape(why.email)}</b>` : "";
+    const detail = REJECT_PAGE_REASONS[why.reason] ?? why.reason;
+    res
+      .status(403)
+      .type("html")
+      .send(
+        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>Jarvis: sign-in refused</title><body style="font:16px system-ui;max-width:560px;margin:15vh auto;padding:0 20px">` +
+          `<h1 style="font-size:20px">Signed in${as}, but Jarvis refused it</h1>` +
+          `<p>Cloudflare Access let you in, but Jarvis rejected the token: ${htmlEscape(detail)}.</p>` +
+          `<p><a href="https://${htmlEscape(cfg.teamDomain)}/cdn-cgi/access/logout">Sign out of Access</a> and try another account.</p>`,
+      );
     return;
   }
   res.status(401).json({ error: "authentication required" });
@@ -233,14 +298,17 @@ function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: 
   const token = (req.header("cf-access-jwt-assertion") || "").trim();
   const kid = token ? jwtKid(token) : null;
   if (!kid) {
-    rejectAccess(req, res, cfg);
+    // No token at all (a bot, or a request that never went through Access):
+    // the normal login redirect, not logged. A token without a kid is logged.
+    rejectAccess(req, res, cfg, token ? { reason: "malformed" } : undefined);
     return;
   }
   jwksFor(cfg.teamDomain)
     .keysFor(kid)
     .then((keys) => {
-      if (verifyAccessJwt(token, { ...cfg, now: Date.now(), keys }).ok) next();
-      else rejectAccess(req, res, cfg);
+      const result = verifyAccessJwt(token, { ...cfg, now: Date.now(), keys });
+      if (result.ok) next();
+      else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email });
     })
     .catch((err) => {
       if (err instanceof JwksUnavailableError) {

@@ -375,7 +375,11 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The Linux-gated items below need a running compute helper, which owns
+    // its process through pidfd and its storage through /proc/self/fd.
+    #[cfg(target_os = "linux")]
     use std::collections::BTreeMap;
+    #[cfg(target_os = "linux")]
     async fn control(turn: &ComputeTurn, grant: &str, program: &str) -> Value {
         let mut stream = UnixStream::connect(&turn.socket).await.unwrap();
         let message = json!({"version":1,"grant":grant,"program":program}).to_string() + "\n";
@@ -391,6 +395,7 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    #[cfg(target_os = "linux")]
     fn test_config(root: &Path) -> ServiceConfig {
         let artifact_root = root.join("artifacts");
         std::fs::create_dir(&artifact_root).unwrap();
@@ -410,6 +415,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn dropped_turn_finishes_cleanup_before_releasing_artifact_lease() {
         let root = tempfile::tempdir().unwrap();
@@ -472,6 +478,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn capability_denial_and_program_repair_share_original_task_budget() {
         let root = tempfile::tempdir().unwrap();
@@ -494,6 +501,7 @@ mod tests {
         assert_eq!(turn.finish().await.unwrap()["cleanupVerified"], true);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn repair_deadline_exhaustion_returns_typed_refusal_without_dispatch() {
         let root = tempfile::tempdir().unwrap();
@@ -536,6 +544,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn configured_facade_exposes_no_runtime_paths_and_preserves_other_tools() {
         let root = tempfile::tempdir().unwrap();
@@ -584,6 +593,7 @@ mod tests {
         let disabled = ComputePolicy::from_lookup(|_| None).unwrap();
         assert!(!authorized(&ctx, &disabled));
     }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires provisioned VM and public PyPI; scripted reasoner, no provider credentials or sends"]
     async fn real_owner_query_repairs_computation_in_the_same_environment() {

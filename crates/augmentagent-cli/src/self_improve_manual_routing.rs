@@ -3,19 +3,18 @@ use super::*;
 use anyhow::ensure;
 use crate::autoship_workflow::Stage;
 
+/// Routed away from autoship: manual, or the CI agent's by label or head branch.
 fn manual(value:&serde_json::Value)->Result<bool> {
     let labels=value["labels"].as_array().context("automatic routing labels unavailable")?;
-    let mut found=false;
     for label in labels {
         let name=label["name"].as_str().context("automatic routing label malformed")?;
         ensure!(!name.is_empty(),"automatic routing label empty");
-        found|=name.eq_ignore_ascii_case(MANUAL_ENGINEERING_LABEL);
     }
-    Ok(found)
+    Ok(agent_claims::routed_away(value).is_some())
 }
 
 /// The sources a PR row routes through, or `None` when the PR itself is
-/// manual. A row that cannot prove its labels or sources is an error.
+/// manual or the CI agent's. A row that cannot prove its labels or sources is an error.
 fn routed_sources(row:&serde_json::Value,repository:&str,pr:u64,source:Option<u64>)
     ->Result<Option<std::collections::BTreeSet<u64>>> {
     ensure!(row["number"].as_u64()==Some(pr),"automatic PR routing target changed");
@@ -32,7 +31,7 @@ fn routed_sources(row:&serde_json::Value,repository:&str,pr:u64,source:Option<u6
         linked_claims::validate_reference(reference)?;
         let number=reference["number"].as_u64().filter(|n|*n>0).context("automatic PR source number malformed")?;
         let raw=reference["url"].as_str().context("automatic PR source URL unavailable")?;
-        ensure!(raw.eq_ignore_ascii_case(&format!("https://github.com/{repository}/issues/{number}")),
+        ensure!(repository_identity::same_repository_url(raw,repository,"issues",number),
             "cross-repository automatic source is unsupported");
         sources.insert(number);
     }
@@ -51,7 +50,7 @@ async fn source_manual(root:&Path,repository:&str,number:u64)->Result<bool> {
 async fn inspect(root:&Path,repository:&str,pr:u64,source:Option<u64>)->Result<bool> {
     ensure!(pr>0 && source.is_none_or(|n|n>0),"automatic routing target missing");
     let (ok,raw,_)=run(&gh_bin(),&["pr","view",&pr.to_string(),"--repo",repository,
-        "--json","number,labels,closingIssuesReferences"],root).await?;
+        "--json","number,headRefName,labels,closingIssuesReferences"],root).await?;
     ensure!(ok && raw.len()<=1024*1024,"automatic PR routing unavailable");
     let row:serde_json::Value=serde_json::from_str(&raw)?;
     let Some(sources)=routed_sources(&row,repository,pr,source)? else {return Ok(false)};
@@ -92,7 +91,7 @@ pub(super) async fn allowed_listed(root:&Path,repository:&str,row:Option<&serde_
     issues:Option<&gh_budget::OpenIssues>)->bool {
     match inspect_listed(root,repository,row,pr,source,issues).await {
         Ok(allowed)=>{
-            if !allowed {info!(pr,"manual engineering PR excluded from automatic routing");}
+            if !allowed {info!(pr,"manual or CI agent PR excluded from automatic routing");}
             allowed
         },
         Err(_)=>{warn!(pr,"automatic PR routing unavailable; leaving candidate unchanged");false},
@@ -104,7 +103,7 @@ pub(super) async fn allowed_listed(root:&Path,repository:&str,row:Option<&serde_
 pub(super) async fn allowed(root:&Path,repository:&str,pr:u64,source:Option<u64>)->bool {
     match inspect(root,repository,pr,source).await {
         Ok(allowed)=>{
-            if !allowed {info!(pr,"manual engineering PR excluded from automatic routing");}
+            if !allowed {info!(pr,"manual or CI agent PR excluded from automatic routing");}
             allowed
         },
         Err(_)=>{warn!(pr,"automatic PR routing unavailable; leaving candidate unchanged");false},

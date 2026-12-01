@@ -26,10 +26,7 @@ async fn dry_run_helpers_use_trusted_controller_and_preserve_owner_bytes() {
         return;
     }
     let root = repository();
-    let control = tempfile::Builder::new()
-        .prefix("autoship-entry-control-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let control = augmentagent_test_support::canonical_tempdir("autoship-entry-control-").unwrap();
     let gh = control.path().join("fake-gh");
     augmentagent_test_support::write_executable(&gh,"#!/usr/bin/python3\nimport os,json\nwith open(os.environ['GH_CWD_LOG'],'a') as log:log.write(json.dumps(os.getcwd())+'\\n')\nprint('[]')\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -142,10 +139,7 @@ async fn crashed_worker_retains_identity_and_expired_lease_cannot_publish() {
     }
     for replaced in [false, true] {
         let root = repository();
-        let control = tempfile::Builder::new()
-            .prefix("autoship-crash-control-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let control = augmentagent_test_support::canonical_tempdir("autoship-crash-control-").unwrap();
         let db = control.path().join("workflow.db");
         let candidate = candidate_parent(root.path())
             .await

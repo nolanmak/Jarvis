@@ -139,10 +139,14 @@ pub fn mentions_alias(text: &str, aliases: &[String]) -> bool {
 /// a card for a group conversation AND store every group member's messages
 /// with sender, time and the card's thread id (#1701 inventory). iMessage
 /// joined with group reply cards (#1738), WhatsApp archive cards with #1766
-/// (senders stored as `Name <+phone>` once the exporter maps `@lid`).
-/// LinkedIn drops groups before drafting; SocialAPI, Twitter and Instagram
-/// cannot attribute group senders — all inert here.
-pub const CHAT_PLATFORMS: [&str; 5] = ["slack", "discord", "telegram", "imessage", "whatsapp"];
+/// (senders stored as `Name <+phone>` once the exporter maps `@lid`),
+/// Instagram and SocialAPI with #1721 (per-message senders plus a persisted
+/// group/1:1 verdict, gated by
+/// [`augmentagent_store::team_coverage::CLASSIFIED_CHAT_PLATFORMS`]).
+/// LinkedIn drops groups before drafting. Twitter states nothing about group
+/// vs 1:1 (docs/twitter-protocol.md), so it stays inert here.
+pub const CHAT_PLATFORMS: [&str; 7] =
+    ["slack", "discord", "telegram", "imessage", "whatsapp", "instagram", "socialapi"];
 
 pub fn supported(platform: &str) -> bool {
     platform == augmentagent_channel_email::inbound::PLATFORM || CHAT_PLATFORMS.contains(&platform)
@@ -161,13 +165,19 @@ pub fn message_time_ms(raw: &str) -> i64 {
 }
 
 /// A conversation id that is 1:1 by construction: Slack `D…` channels,
-/// positive Telegram chat ids, and iMessage threads keyed by a person's
-/// phone or email (groups are keyed by a chat id). The rule never runs on these.
+/// positive Telegram chat ids, iMessage threads keyed by a person's phone or
+/// email (groups are keyed by a chat id), and every WhatsApp thread outside the
+/// archive's group namespace. The rule never runs on these.
 fn one_to_one_by_id(platform: &str, thread: &str) -> bool {
     match platform {
         "slack" => thread.starts_with('D'),
         "telegram" => thread.parse::<i64>().is_ok_and(|id| id > 0),
-        "whatsapp" => !thread.ends_with("@g.us"),
+        // Only the archive raises a WhatsApp group card with every member's
+        // messages stored; the live bridge drops groups, so a thread outside
+        // `whatsapp-history:` is 1:1 as far as this rule is concerned.
+        "whatsapp" => !thread
+            .strip_prefix(augmentagent_channel_whatsapp_history::THREAD_PREFIX)
+            .is_some_and(|jid| jid.ends_with("@g.us")),
         // Same handle shape the iMessage allowlist treats as a person.
         "imessage" => thread.strip_prefix("imessage:").is_none_or(|id| {
             id.strip_prefix('+').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
@@ -216,6 +226,12 @@ pub fn find_coverage(
     };
     let email = row.platform == augmentagent_channel_email::inbound::PLATFORM;
     if !supported(&row.platform) || one_to_one_by_id(&row.platform, thread) {
+        return Ok(None);
+    }
+    // #1721 — adapters with no group/1:1 id shape must have said so when the
+    // row was stored. Unclassified (legacy, webhook-only, malformed) never
+    // retires a card.
+    if !store.clears_group_gate(&row.platform, &row.message_id)? {
         return Ok(None);
     }
     let asker_addr = augmentagent_store::recipients::parse_addresses(&row.from_email).into_iter().next();
@@ -317,7 +333,7 @@ pub fn summary_line(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use augmentagent_store::{ActionStatus, Email};
+    use augmentagent_store::{ActionStatus, ConversationKind, Email};
 
     const ASKER: &str = "Dana Rivera <dana@labs.example.com>"; // pii-ok: synthetic
     const T0: &str = "2026-01-01T00:00:00Z";
@@ -811,12 +827,14 @@ mod tests {
     }
 
     #[test]
-    fn whatsapp_unmapped_lid_sender_never_covers() {
+    fn whatsapp_group_jid_outside_the_archive_never_retires() {
         let (_d, store) = temp_store();
-        store.upsert_email(&wa_msg(WA_GROUP, "g-in", WA_DANA, "2026-01-01T00:00:00-05:00", "deck?")).unwrap();
-        let card = card_for(&store, "g-in", WA_GROUP, WA_DANA);
-        // The exporter could not map this privacy id to Ana's phone.
-        store.upsert_email(&wa_msg(WA_GROUP, "g-x", "Ana <999999999999999@lid>", "2026-01-02T00:00:00-05:00", "sent")).unwrap();
+        // A bare group JID is the live bridge's thread shape, and that channel
+        // drops groups: only the archive namespace stores every member.
+        let thread = "120363001234567890@g.us";
+        store.upsert_email(&chat_email("whatsapp", thread, "l-in", WA_DANA, "2026-01-01T00:00:00-05:00", "deck?")).unwrap();
+        let card = card_for(&store, "l-in", thread, WA_DANA);
+        store.upsert_email(&chat_email("whatsapp", thread, "l-ana", WA_ANA, "2026-01-02T00:00:00-05:00", "sent it")).unwrap();
         assert_eq!(tick(&store, &wa_cfg()), 0);
         assert_eq!(status(&store, &card).0, "pending");
     }
@@ -831,14 +849,138 @@ mod tests {
         assert_eq!(status(&store, &card).0, "pending");
     }
 
+    // Senders exactly as the importer writes them, so coverage only ever
+    // sees the exporter's own identity map. A `@lid` is a WhatsApp-internal
+    // privacy id, never the member's phone number.
+    use augmentagent_channel_imessage::{Conversation, MessageEntry};
+
+    const ANA_LID: &str = "555000111222333@lid";
+    const ANA_JID: &str = "14155550123@s.whatsapp.net"; // pii-ok synthetic
+    const DANA_JID: &str = "14155550124@s.whatsapp.net"; // pii-ok synthetic
+
+    /// The group as `conversations/index.json` describes it: the member names
+    /// the exporter resolved, plus its `@lid` → phone-JID identity map.
+    fn wa_conversation(ana_lid: &str, identity: &[(&str, &str)]) -> Conversation {
+        Conversation {
+            identifier: "120363001234567890@g.us".into(),
+            dir: "deck-crew".into(),
+            title: "Deck crew".into(),
+            participants: vec![ana_lid.into(), DANA_JID.into()],
+            service: "WhatsApp".into(),
+            participant_names: [(ana_lid, "Ana"), (DANA_JID, "Dana")]
+                .into_iter()
+                .map(|(handle, name)| (handle.to_string(), name.to_string()))
+                .collect(),
+            identity: identity.iter().map(|(lid, jid)| (lid.to_string(), jid.to_string())).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Import one archive entry the way the poll does, so `from` is whatever
+    /// the identity map yields and never a hand-written sender.
+    fn wa_import(store: &Store, conv: &Conversation, idx: usize, sender: &str, timestamp: &str, body: &str) -> Email {
+        let entry = MessageEntry {
+            timestamp: timestamp.into(),
+            sender: sender.into(),
+            body: body.into(),
+            attachments: Vec::new(),
+        };
+        let email = augmentagent_channel_whatsapp_history::email(conv, idx, &entry);
+        store.upsert_email(&email).unwrap();
+        email
+    }
+
+    fn wa_card(store: &Store, inbound: &Email) -> String {
+        card_for(store, &inbound.message_id, inbound.thread_id.as_deref().unwrap(), &inbound.from)
+    }
+
+    #[test]
+    fn whatsapp_lid_sender_matches_roster_phone_only_via_identity_map() {
+        let (_d, store) = temp_store();
+        let conv = wa_conversation(ANA_LID, &[(ANA_LID, ANA_JID)]);
+        let inbound = wa_import(&store, &conv, 0, DANA_JID, "2026-01-01T00:00:00-05:00", "where is the deck?");
+        let card = wa_card(&store, &inbound);
+        let reply = wa_import(&store, &conv, 1, ANA_LID, "2026-01-02T00:00:00-05:00", "sent it");
+        assert_eq!(reply.from, format!("Ana <{ANA_JID}>"), "the identity map resolves the lid");
+        assert_eq!(tick(&store, &wa_cfg()), 1);
+        assert_eq!(status(&store, &card), ("superseded".into(), Some("superseded: covered by teammate Ana".into())));
+        let decisions = store.team_coverage_decisions(0).unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].covering_message_id, reply.message_id);
+    }
+
+    #[test]
+    fn whatsapp_unmapped_lid_sender_never_covers() {
+        let (_d, store) = temp_store();
+        // No identity-map entry for Ana, and a privacy id whose digits read
+        // like her rostered phone: unmapped stays unclassifiable, never
+        // guessed, however familiar the display name looks.
+        let unmapped = "14155550123@lid"; // pii-ok synthetic
+        let conv = wa_conversation(unmapped, &[]);
+        let inbound = wa_import(&store, &conv, 0, DANA_JID, "2026-01-01T00:00:00-05:00", "where is the deck?");
+        let card = wa_card(&store, &inbound);
+        let reply = wa_import(&store, &conv, 1, unmapped, "2026-01-02T00:00:00-05:00", "sent it");
+        assert_eq!(reply.from, format!("Ana <{unmapped}>"), "unmapped lid stays raw");
+        assert_eq!(tick(&store, &wa_cfg()), 0);
+        assert_eq!(status(&store, &card).0, "pending");
+        assert!(store.team_coverage_decisions(0).unwrap().is_empty());
+    }
+
     #[test]
     fn unsupported_platforms_are_inert() {
         let (_d, store) = temp_store();
-        store.upsert_email(&chat_email("socialapi", "conv", "s-in", "Dana <socialapi:instagram:222>", "2026-01-01T00:00:00Z", "hi")).unwrap();
-        let card = card_for(&store, "s-in", "conv", "Dana <socialapi:instagram:222>");
-        store.upsert_email(&chat_email("socialapi", "conv", "s-ana", "Ana <slack:UANA>", "2026-01-02T00:00:00Z", "sent")).unwrap();
+        store.upsert_email(&chat_email("linkedin", "conv", "l-in", "Dana <linkedin:urn:li:fsd_profile:D>", "2026-01-01T00:00:00Z", "hi")).unwrap();
+        let card = card_for(&store, "l-in", "conv", "Dana <linkedin:urn:li:fsd_profile:D>");
+        store.upsert_email(&chat_email("linkedin", "conv", "l-ana", "Ana <slack:UANA>", "2026-01-02T00:00:00Z", "sent")).unwrap();
         assert_eq!(tick(&store, &chat_cfg()), 0);
         assert_eq!(status(&store, &card).0, "pending");
+        // #1721 — Twitter DMs carry their own sender, but nothing in that
+        // feed states group vs 1:1, so the platform stays unenrolled too.
+        assert!(!supported("twitter"));
     }
 
+    // ---- #1721: Instagram and SocialAPI group cards ----
+
+    /// Instagram and socialapi rows canonicalize to the same `instagram:`
+    /// namespace, so one roster entry covers both.
+    fn ig_cfg() -> Config {
+        Config { roster: TeamRoster::parse("Ana=instagram:111"), ..chat_cfg() }
+    }
+
+    /// A chat row plus the group/1:1 verdict its source adapter stated.
+    fn classified(store: &Store, platform: &str, thread: &str, id: &str, from: &str, date: &str, kind: Option<ConversationKind>) {
+        let email = chat_email(platform, thread, id, from, date, "where is the deck?");
+        store.upsert_email_with_conversation_kind(&email, kind).unwrap();
+    }
+
+    /// One group thread per platform: the asker, a stranger and a rostered
+    /// teammate, each message stored under its own sender.
+    const IG_THREAD: [&str; 4] =
+        ["instagram", "340282", "Dana <instagram:222>", "Ana <instagram:111>"];
+    const SAPI_THREAD: [&str; 4] =
+        ["socialapi", "conv_g", "Dana <socialapi:instagram:222>", "Ana <socialapi:instagram:111>"];
+
+    /// The teammate's answer on a group thread retires the card — but only
+    /// once the adapter has stated the conversation IS a group. A stranger
+    /// never covers, and an unclassified row (legacy, or a webhook push that
+    /// stated nothing) and a stated 1:1 both fail closed.
+    #[test]
+    fn instagram_and_socialapi_group_teammate_reply_retires_only_when_stated_group() {
+        for [platform, thread, dana, ana] in [IG_THREAD, SAPI_THREAD] {
+            let (_d, store) = temp_store();
+            let asker = |kind| classified(&store, platform, thread, "in", dana, "2026-01-01T00:00:00Z", kind);
+            asker(None);
+            let card = card_for(&store, "in", thread, dana);
+            classified(&store, platform, thread, "eli", "Eli <instagram:333>", "2026-01-02T00:00:00Z", None);
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: a stranger never covers");
+            classified(&store, platform, thread, "ana", ana, "2026-01-03T00:00:00Z", None);
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: unclassified never retires");
+            asker(Some(ConversationKind::OneToOne));
+            assert_eq!(tick(&store, &ig_cfg()), 0, "{platform}: a stated 1:1 is not a group");
+            assert_eq!(status(&store, &card).0, "pending");
+            asker(Some(ConversationKind::Group));
+            assert_eq!(tick(&store, &ig_cfg()), 1, "{platform}");
+            assert_eq!(status(&store, &card), ("superseded".into(), Some("superseded: covered by teammate Ana".into())));
+        }
+    }
 }
