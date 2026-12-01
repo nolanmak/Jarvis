@@ -5,6 +5,7 @@ from document content: raw HTML is literal, images become alt text, and links
 are printed as citations. Only the installed Liberation font files are opened.
 """
 import io
+import os
 import sys
 from html import escape
 from html.parser import HTMLParser
@@ -21,6 +22,29 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     HRFlowable, LongTable, Paragraph, SimpleDocTemplate, Spacer, TableStyle,
 )
+
+
+DOC_FONTS = (('Doc', 'LiberationSans-Regular.ttf'), ('Doc-Bold', 'LiberationSans-Bold.ttf'),
+             ('Doc-Italic', 'LiberationSans-Italic.ttf'), ('Doc-BoldItalic', 'LiberationSans-BoldItalic.ttf'))
+# Searched in order after AUGMENTAGENT_PDF_FONT_DIR, so the Debian package
+# still wins where it is installed and macOS hosts keep working (#2995).
+FALLBACK_FONT_DIRS = ('/usr/share/fonts/truetype/liberation', '~/Library/Fonts', '/Library/Fonts',
+                      '/opt/homebrew/share/fonts', '/usr/local/share/fonts')
+
+
+def font_dirs():
+    configured = os.environ.get('AUGMENTAGENT_PDF_FONT_DIR')
+    names = ([configured] if configured else []) + list(FALLBACK_FONT_DIRS)
+    return [Path(name).expanduser() for name in names]
+
+
+def font_dir():
+    """The first candidate holding the whole Liberation Sans set. Incomplete
+    directories are skipped rather than combined, so one family is embedded."""
+    for directory in font_dirs():
+        if all((directory / file).is_file() for _, file in DOC_FONTS):
+            return directory
+    raise RuntimeError('PDF fonts missing: install fonts-liberation')
 
 
 class TreeParser(HTMLParser):
@@ -96,13 +120,10 @@ def page_rows(cells, width, height, blank):
 def render_pdf(source):
     if not source.strip():
         raise ValueError('cannot render an empty document')
-    font_dir = Path('/usr/share/fonts/truetype/liberation')
-    for name, file in [('Doc', 'LiberationSans-Regular.ttf'), ('Doc-Bold', 'LiberationSans-Bold.ttf'),
-                       ('Doc-Italic', 'LiberationSans-Italic.ttf'), ('Doc-BoldItalic', 'LiberationSans-BoldItalic.ttf')]:
-        if not (font_dir / file).is_file():
-            raise RuntimeError('PDF fonts missing: install fonts-liberation')
+    directory = font_dir()
+    for name, file in DOC_FONTS:
         if name not in pdfmetrics.getRegisteredFontNames():
-            pdfmetrics.registerFont(TTFont(name, str(font_dir / file)))
+            pdfmetrics.registerFont(TTFont(name, str(directory / file)))
     pdfmetrics.registerFontFamily('Doc', normal='Doc', bold='Doc-Bold', italic='Doc-Italic', boldItalic='Doc-BoldItalic')
     styles = getSampleStyleSheet()
     for style in styles.byName.values():
