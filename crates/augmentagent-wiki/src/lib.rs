@@ -9,6 +9,9 @@ pub mod crm;
 pub mod crm_contacts;
 pub mod crm_mcp;
 pub mod freshness;
+pub mod graph;
+#[cfg(test)]
+mod graph_tests;
 pub mod identity;
 pub mod index;
 pub mod layout;
@@ -25,6 +28,7 @@ pub mod touch;
 
 pub use crm::{merge_person_page, MergeResult, PersonPatch};
 pub use identity::{Identities, IdentityIndex, PersonPage};
+pub use graph::{build_graph, WikiGraph};
 pub use index::{rebuild_index, IndexStats};
 pub use layout::WikiLayout;
 pub use locks::{with_page_lock, LOCK_TIMEOUT};

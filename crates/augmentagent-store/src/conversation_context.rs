@@ -66,7 +66,153 @@ pub struct ConversationScope<'a> {
     pub thread_id: &'a str,
 }
 
+fn register_timestamp_fn(conn: &crate::rusqlite::Connection) -> crate::rusqlite::Result<()> {
+    conn.create_scalar_function(
+        "aa_context_timestamp_ms",
+        2,
+        crate::rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | crate::rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            // NULL platform: an action whose source row is missing.
+            let platform: Option<String> = ctx.get(0)?;
+            let raw: Option<String> = ctx.get(1)?;
+            Ok(raw
+                .as_deref()
+                .and_then(|raw| conversation_timestamp_ms(platform.as_deref().unwrap_or(""), raw)))
+        },
+    )
+}
+
+/// The conversation an approval card answers (#3106), read without the
+/// owner-decision guard: a read never acts on the action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionConversation {
+    pub action_id: String,
+    pub status: String,
+    pub trigger_message_id: String,
+    /// `None` when the action has no ingested source row (rare orphans).
+    pub platform: Option<String>,
+    pub account_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub trigger_kind: Option<String>,
+    pub trigger_ts_ms: Option<i64>,
+    pub counterpart: String,
+    pub subject: String,
+    pub original_body: Option<String>,
+    pub draft_body: Option<String>,
+}
+
+impl ActionConversation {
+    /// A compose card starts a conversation; it answers nothing.
+    pub fn is_compose(&self) -> bool {
+        self.trigger_kind.as_deref() == Some("compose")
+    }
+
+    pub fn scope(&self) -> Option<ConversationScope<'_>> {
+        Some(ConversationScope {
+            platform: self.platform.as_deref()?,
+            account_id: self.account_id.as_deref(),
+            thread_id: self.thread_id.as_deref().filter(|t| !t.is_empty())?,
+        })
+    }
+}
+
+/// One message of the conversation view, tagged with who sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewMessage {
+    pub message_id: String,
+    pub sender: String,
+    pub body: String,
+    pub timestamp_ms: i64,
+    pub from_me: bool,
+    #[serde(default)]
+    pub is_trigger: bool,
+}
+
 impl Store {
+    /// Resolve an approval to its exact conversation scope (#3106).
+    pub fn action_conversation(&self, action_id: &str) -> StoreResult<Option<ActionConversation>> {
+        self.with_conn(|conn| {
+            register_timestamp_fn(conn)?;
+            conn.query_row(
+                "SELECT a.id, a.status, a.messageId, e.platform, e.accountEntityId,
+                        COALESCE(NULLIF(a.threadId, ''), e.threadId), e.kind,
+                        COALESCE(aa_context_timestamp_ms(e.platform, e.receivedAt), e.firstSeenAt),
+                        a.fromEmail, a.subject, a.originalBody, a.draftBody
+                 FROM actions a LEFT JOIN emails e ON a.messageId = e.messageId
+                 WHERE a.id = ?1",
+                [action_id],
+                |r| {
+                    Ok(ActionConversation {
+                        action_id: r.get(0)?,
+                        status: r.get(1)?,
+                        trigger_message_id: r.get(2)?,
+                        platform: r.get(3)?,
+                        account_id: r.get(4)?,
+                        thread_id: r.get(5)?,
+                        trigger_kind: r.get(6)?,
+                        trigger_ts_ms: r.get(7)?,
+                        counterpart: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                        subject: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                        original_body: r.get(10)?,
+                        draft_body: r.get(11)?,
+                    })
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Stored messages of one exact conversation strictly before `before_ms`
+    /// (newest `limit`, returned oldest first), sender-tagged: an ingested
+    /// row is the owner's when `message_index` says so; a reply Jarvis sent
+    /// on this thread (a sent action) is the owner's too.
+    pub fn conversation_view_stored(
+        &self,
+        scope: &ConversationScope<'_>,
+        before_ms: i64,
+        limit: usize,
+    ) -> StoreResult<Vec<ViewMessage>> {
+        let limit = limit.min(200) as i64;
+        self.with_conn(|conn| {
+            register_timestamp_fn(conn)?;
+            let mut stmt = conn.prepare(
+                "SELECT id, sender, body, ts, from_me FROM (
+                   SELECT e.messageId AS id, e.fromEmail AS sender, COALESCE(e.body, '') AS body,
+                          COALESCE(aa_context_timestamp_ms(e.platform, e.receivedAt), e.firstSeenAt, 0) AS ts,
+                          COALESCE((SELECT mi.from_me FROM message_index mi WHERE mi.message_id = e.messageId), 0)
+                            OR EXISTS (SELECT 1 FROM self_sent_messages s WHERE s.message_id = e.messageId) AS from_me
+                   FROM emails e
+                   WHERE e.platform = ?1 AND e.accountEntityId IS ?2 AND e.threadId = ?3
+                     AND e.kind != 'compose'
+                   UNION ALL
+                   SELECT 'action:' || a.id, '', a.draftBody, a.updatedAt, 1
+                   FROM actions a JOIN emails e ON a.messageId = e.messageId
+                   WHERE e.platform = ?1 AND e.accountEntityId IS ?2
+                     AND COALESCE(NULLIF(a.threadId, ''), e.threadId) = ?3
+                     AND a.status = 'sent' AND COALESCE(a.draftBody, '') != ''
+                 ) WHERE ts < ?4 ORDER BY ts DESC, id DESC LIMIT ?5",
+            )?;
+            let mut rows = stmt
+                .query_map(
+                    params![scope.platform, scope.account_id, scope.thread_id, before_ms, limit],
+                    |r| {
+                        Ok(ViewMessage {
+                            message_id: r.get(0)?,
+                            sender: r.get(1)?,
+                            body: r.get(2)?,
+                            timestamp_ms: r.get(3)?,
+                            from_me: r.get::<_, i64>(4)? != 0,
+                            is_trigger: false,
+                        })
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.reverse();
+            Ok(rows)
+        })
+    }
+
     /// Read an exact source for owner-requested context preparation. Restore
     /// persisted envelope/attachment metadata when available.
     pub fn context_source(&self, message_id: &str) -> StoreResult<Option<Email>> {
@@ -101,19 +247,7 @@ impl Store {
         limit: usize,
     ) -> StoreResult<Vec<ConversationMessage>> {
         self.with_conn(|conn| {
-            conn.create_scalar_function(
-                "aa_context_timestamp_ms",
-                2,
-                crate::rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                    | crate::rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                |ctx| {
-                    let platform: String = ctx.get(0)?;
-                    let raw: Option<String> = ctx.get(1)?;
-                    Ok(raw
-                        .as_deref()
-                        .and_then(|raw| conversation_timestamp_ms(&platform, raw)))
-                },
-            )?;
+            register_timestamp_fn(conn)?;
             let mut stmt = conn.prepare(
                 "SELECT messageId, platform, accountEntityId, threadId, fromEmail,
                         subject, COALESCE(body, ''), receivedAt,
