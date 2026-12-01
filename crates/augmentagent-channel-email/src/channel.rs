@@ -2756,7 +2756,7 @@ mod tests {
         let mut email = Email {
             message_id: "fixture-inbound".into(),
             thread_id: Some("fixture-thread".into()),
-            from: "Example Person <contact@example.com>".into(),
+            from: "Example Person <casey@example.com>".into(),
             to: String::new(),
             cc: String::new(),
             attachments: Vec::new(),
