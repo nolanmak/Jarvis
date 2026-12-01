@@ -133,6 +133,7 @@ mod whatsapp_compose;
 mod owner_alerts;
 mod autopr_eval;
 mod autopr_health;
+mod autopr_host_role;
 mod autoship_commands;
 mod autoship_cache_recovery;
 mod autoship_discord_command;

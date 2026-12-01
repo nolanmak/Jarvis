@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,6 +48,12 @@ class WorkerRecoveryTests(unittest.TestCase):
                 fixture.worker.update(ActiveState='active',Result='success',MainPID='45')
                 if fixture.after_start:fixture.after_start()
         self.manager=Manager()
+        # #3037 — the host role is read from this isolated config home; absent is combined.
+        self.config=self.root/'config'
+        environment=patch.dict(os.environ,{'XDG_CONFIG_HOME':str(self.config)});environment.start();self.addCleanup(environment.stop)
+    def write_role(self,content):
+        path=self.config/'augmentagent/autopr-host-role';path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(content);return path
     def run_recovery(self):
         return recovery.recover(self.repository,self.state,self.proc,self.manager)
     def test_failed_worker_is_started_once_and_verified_without_restart_or_reset(self):
@@ -53,6 +61,24 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.starts,['start'])
         self.assertEqual(self.run_recovery()['state'],'not-eligible')
         self.assertEqual(self.starts,['start'])
+    def test_daemon_only_role_never_starts_worker(self):
+        self.write_role('daemon-only\n')
+        self.assertEqual(self.run_recovery(),{'state':'remote'})
+        self.assertEqual(self.starts,[])
+        script=subprocess.run([sys.executable,str(ROOT/'scripts/recover-autopr-worker.py'),'--repository',str(self.repository),
+            '--state',str(self.state)],capture_output=True,text=True,timeout=30)
+        self.assertEqual((script.returncode,json.loads(script.stdout)),(0,{'state':'remote'}),script.stderr)
+    def test_invalid_role_starts_nothing_and_worker_only_recovers_as_combined(self):
+        for content in ('','worker\n','combined'+' '*64):
+            with self.subTest(content=content):
+                self.write_role(content)
+                self.assertEqual(self.run_recovery(),{'state':'held','reason':'autopr-host-role-invalid'})
+                self.assertEqual(self.starts,[])
+        path=self.write_role('daemon-only\n');target=self.root/'linked-role';target.write_text('combined\n')
+        path.unlink();path.symlink_to(target)
+        self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
+        path.unlink();self.write_role('worker-only\n')
+        self.assertEqual(self.run_recovery()['state'],'recovered');self.assertEqual(self.starts,['start'])
     def test_pinned_worker_launcher_and_build_are_recovery_proof(self):
         # #2468 — the worker runs its pinned build through its own launcher.
         pinned=self.root/'pinned/bin/augmentagent';pinned.parent.mkdir(parents=True)
