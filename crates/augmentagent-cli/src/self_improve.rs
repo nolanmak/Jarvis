@@ -15650,7 +15650,7 @@ for tool, arguments in [
 
     #[tokio::test]
     async fn individual_hung_gate_is_stopped_without_deleting_candidate() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("hung-gate-").unwrap();
         std::fs::write(dir.path().join("candidate"), "keep work").unwrap();
         let result = run_sandboxed_bounded("/bin/sh", &["-c", "sleep 0.2; touch late-write"],
             dir.path(), &[("PATH".into(), "/usr/bin:/bin".into())], std::time::Duration::from_millis(20), &test_resource_audit(dir.path())).await;

@@ -79,10 +79,7 @@ async fn live_native_source_less_adoption_repairs_reviews_and_merges() -> Result
             "probe requires explicit delegated resource policy"
         );
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::Builder::new()
-            .prefix("autoship-source-less-acceptance-")
-            .tempdir_in("/tmp")?
-            .keep();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-source-less-acceptance-")?.keep();
         let gh = root.join("github-fixture.py");
         augmentagent_test_support::write_executable(&gh, GH_FIXTURE)?;
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700))?;

@@ -1506,7 +1506,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
             for response_mode in ["known","lost"] {
-            let root=tempfile::Builder::new().prefix("autoship-publication-fixture-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publication-fixture-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PENDING_PUBLICATION_FIXTURE']);a=sys.argv[1:]
@@ -1617,7 +1617,7 @@ else:sys.exit(2)
         const CHILD:&str="AUTOSHIP_PUBLISH_RETRY_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root=tempfile::Builder::new().prefix("autoship-publish-retry-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publish-retry-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,subprocess,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PUBLISH_RETRY_FIXTURE']);a=sys.argv[1:]
