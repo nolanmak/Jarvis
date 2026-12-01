@@ -79,10 +79,7 @@ async fn live_native_source_less_adoption_repairs_reviews_and_merges() -> Result
             "probe requires explicit delegated resource policy"
         );
         use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::Builder::new()
-            .prefix("autoship-source-less-acceptance-")
-            .tempdir_in("/tmp")?
-            .keep();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-source-less-acceptance-")?.keep();
         let gh = root.join("github-fixture.py");
         augmentagent_test_support::write_executable(&gh, GH_FIXTURE)?;
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700))?;
@@ -127,7 +124,7 @@ async fn run_pipeline() -> Result<()> {
     const CHILD: &str = "AUTOSHIP_ADOPTION_ACCEPTANCE_CHILD";
     let root = PathBuf::from(std::env::var_os(CHILD).context("fixture root")?).canonicalize()?;
     anyhow::ensure!(
-        root.starts_with("/tmp") && workflow::path().starts_with(&root),
+        root.starts_with(Path::new("/tmp").canonicalize()?) && workflow::path().starts_with(&root),
         "fixture state is not isolated"
     );
     let repo = root.join("repository");
@@ -365,7 +362,7 @@ fn verify_merge_attribution(store:&crate::autoship_workflow::WorkflowStore,id:&s
 #[ignore = "verify final assertions against an explicit retained disposable native adoption run; no model calls"]
 async fn verify_retained_adoption_completion() -> Result<()> {
     let root=PathBuf::from(std::env::var_os("AUTOSHIP_ADOPTION_COMPLETION_ROOT").context("retained fixture root required")?).canonicalize()?;
-    anyhow::ensure!(root.starts_with("/tmp") && root.file_name().unwrap().to_string_lossy().starts_with("autoship-source-less-acceptance-"),"not a retained adoption fixture");
+    anyhow::ensure!(root.starts_with(Path::new("/tmp").canonicalize()?) && root.file_name().unwrap().to_string_lossy().starts_with("autoship-source-less-acceptance-"),"not a retained adoption fixture");
     let script=root.join("github-fixture.py");
     anyhow::ensure!(std::fs::read_to_string(&script)?==GH_FIXTURE,"retained GitHub boundary differs from current fixture");
     let config:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
