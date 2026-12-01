@@ -374,6 +374,10 @@ impl ComputeService {
                 include_bytes!("../../../../../scripts/codex-build-vm.py").as_slice(),
             ),
             (
+                "sandbox_backend.py",
+                include_bytes!("../../../../../scripts/sandbox_backend.py").as_slice(),
+            ),
+            (
                 "build-dependency-proxy.py",
                 include_bytes!("../../../../../scripts/build-dependency-proxy.py").as_slice(),
             ),
