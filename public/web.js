@@ -257,6 +257,8 @@
     return Math.floor(s / 60) + "m " + (s % 60 < 10 ? "0" : "") + (s % 60) + "s";
   }
   function stepMs(st, now) { return (st.endAt || now) - st.at; }
+  // Tool calls are often sub-second: tenths under 10 s ("0.4s"), else as fmtDur.
+  function fmtStep(ms) { return ms < 10000 ? (Math.max(0, ms) / 1000).toFixed(1) + "s" : fmtDur(ms); }
   function el(tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) n.className = cls;
@@ -285,7 +287,7 @@
     li.querySelector(".j-step-icon").textContent =
       st.kind === "thought" ? "…" : st.kind === "note" ? "“" : GLYPHS[st.group] || GLYPHS.tool;
     li.querySelector(".j-step-title").textContent = st.kind === "note" ? "" : st.title;
-    li.querySelector(".j-step-time").textContent = st.kind === "tool" ? fmtDur(stepMs(st, now)) : "";
+    li.querySelector(".j-step-time").textContent = st.kind === "tool" ? fmtStep(stepMs(st, now)) : "";
     var detail = li.querySelector(".j-step-detail");
     detail.textContent = st.detail || "";
     detail.hidden = !st.detail;
@@ -400,7 +402,7 @@
       c.textContent = fmtDur(now - Number(c.dataset.since));
     });
     document.querySelectorAll(".j-live .j-step.is-running").forEach(function (li) {
-      li.querySelector(".j-step-time").textContent = fmtDur(now - Number(li.dataset.at));
+      li.querySelector(".j-step-time").textContent = fmtStep(now - Number(li.dataset.at));
     });
   }
   tickClocks();
