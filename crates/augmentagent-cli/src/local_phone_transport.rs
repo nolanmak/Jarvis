@@ -231,7 +231,7 @@ mod tests {
     }
     fn directory() -> tempfile::TempDir {
         // Unix socket paths must fit even when managed build TMPDIR is long.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("phone-transport-").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }

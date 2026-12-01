@@ -334,8 +334,8 @@ else: sys.exit(2)
     async fn owner_readoption_records_authority_and_preserves_protected_holds() {
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new().prefix("readoption-").tempdir_in("/tmp").unwrap();
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("readoption-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(&gh, GH).unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -432,8 +432,8 @@ else: sys.exit(2)
         const DISCORD_CHILD: &str = "AUTOSHIP_DISCORD_READOPT_CHILD";
         if std::env::var_os(DISCORD_CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new().prefix("discord-readopt-").tempdir_in("/tmp").unwrap();
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("discord-readopt-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(&gh, GH).unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
