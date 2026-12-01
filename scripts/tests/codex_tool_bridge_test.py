@@ -3528,6 +3528,72 @@ class AbandonedCleanupProcTests(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'build VM is Linux-only; refused off Linux (#2753)')
+class BuildCacheDirectoryTests(unittest.TestCase):
+    """gVisor (spec D10): a per-session cache directory with the same budgets as the image."""
+
+    def setUp(self):
+        import os
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name)) / 'scratch'; self.root.mkdir(mode=0o700)
+
+    def session(self):
+        import os
+        from unittest.mock import patch
+        scratch = bridge.BuildScratch(str(self.root))
+        scratch.directory_mode = True
+        scratch.cache_bytes = 1024**2
+        scratch.statvfs = lambda target: os.statvfs_result((4096, 4096, 0, 0, 500 * 1024**3 // 4096, 0, 0, 0, 0, 255))
+        with patch.object(bridge.subprocess, 'run', side_effect=AssertionError('mke2fs ran for a directory cache')):
+            scratch.open()
+        self.addCleanup(scratch.close)
+        self.assertTrue(scratch.cache.is_dir() and not (scratch.session / scratch.IMAGE_NAME).exists())
+        return scratch
+
+    def assertOverBudget(self, scratch):
+        with self.assertRaises(bridge.Readiness) as raised:
+            scratch.check_cache_budget()
+        self.assertEqual(raised.exception.category, 'build_cache_full')
+
+    def test_walk_bounds_count_as_over_budget(self):
+        import os
+        scratch = self.session()
+        outside = self.root.parent / 'outside.bin'; outside.write_bytes(b'x' * (4 * 1024**2))
+        (scratch.cache / 'link').symlink_to(outside)
+        (scratch.cache / 'target').mkdir(); (scratch.cache / 'target/small').write_bytes(b'x' * 4096)
+        scratch.check_cache_budget()  # a symlink to a big file is not followed
+        scratch.WALK_ENTRIES = 2
+        self.assertOverBudget(scratch)  # the entry bound alone
+        scratch.WALK_ENTRIES = bridge.BuildScratch.WALK_ENTRIES
+        scratch.WALK_SECONDS = -1
+        self.assertOverBudget(scratch)  # the time bound alone
+        scratch.WALK_SECONDS = bridge.BuildScratch.WALK_SECONDS
+        (scratch.cache / 'target/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertOverBudget(scratch)  # real bytes over the cap
+
+    def test_over_budget_resets_only_own_session(self):
+        import os, stat as stat_module
+        mine, other = self.session(), self.session()
+        (other.cache / 'kept').write_bytes(b'x' * 4096); (other.cache / 'kept').chmod(0o640)
+        (mine.cache / 'small').write_bytes(b'x' * 4096); (mine.cache / 'small').chmod(0o640)
+        self.assertFalse(mine.reset_cache_if_over_budget())
+        self.assertEqual(stat_module.S_IMODE((mine.cache / 'small').stat().st_mode), 0o640, 'the cache was chmodded')
+        (mine.cache / 'deep').mkdir(); (mine.cache / 'deep/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertTrue(mine.reset_cache_if_over_budget())
+        self.assertEqual(list(mine.cache.iterdir()), [])
+        self.assertEqual(stat_module.S_IMODE(mine.cache.stat().st_mode), 0o700)
+        self.assertEqual((other.cache / 'kept').read_bytes(), b'x' * 4096)
+        self.assertEqual(stat_module.S_IMODE((other.cache / 'kept').stat().st_mode), 0o640)
+        # Admission counts each directory cache's last walked usage and its room to grow.
+        mine.budget_bytes = mine.cache_bytes * 2
+        third = bridge.BuildScratch(str(self.root)); third.directory_mode = True
+        third.cache_bytes, third.budget_bytes, third.statvfs = mine.cache_bytes, mine.cache_bytes * 2, mine.statvfs
+        other.check_cache_budget()
+        with self.assertRaises(bridge.Readiness) as raised:
+            third.open()
+        self.assertEqual(raised.exception.category, 'build_scratch_space')
+
+
 class BuildScratchTests(unittest.TestCase):
     """#1036: VM build scratch lives under the configured root, never /tmp."""
 
