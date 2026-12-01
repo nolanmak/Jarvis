@@ -7,6 +7,15 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export REPO_ROOT
+# #3037 — the host role decides whether this host runs the worker at all.
+# Absent means combined (today's behaviour); an invalid file changes nothing.
+# shellcheck source=lib/autopr-host-role.sh
+. "$REPO_ROOT/scripts/lib/autopr-host-role.sh"
+if ! AUTOPR_HOST_ROLE="$(autopr_host_role)"; then
+  echo "autopr-host-role-invalid: $(autopr_host_role_file) must hold combined, daemon-only or worker-only; no unit changed" >&2
+  exit 1
+fi
+export AUTOPR_HOST_ROLE
 
 # macOS mirror of scripts/systemd/augmentagent-autopr.service: same command,
 # working directory, environment (the daemon job's, plus the repo .env the
@@ -80,14 +89,18 @@ PY
 
 case "$(uname -s)" in
   Linux) ;;
-  Darwin) ensure_macos; exit ;;
+  Darwin)
+    if [ "$AUTOPR_HOST_ROLE" = daemon-only ]; then
+      echo "auto-ship worker hosted remotely (daemon-only)"; exit 0
+    fi
+    ensure_macos; exit ;;
   *) exit 0 ;;
 esac
 # #2468 — once a pinned build is installed, the worker runs it through
 # scripts/run-autoship-pinned.sh and watches the pinned stamp instead of
 # built-commit, so main deploys do not reload it. Unpinned: run-rs.sh.
 AUTOSHIP_PINNED_BINARY=""; AUTOSHIP_PINNED_STAMP=""
-if [ -f "$REPO_ROOT/scripts/lib/autoship-pin.sh" ]; then
+if [ "$AUTOPR_HOST_ROLE" != daemon-only ] && [ -f "$REPO_ROOT/scripts/lib/autoship-pin.sh" ]; then
   # shellcheck source=lib/autoship-pin.sh
   . "$REPO_ROOT/scripts/lib/autoship-pin.sh"
   if autoship_pin_enabled && autoship_pin_ready; then
@@ -101,6 +114,10 @@ repo=pathlib.Path(os.environ['REPO_ROOT'])
 home=pathlib.Path.home()
 unit_dir=pathlib.Path(os.environ.get('XDG_CONFIG_HOME',str(home/'.config')))/'systemd/user'
 log_dir=pathlib.Path(os.environ.get('XDG_STATE_HOME',str(home/'.local/state')))/'augmentagent'
+# #3037 — daemon-only: the worker runs on another host. Keep the daemon's
+# drop-in environment and slice, drop its Wants= on the worker, and disable
+# (never write or enable) the local worker unit.
+remote=os.environ['AUTOPR_HOST_ROLE']=='daemon-only'
 def show(key):
  r=subprocess.run(['systemctl','--user','show','augmentagent.service','-p',key,'--value'],capture_output=True,text=True)
  return r.stdout.strip() if r.returncode==0 else ''
@@ -229,7 +246,7 @@ values={'REPO_ROOT':escaped(str(repo)), 'WORKING_DIR':str(repo).replace('%','%%'
  'NOFILE':setting('LimitNOFILE','AUGMENTAGENT_UNIT_NOFILE','4096')}
 template=(repo/'scripts/systemd/augmentagent-autopr.service').read_text()
 template=re.sub(r'@([A-Z_]+)@',lambda match:values[match.group(1)],template)
-write(unit_dir/'augmentagent-autopr.service',template)
+if not remote:write(unit_dir/'augmentagent-autopr.service',template)
 write(unit_dir/'augmentagent-runtime.slice',f'''# Managed by ensure-autopr-worker.sh
 [Unit]
 Description=AugmentAgent daemon and auto-ship shared resource budget
@@ -243,10 +260,9 @@ TasksMax={tasks}
 for name in ('augmentagent-liveness.service','augmentagent-liveness.timer'):
  unit=(repo/'scripts/systemd'/name).read_text().replace('@REPO_ROOT@',escaped(str(repo)))
  write(unit_dir/name,'# Managed by ensure-autopr-worker.sh\n'+unit)
+wants='' if remote else '[Unit]\nWants=augmentagent-autopr.service\n'
 write(unit_dir/'augmentagent.service.d/autoship-worker.conf',f'''# Managed by ensure-autopr-worker.sh
-[Unit]
-Wants=augmentagent-autopr.service
-[Service]
+{wants}[Service]
 {shared_environment}
 Slice=augmentagent-runtime.slice
 ''')
@@ -261,7 +277,10 @@ try:
  for path,data in plan.items():
   replace(path,data);written.append(path)
  subprocess.run(['systemctl','--user','daemon-reload'],check=True)
- subprocess.run(['systemctl','--user','enable','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
+ if not remote:
+  subprocess.run(['systemctl','--user','enable','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
+ elif (unit_dir/'augmentagent-autopr.service').exists():
+  subprocess.run(['systemctl','--user','disable','--now','augmentagent-autopr.service'],check=True,stdout=subprocess.DEVNULL)
  subprocess.run(['systemctl','--user','enable','augmentagent-liveness.timer'],check=True,stdout=subprocess.DEVNULL)
 except BaseException:
  for path in reversed(written):
@@ -271,4 +290,5 @@ except BaseException:
   else:replace(path,*old)
  subprocess.run(['systemctl','--user','daemon-reload'],check=False)
  raise
+if remote:print('auto-ship worker hosted remotely (daemon-only)')
 PY
