@@ -19,6 +19,7 @@ pub mod auth;
 pub mod backfill_pace;
 pub mod channel;
 pub mod connections;
+pub mod conversation;
 pub mod feed;
 pub mod friend_feed;
 pub mod inbound;
@@ -37,6 +38,7 @@ pub use channel::{
     DispatchOutcome, LinkedInChannel, LinkedInChannelConfig, LinkedInFeedEngagement,
     LinkedInWorkHandler, PollOutcome, DEFAULT_POLL_SECS,
 };
+pub use conversation::LinkedInConversationSource;
 pub use connections::{
     connection_patch, connection_slug, parse_connections, Connection, ConnectionDiff,
     ConnectionSyncer, ConnectionsApi, SyncMode, SyncReport, VoyagerConnectionsClient,
