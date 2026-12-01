@@ -31,6 +31,7 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod conversation_sources;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
@@ -4270,7 +4271,9 @@ async fn main() -> Result<()> {
                         as Arc<dyn QueryHandler>
                 }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
                     "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
-                    as Arc<dyn ApprovalActionHandler>), shutdown.clone()) {
+                    as Arc<dyn ApprovalActionHandler>),
+                    conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+                    shutdown.clone()) {
                     tasks.push(worker);
                 }
             }

@@ -6,6 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use augmentagent_approval_discord::{timeparse, ApprovalActionHandler, ApprovalActionOutcome};
+use augmentagent_channel_core::conversation_view::{
+    ConversationSources, ConversationViewer, ViewError,
+};
 use augmentagent_store::web_chat::{WebChatError, WebThread};
 use augmentagent_store::Store;
 use chrono::{DateTime, TimeZone};
@@ -22,6 +25,8 @@ pub struct WebSurface {
     /// `SyncingActionHandler::new("web", …)` around serve's approver; `None`
     /// when serve has no approver (approvals then answer `internal`).
     actions: Option<Arc<dyn ApprovalActionHandler>>,
+    /// #3106 — the conversation an approval card answers.
+    conversations: Arc<ConversationViewer>,
 }
 
 #[derive(Deserialize)]
@@ -56,6 +61,13 @@ enum Op {
         answers: Option<Vec<String>>,
         when: Option<String>,
     },
+    /// #3106 — read-only: the full conversation behind a pending card.
+    #[serde(rename = "conversation.read")]
+    ConversationRead {
+        action_id: String,
+        before: Option<i64>,
+        limit: Option<usize>,
+    },
 }
 
 /// The thread object the dashboard client expects (`WebThread` in
@@ -88,10 +100,21 @@ impl WebSurface {
         runner: Arc<WebTurnRunner>,
         actions: Option<Arc<dyn ApprovalActionHandler>>,
     ) -> Self {
+        Self::with_sources(store, runner, actions, ConversationSources::default())
+    }
+
+    pub fn with_sources(
+        store: Arc<Store>,
+        runner: Arc<WebTurnRunner>,
+        actions: Option<Arc<dyn ApprovalActionHandler>>,
+        sources: ConversationSources,
+    ) -> Self {
+        let conversations = Arc::new(ConversationViewer::new(Arc::clone(&store), sources));
         Self {
             store,
             runner,
             actions,
+            conversations,
         }
     }
 
@@ -120,7 +143,9 @@ impl WebSurface {
                 let status = self.runner.cancel(&turn_id)?;
                 json!({"turn_id": turn_id, "status": status.as_str()})
             }
-            Op::ActionResolve { .. } => unreachable!("action.resolve is dispatched async"),
+            Op::ActionResolve { .. } | Op::ConversationRead { .. } => {
+                unreachable!("dispatched async")
+            }
         })
     }
 }
@@ -133,6 +158,14 @@ impl WebOps for WebSurface {
         }
         let op: Op = serde_json::from_value(args)
             .map_err(|_| OpError::new("bad_request", "unknown op or invalid arguments"))?;
+        if let Op::ConversationRead {
+            action_id,
+            before,
+            limit,
+        } = op
+        {
+            return read_conversation(&self.conversations, &action_id, before, limit).await;
+        }
         if let Op::ActionResolve {
             action_id,
             verb,
@@ -164,6 +197,32 @@ impl WebOps for WebSurface {
             .await;
         }
         self.run(op).map_err(refusal)
+    }
+}
+
+/// `conversation.read` (#3106): one page of the conversation an approval
+/// answers, oldest first. A live channel failure is `partial`, not an error.
+pub async fn read_conversation(
+    viewer: &ConversationViewer,
+    action_id: &str,
+    before: Option<i64>,
+    limit: Option<usize>,
+) -> Result<Value, OpError> {
+    if action_id.is_empty() {
+        return Err(OpError::new("bad_request", "action_id is required"));
+    }
+    match viewer.read(action_id, before, limit).await {
+        Ok(view) => serde_json::to_value(view)
+            .map(|conversation| json!({ "conversation": conversation }))
+            .map_err(|_| OpError::new("internal", "Jarvis could not read the conversation")),
+        Err(ViewError::NotFound) => Err(OpError::new("action_not_found", "no such action")),
+        Err(ViewError::Store(error)) => {
+            tracing::error!(%error, "conversation view store error");
+            Err(OpError::new(
+                "internal",
+                "Jarvis could not read the conversation",
+            ))
+        }
     }
 }
 
@@ -281,7 +340,8 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
         O::Skipped => plain("skipped", "Skipped.".into()),
         O::Revised { .. } => plain(
             "revised",
-            "Draft revised: the card shows the new version, still waiting for your approval.".into(),
+            "Draft revised: the card shows the new version, still waiting for your approval."
+                .into(),
         ),
         O::Scheduled { local, .. } => Ok(json!({
             "kind": "scheduled",
@@ -314,6 +374,7 @@ pub fn start(
     store: Arc<Store>,
     query: impl FnOnce(PathBuf) -> Arc<dyn augmentagent_approval_discord::QueryHandler>,
     actions: Option<Arc<dyn ApprovalActionHandler>>,
+    sources: ConversationSources,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
     let Some(value) = std::env::var_os("AUGMENTAGENT_WEB_SOCKET") else {
@@ -352,7 +413,7 @@ pub fn start(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let handler = query(wiki.clone());
     let runner = WebTurnRunner::new(Arc::clone(&store), handler, cwd.display().to_string());
-    let surface = Arc::new(WebSurface::new(store, runner, actions));
+    let surface = Arc::new(WebSurface::with_sources(store, runner, actions, sources));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
     Some(tokio::spawn(async move {
         if let Err(error) = listener.serve(surface, stop.clone()).await {
@@ -475,6 +536,29 @@ mod tests {
         assert_eq!(code(call(&surface, big).await), "text_too_large");
         let gone = json!({"v":1,"op":"turn.cancel","turn_id":"nope"});
         assert_eq!(code(call(&surface, gone).await), "turn_not_found");
+        let no_action = json!({"v":1,"op":"conversation.read","action_id":"nope"});
+        assert_eq!(code(call(&surface, no_action).await), "action_not_found");
+        let blank = json!({"v":1,"op":"conversation.read","action_id":""});
+        assert_eq!(code(call(&surface, blank).await), "bad_request");
+        let action = store
+            .log_action(
+                "m1",
+                Some("T"),
+                "peer",
+                "subj",
+                Some("hi"),
+                Some("hello"),
+                augmentagent_store::ActionStatus::Pending,
+            )
+            .unwrap();
+        let read = call(
+            &surface,
+            json!({"v":1,"op":"conversation.read","action_id":action,"limit":10}),
+        )
+        .await;
+        assert_eq!(read["ok"], true, "{read}");
+        assert_eq!(read["conversation"]["action_id"], action.as_str());
+        assert_eq!(read["conversation"]["draft_body"], "hello");
         let extra = json!({"v":1,"op":"thread.create","colour":"red"});
         assert_eq!(code(call(&surface, extra).await), "bad_request");
         let archived = json!({"v":1,"op":"thread.set","thread_id":id,"archived":true});
