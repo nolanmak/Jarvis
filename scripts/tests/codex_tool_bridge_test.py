@@ -693,14 +693,14 @@ else:
         self.assertIn('1 passed',outcome['stdout'])
         self.assertFalse((self.root/'target').exists())
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public crate GET probe')
+                         'requires a private sandbox runtime and explicit public crate GET probe')
     def test_vm_builds_uncached_public_crate_and_reuses_it_offline(self):
         import os
         private = Path(self.temp.name)
         registry = private / 'empty-registry'; registry.mkdir()
-        config = json.loads(Path(os.environ['JARVIS_TEST_VM_CONFIG']).read_text())
+        config = json.loads(Path(os.environ['JARVIS_TEST_SANDBOX_CONFIG']).read_text())
         config['registry'] = str(registry)
         config_file = private / 'runtime.json'; config_file.write_text(json.dumps(config)); config_file.chmod(0o600)
         (self.root / 'src').mkdir()
@@ -721,9 +721,9 @@ else:
         self.assertFalse((self.root / 'target').exists())
         self.assertFalse((self.root / '.cargo-home').exists(), 'private caches must not be reconciled into source')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public package GET probe')
+                         'requires a private sandbox runtime and explicit public package GET probe')
     def test_vm_installs_uncached_public_npm_package_without_general_network(self):
         import os
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-registry-probe',
@@ -746,7 +746,7 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
  .then(()=>console.log('SYNTHETIC_PUBLIC_PACKAGE_OK_NETWORK_BLOCKED')).catch(error=>{console.error(error);process.exitCode=1;});""")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(policy.close)
         installed = policy.run_command('npm install is-number@7.0.0 --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
@@ -759,13 +759,13 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
         self.assertFalse((self.root / 'node_modules').exists())
         fresh = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(fresh.close)
         restored = fresh.run_command('npm ci --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(restored['exit_code'], 0, restored)
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_ci_installs_local_locked_dependency_and_next_build_uses_it(self):
         import io
         import os
@@ -799,7 +799,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         (old / 'index.js').write_text("module.exports='SYNTHETIC_OLD';")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Edit', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         installed = policy.run_command('npm ci --offline --no-audit --no-fund', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
         built = policy.run_command('npm test --offline', timeout=60)
@@ -818,14 +818,14 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse(owned_cache.exists(), 'closing the bridge must remove its private dependency copy')
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_install_rejects_concurrent_manifest_edit_before_sync(self):
         import os
         from unittest.mock import patch
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-race', 'version': '1.0.0'}))
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         original_copy = bridge.BuildSnapshot.__init__
         def concurrent_owner_edit(snapshot, *args, **kwargs):
             original_copy(snapshot, *args, **kwargs)
@@ -837,7 +837,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse((self.root / 'package-lock.json').exists(), 'stale lock must not reach the checkout before rejection')
         self.assertIsNone(policy._node_install_cache)
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires a private VM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private VM runtime')
     def test_vm_build_dispatch_supports_loopback_dependencies_and_guarded_reconciliation(self):
         import os
         (self.root / 'node_modules/fixture').mkdir(parents=True)
@@ -856,7 +856,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
         config = {'cwd': str(self.root), 'read_roots': [str(self.root)], 'write_roots': [str(self.root)],
             'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
             'environment': {'PATH': '/nonexistent-synthetic-host-bin'},
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
         outcome = bridge.Policy(config).run_command(f'npm --prefix={self.root} test --offline', timeout=30)
         self.assertEqual(outcome['exit_code'], 0, outcome)
         self.assertIn('SYNTHETIC_DEPENDENCY', outcome['stdout'])
@@ -872,7 +872,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
             bridge.Policy(config).run_command('npm test --offline', timeout=30)
         self.assertEqual(self.policy.read('source.txt'), 'before')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_workspace_dependencies_are_available_and_readonly(self):
         import os
         package=self.root/'packages/worker space'
@@ -890,7 +890,7 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
 """)
         policy=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
             'write_roots':[str(self.root)],'allowed_tools':['Read','Write','Bash(npm *)'],
-            'build_vm_config':os.environ['JARVIS_TEST_VM_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config':os.environ['JARVIS_TEST_SANDBOX_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         outcome=policy.run_command("npm --prefix 'packages/worker space' test --offline",timeout=30)
         self.assertEqual(outcome['exit_code'],0,outcome)
         self.assertIn('SYNTHETIC_NESTED_DEPENDENCY',outcome['stdout'])
@@ -931,11 +931,11 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
         with self.assertRaisesRegex(bridge.Denied,'dependency'):
             policy.node_dependency_roots()
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_build_in_fresh_worktree_uses_readonly_checkout_dependencies(self):
         import os
         main,linked,policy=self.linked_dependency_fixture()
-        policy.build_vm_config=os.environ['JARVIS_TEST_VM_CONFIG'];policy.build_runner='vm'
+        policy.build_vm_config=os.environ['JARVIS_TEST_SANDBOX_CONFIG'];policy.build_runner='vm'
         policy._scratch=bridge.BuildScratch(os.environ.get('JARVIS_TEST_BUILD_SCRATCH'))
         (linked/'job.js').write_text("""const fs=require('node:fs');
 if(require('fixture')!=='SYNTHETIC_DEPENDENCY') throw new Error('missing dependency');
@@ -4207,9 +4207,9 @@ class BuildScratchTests(unittest.TestCase):
             'name': 'Bash', 'arguments': {'command': 'cargo build'}}})
         self.assertNotIn('[runner=', response['content'][0]['text'])
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG')
                          and __import__('os').environ.get('JARVIS_TEST_BUILD_SCRATCH'),
-                         'requires a provisioned private KVM runtime and a scratch root')
+                         'requires a provisioned private sandbox runtime and a scratch root')
     def test_real_vm_second_cargo_build_in_a_session_is_incremental(self):
         import os, time
         # A cached registry dependency makes a cold build visibly longer.
@@ -4221,7 +4221,7 @@ class BuildScratchTests(unittest.TestCase):
                                               '#[test] fn adds() { assert_eq!(add(&Pair { a: 2, b: 2 }), 4); }\n')
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(cargo *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'],
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'],
             'build_scratch_dir': os.environ['JARVIS_TEST_BUILD_SCRATCH'], 'build_timeout_secs': 600})
         self.addCleanup(policy.close)
         timings, outcomes = [], []

@@ -208,7 +208,8 @@ class ConformanceGateTests(unittest.TestCase):
         cases = [name for cls in (SandboxCoreTests, SandboxCargoTests) for name in unittest.TestLoader().getTestCaseNames(cls)]
         self.assertGreaterEqual(len(cases), 11)
         self.assertIn(f'OK (skipped={len(cases)})', result.stderr)
-        self.assertNotIn('JARVIS_TEST_VM_CONFIG', (HERE / 'codex_build_vm_test.py').read_text())
+        for name in ('codex_build_vm_test.py', 'codex_tool_bridge_test.py'):
+            self.assertNotIn('JARVIS_TEST_VM_CONFIG', (HERE / name).read_text(), name)
 
     def test_cargo_cases_skip_without_toolchain(self):
         runtime = vm.Runtime(); runtime.config = {'version': 2, 'memory_mb': 1024}
