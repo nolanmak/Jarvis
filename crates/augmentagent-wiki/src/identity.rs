@@ -129,6 +129,9 @@ impl Identities {
 /// field optional so legacy pages (no `identities:` block) deserialize cleanly.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct FrontMatter {
+    kind: Option<String>,
+    status: Option<String>,
+    redirect: Option<String>,
     #[serde(default)]
     identities: Identities,
     /// User-set engagement opt-in (#13). When `true` *and* the page carries
@@ -188,7 +191,10 @@ impl IdentityIndex {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            if !entry.file_type()?.is_file()
+                || path.extension().and_then(|s| s.to_str()) != Some("md")
+                || matches!(path.file_name().and_then(|s| s.to_str()), Some("index.md" | "log.md"))
+            {
                 continue;
             }
             let slug = match path.file_stem().and_then(|s| s.to_str()) {
@@ -197,13 +203,16 @@ impl IdentityIndex {
             };
 
             match parse_front_matter(&path) {
-                Ok(fm) => {
+                Ok(fm) if fm.redirect.is_none()
+                    && !matches!(fm.status.as_deref(), Some("draft" | "deprecated"))
+                    && matches!(fm.kind.as_deref(), None | Some("person")) => {
                     let household = fm.household.iter().map(|s| page_slug(s)).collect();
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
                         aliases: fm.aliases, household,
                     })
                 }
+                Ok(_) => {}
                 Err(e) => warn!(path = %path.display(), error = %e, "skipping page with bad front-matter"),
             }
         }

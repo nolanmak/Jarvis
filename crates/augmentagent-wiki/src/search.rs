@@ -1,5 +1,6 @@
 //! Bounded literal discovery of context pages. Hits locate pages; callers must
 //! read the source before treating its contents as evidence.
+use crate::migrate::split_frontmatter;
 use serde::Serialize;
 use std::{io::Read, path::Path};
 
@@ -18,7 +19,9 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
             "Wiki search requires a topic",
         ));
     }
-    let mut pending: Vec<_> = ["about", "people", "projects", "threads"]
+    let normalized_query = terms.join(" ");
+    let matches = |value: &str| terms.iter().all(|term| value.contains(term));
+    let mut pending: Vec<_> = ["threads", "projects", "about", "orgs", "people"]
         .iter()
         .map(|p| root.join(p))
         .collect();
@@ -26,17 +29,19 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
         paths: Vec::new(),
         incomplete: false,
     };
+    let mut hits = Vec::new();
     let mut entries = 0;
     let mut bytes = 0;
     while let Some(path) = pending.pop() {
         entries += 1;
-        if entries > 5_000 || bytes >= 8_000_000 || result.paths.len() >= 20 {
+        if entries > 5_000 || bytes >= 8_000_000 {
             result.incomplete = true;
             break;
         }
         // Do not follow symlinks, including directories escaping the wiki.
         let metadata = match path.symlink_metadata() {
             Ok(m) => m,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 result.incomplete = true;
                 continue;
@@ -60,7 +65,13 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                 }
                 Err(_) => result.incomplete = true,
             }
-        } else if metadata.is_file() && path.extension().is_some_and(|x| x == "md") {
+        } else if metadata.is_file()
+            && path.extension().is_some_and(|x| x == "md")
+            && !matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("index.md" | "log.md")
+            )
+        {
             let mut raw = Vec::new();
             match std::fs::File::open(&path).and_then(|f| f.take(128_001).read_to_end(&mut raw)) {
                 Ok(_) => {
@@ -75,15 +86,59 @@ pub fn search(root: &Path, query: &str) -> std::io::Result<SearchResult> {
                         .to_string_lossy()
                         .into_owned();
                     let text = String::from_utf8_lossy(&raw);
-                    let haystack = format!("{relative}\n{text}").to_lowercase();
-                    if terms.iter().all(|term| haystack.contains(term)) {
-                        result.paths.push(relative);
+                    let body = text.to_lowercase();
+                    let relative_lower = relative.to_lowercase();
+                    if !terms
+                        .iter()
+                        .all(|term| body.contains(term) || relative_lower.contains(term))
+                    {
+                        continue;
                     }
+                    let frontmatter = split_frontmatter(&text).and_then(|(header, _)| {
+                        serde_yaml_ng::from_str::<serde_yaml_ng::Value>(header).ok()
+                    });
+                    let field = |key: &str| frontmatter.as_ref().and_then(|data| data.get(key));
+                    if matches!(
+                        field("status").and_then(|value| value.as_str()),
+                        Some("draft" | "deprecated")
+                    ) || field("redirect").is_some()
+                    {
+                        continue;
+                    }
+                    let names = ["title", "aliases", "identities"]
+                        .iter()
+                        .filter_map(|key| field(key))
+                        .filter_map(|value| serde_yaml_ng::to_string(value).ok())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    let slug = path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .replace(['-', '_'], " ");
+                    let title = body
+                        .lines()
+                        .find_map(|line| line.strip_prefix("# "))
+                        .unwrap_or("");
+                    let identity = format!("{slug} {title} {names}");
+                    let rank = if slug == normalized_query || title == normalized_query {
+                        0
+                    } else if matches(&identity) {
+                        1
+                    } else {
+                        2
+                    };
+                    hits.push((rank, relative));
                 }
                 Err(_) => result.incomplete = true,
             }
         }
     }
+    hits.sort_unstable();
+    result.incomplete |= hits.len() > 20;
+    result.paths = hits.into_iter().take(20).map(|(_, path)| path).collect();
     Ok(result)
 }
 
@@ -115,6 +170,31 @@ mod tests {
     }
 
     #[test]
+    fn ranks_canonical_names_above_mentions_and_skips_redirects_and_indexes() {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["orgs", "people", "threads"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        for (page, content) in [
+            (
+                "orgs/example-labs.md",
+                "---\ntype: Organization\naliases: [Example Labs]\n---\n",
+            ),
+            ("orgs/index.md", "# Example Labs\n"),
+            (
+                "people/example-labs.md",
+                "---\nstatus: deprecated\nsuperseded_by: /orgs/example-labs.md\n---\n",
+            ),
+            ("threads/brief.md", "We discussed Example Labs."),
+        ] {
+            std::fs::write(root.path().join(page), content).unwrap();
+        }
+        let result = search(root.path(), "Example Labs").unwrap();
+        assert_eq!(result.paths, ["orgs/example-labs.md", "threads/brief.md"]);
+        assert!(!result.incomplete);
+    }
+
+    #[test]
     fn crm_tags_are_searchable() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("people")).unwrap();
@@ -123,7 +203,13 @@ mod tests {
             "---\ntags: [friend, romantic]\ntag_evidence:\n  romantic: [\"m-77\"]\n---\n# Sam\n",
         )
         .unwrap();
-        assert_eq!(search(root.path(), "romantic").unwrap().paths, ["people/sam.md"]);
-        assert_eq!(search(root.path(), "friend").unwrap().paths, ["people/sam.md"]);
+        assert_eq!(
+            search(root.path(), "romantic").unwrap().paths,
+            ["people/sam.md"]
+        );
+        assert_eq!(
+            search(root.path(), "friend").unwrap().paths,
+            ["people/sam.md"]
+        );
     }
 }

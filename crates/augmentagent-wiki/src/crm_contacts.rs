@@ -362,6 +362,9 @@ pub fn load_contacts(people_dir: &Path) -> Vec<Contact> {
 /// Parse one page. `None` for redirects, deprecated and non-person pages.
 pub fn parse_contact(path: &Path, src: &str) -> Option<Contact> {
     let slug = path.file_stem()?.to_string_lossy().into_owned();
+    if matches!(slug.as_str(), "index" | "log") {
+        return None;
+    }
     let (fm, body) = match split_frontmatter(src) {
         Some(s) => (
             serde_yaml_ng::from_str::<Yaml>(&src[s.yaml_start..s.yaml_end]).unwrap_or(Yaml::Null),
@@ -370,7 +373,7 @@ pub fn parse_contact(path: &Path, src: &str) -> Option<Contact> {
         None => (Yaml::Null, src),
     };
     let get = |k: &str| fm.get(k);
-    if get("redirect").is_some() || get("status").and_then(scalar).as_deref() == Some("deprecated")
+    if get("redirect").is_some() || matches!(get("status").and_then(scalar).as_deref(), Some("draft" | "deprecated"))
     {
         return None;
     }
