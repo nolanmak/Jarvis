@@ -73,12 +73,8 @@ fn builds_typed_edges_and_ghosts() {
         (ada.kind, ada.freshness, ada.degree),
         (NodeKind::Page, Freshness::Fresh, 4)
     );
-    assert_eq!(
-        ada.tags,
-        ["friend"],
-        "owner-only tags never leave the crate"
-    );
-    assert!(ada.as_of_ms.is_some());
+    assert_eq!(ada.tags, ["friend"]); // owner-only `romantic` is dropped
+    assert_eq!(ada.as_of_ms, Some(NOW_MS - 3 * DAY_MS));
     assert_eq!(
         graph.node("people/bob.md").unwrap().title,
         "bob",
