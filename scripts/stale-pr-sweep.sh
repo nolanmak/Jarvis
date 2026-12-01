@@ -11,4 +11,31 @@ if [ -f .env ]; then
   . ./.env
   set +a
 fi
+# #3043 — a worker-only host (#3036) has no target/release: the sweep runs
+# the pinned auto-ship build there. The host-role fallback mirrors the
+# shared reader's contract until scripts/lib/autopr-host-role.sh is on main.
+if [ -f scripts/lib/autopr-host-role.sh ]; then
+  # shellcheck source=/dev/null
+  . scripts/lib/autopr-host-role.sh
+fi
+if ! declare -F autopr_host_role >/dev/null; then
+  autopr_host_role() {
+    local file="${XDG_CONFIG_HOME:-$HOME/.config}/augmentagent/autopr-host-role" value
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then echo combined; return 0; fi
+    { [ ! -L "$file" ] && [ -f "$file" ] && [ -O "$file" ]; } || return 1
+    [ "$(wc -c < "$file")" -le 64 ] || return 1
+    value=$(cat "$file") || return 1
+    value="${value#"${value%%[![:space:]]*}"}"; value="${value%"${value##*[![:space:]]}"}"
+    case "$value" in combined|daemon-only|worker-only) echo "$value" ;; *) return 1 ;; esac
+  }
+fi
+if ! role=$(autopr_host_role); then
+  echo "stale-pr-sweep.sh: autopr-host-role-invalid; not sweeping" >&2
+  exit 1
+fi
+if [ "$role" = worker-only ]; then
+  # shellcheck source=lib/autoship-pin.sh
+  . scripts/lib/autoship-pin.sh
+  exec "$(autoship_pin_binary)" stale-pr-sweep "$@"
+fi
 exec ./target/release/augmentagent stale-pr-sweep "$@"
