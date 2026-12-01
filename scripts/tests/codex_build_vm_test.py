@@ -306,6 +306,104 @@ class QemuCommandTests(unittest.TestCase):
         self.assertNotIn('-drive', vm.qemu_command(config, Path('/synthetic/initrd.gz'), [], None))
 
 
+class RuntimeV2Tests(unittest.TestCase):
+    """Spec D9 (Python half): runtime.json v2 pins the whole gVisor dir and the root launcher."""
+
+    def setUp(self):
+        import hashlib
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.gvisor = self.root / 'gvisor'; (self.gvisor / 'gvisor-bin').mkdir(parents=True)
+        self.files = {'runsc': b'runsc', 'gvisor-bin/gvisor_sentry': b'sentry', 'gvisor-bin/runsc-gofer': b'gofer'}
+        for name, data in self.files.items():
+            (self.gvisor / name).write_bytes(data); (self.gvisor / name).chmod(0o755)
+        self.launcher = self.root / 'jarvis-runsc'; self.launcher.write_bytes(b'launcher'); self.launcher.chmod(0o755)
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        self.config = {'version': 2, 'gvisor_dir': str(self.gvisor), 'memory_mb': 2048,
+                       'gvisor_manifest': {name: digest(data) for name, data in self.files.items()},
+                       'launcher_sha256': digest(b'launcher')}
+        self.path = self.root / 'runtime.json'
+        for name, value in [('PINNED_OWNER', os.getuid()), ('LAUNCHER', self.launcher)]:
+            patcher = patch.object(vm, name, value); patcher.start(); self.addCleanup(patcher.stop)
+
+    def load(self, config=None):
+        self.path.write_text(json.dumps(self.config if config is None else config)); self.path.chmod(0o600)
+        return vm.Runtime.load(self.path)
+
+    def assertStatus(self, status, config=None):
+        with self.assertRaises(vm.Unavailable) as raised:
+            self.load(config)
+        self.assertEqual(str(raised.exception), status)
+
+    def test_v2_required_optional_and_forbidden_keys(self):
+        self.assertEqual(self.load().config['gvisor_dir'], str(self.gvisor))
+        toolchain = self.root / 'toolchain'; toolchain.mkdir(mode=0o755)
+        self.assertEqual(self.load({**self.config, 'toolchain': str(toolchain)}).config['toolchain'], str(toolchain))
+        for key in ('gvisor_dir', 'gvisor_manifest', 'launcher_sha256', 'memory_mb'):
+            with self.subTest(missing=key):
+                self.assertStatus('invalid VM runtime configuration', {k: v for k, v in self.config.items() if k != key})
+        for key in ('qemu', 'kernel', 'busybox', 'firmware', 'library_dir', 'module_dir', 'modules', 'data_dir', 'backend'):
+            with self.subTest(forbidden=key):
+                self.assertStatus('invalid VM runtime configuration', {**self.config, key: '/usr/bin/true'})
+        for memory in (256, 8192, '2048', True):
+            with self.subTest(memory=memory):
+                self.assertStatus('invalid VM runtime configuration', {**self.config, 'memory_mb': memory})
+        self.assertStatus('build-config-gvisor-mismatch', {**self.config, 'gvisor_dir': 'relative/gvisor'})
+        for version in (3, 0, '2', None):
+            with self.subTest(version=version):
+                self.assertStatus('build-config-version-unsupported', {**self.config, 'version': version})
+
+    def test_gvisor_manifest_and_launcher_hash_and_ownership_checked_on_load(self):
+        self.load()
+        (self.gvisor / 'gvisor-bin/gvisor_sentry').write_bytes(b'swapped sentry')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/gvisor_sentry').write_bytes(b'sentry'); self.load()
+        (self.gvisor / 'gvisor-bin/extra').write_bytes(b'extra')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/extra').unlink(); self.load()
+        (self.gvisor / 'runsc').chmod(0o775)
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'runsc').chmod(0o755); (self.gvisor / 'gvisor-bin').chmod(0o777)
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin').chmod(0o755)
+        (self.gvisor / 'gvisor-bin/runsc-gofer').unlink()
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/runsc-gofer').symlink_to(self.gvisor / 'runsc')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/runsc-gofer').unlink(); (self.gvisor / 'gvisor-bin/runsc-gofer').write_bytes(b'gofer')
+        self.load()
+        with patch.object(vm, 'PINNED_OWNER', os.getuid() + 1):
+            self.assertStatus('build-config-gvisor-mismatch')
+        self.assertStatus('build-config-launcher-mismatch', {**self.config, 'launcher_sha256': '0' * 64})
+        self.launcher.chmod(0o775)
+        self.assertStatus('build-config-launcher-mismatch')
+        self.launcher.chmod(0o755); self.launcher.unlink()
+        self.assertStatus('build-config-launcher-mismatch')
+
+    def test_version_alone_selects_launch_path(self):
+        artifact = self.root / 'artifact'; artifact.write_bytes(b'synthetic'); artifact.chmod(0o600)
+        v1 = {name: str(artifact) for name in ('qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir')}
+        v1.update(modules=[str(artifact)], memory_mb=512)
+        self.path.write_text(json.dumps(v1)); self.path.chmod(0o600)
+        self.assertEqual(vm.Runtime.load(self.path).config, v1, 'v1 no longer loads unchanged')
+        v2 = self.load().config
+        chosen = []
+        def spec(config):
+            private = Path(tempfile.mkdtemp(dir=self.root))
+            return vm.sandbox.Spec(runtime=config, mode='build', entries=[], mounts=[], memory_mb=config['memory_mb'],
+                                   private_dir=private, stdio={}, archive=lambda entries: b'image')
+        with patch.object(vm.sandbox, 'prepare_gvisor', side_effect=lambda s: chosen.append('gvisor') or 'gvisor-launch'), \
+                patch.object(vm.sandbox, 'prepare_qemu', side_effect=lambda s: chosen.append('qemu') or 'qemu-launch'), \
+                patch.object(vm.os.path, 'exists', side_effect=AssertionError('probed the host')):
+            self.assertEqual(vm.sandbox.prepare(spec(v1)), 'qemu-launch')
+            self.assertEqual(vm.sandbox.prepare(spec(v2)), 'gvisor-launch')
+            with self.assertRaises(vm.Unavailable):
+                vm.sandbox.prepare(spec({**v2, 'version': 3}))
+        self.assertEqual(chosen, ['qemu', 'gvisor'])
+        self.assertEqual(vm.sandbox.prepare(spec(v1)).argv[0], str(artifact))
+
+
 @unittest.skipUnless(os.environ.get('JARVIS_TEST_VM_CONFIG'), 'requires a provisioned private KVM runtime')
 class BuildVmTests(unittest.TestCase):
     def test_explicit_ort_cache_is_visible_but_not_writable_or_a_home_export(self):
