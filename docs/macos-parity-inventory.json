@@ -4290,6 +4290,20 @@
     "evidence": null
   },
   {
+    "id": "route:web/activity:GET:/web/turns/:id/activity",
+    "source": "src/web/activity.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/activity with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/activity with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/activity in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "cli:auto-pr-worker",
     "source": "crates/augmentagent-cli/src/main.rs",
     "linux_baseline": "Linux runs opted-in auto-ship in an independent process, retaining active work across serving-daemon updates.",
