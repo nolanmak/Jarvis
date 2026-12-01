@@ -22,12 +22,53 @@ pub(crate) struct ProcessGroup {
     resource_audit: std::sync::Mutex<Option<(String,Arc<crate::tool_audit::AuditLogger>)>>,
     owned_run: std::sync::Mutex<Option<crate::tool_audit::cancellation::Registration>>,
     resource_admission: std::sync::Mutex<Option<serde_json::Value>>,
+    gvisor_sandbox: Option<GvisorSandbox>,
     _directory: Option<tempfile::TempDir>,
+}
+
+/// A gVisor (runtime.json v2) launch under this group: the wrapper's private dir
+/// and the root launcher it deletes through (spec D7, v7 B3).
+pub(crate) struct GvisorSandbox {
+    directory: PathBuf,
+    launcher: Vec<std::ffi::OsString>,
+}
+
+impl GvisorSandbox {
+    #[allow(dead_code)] // Wired by the native and compute gVisor stages.
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self::with_launcher(directory, ["sudo", "-n", "/usr/local/libexec/jarvis-runsc"].into_iter().map(Into::into).collect())
+    }
+    fn with_launcher(directory: PathBuf, launcher: Vec<std::ffi::OsString>) -> Self {
+        Self { directory, launcher }
+    }
+    /// The wrapper's own proof that `delete` succeeded and the launcher state is gone.
+    fn proven(&self) -> bool {
+        private_read(&self.directory.join("sandbox-proof")).is_ok_and(|bytes| bytes == b"sandbox-deleted\n")
+    }
+    /// Kill paths: the wrapper never wrote its proof, and the root-owned state holds a
+    /// namespace mount the caller can't remove, so delete the sandbox by its recorded id.
+    fn delete(&self) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(bytes) = private_read(&self.directory.join("sandbox-id")) else { return false };
+        let Some(id) = bytes.strip_suffix(b"\n")
+            .filter(|id| id.len() == 16 && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            else { return false };
+        let Some((program, prefix)) = self.launcher.split_first() else { return false };
+        std::process::Command::new(program).args(prefix).arg("delete").arg(std::ffi::OsStr::from_bytes(id))
+            .env_clear().env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().is_ok_and(|status| status.success())
+    }
 }
 
 impl ProcessGroup {
     pub(crate) fn with_fresh_native_session(mut self,fresh:Option<crate::native_vm::FreshUnreleasedRuntime>)->Self {
         self.fresh_native_session=fresh;self
+    }
+    /// A v2 (gVisor) launch also needs the wrapper's `sandbox-proof` before cleanup counts.
+    #[allow(dead_code)] // Wired by the native and compute gVisor stages.
+    pub(crate) fn with_gvisor_sandbox(mut self,sandbox:GvisorSandbox)->Self {
+        self.gvisor_sandbox=Some(sandbox);self
     }
     pub(crate) fn bind_resource_audit(&self, provider:&str, logger:Option<&Arc<crate::tool_audit::AuditLogger>>) -> anyhow::Result<()> {
         if let Some(logger)=logger {
@@ -195,6 +236,14 @@ impl Drop for ProcessGroup {
             }
         }
         let mut clean=processes_settled;
+        if let Some(sandbox)=&self.gvisor_sandbox {
+            if !sandbox.proven() {
+                // SUP's receipt covers host processes only. Without the wrapper's proof the
+                // sandbox state may remain: delete it by id, and the cleanup stays unverified.
+                clean=false;
+                if !sandbox.delete() {tracing::error!("gVisor sandbox delete through the launcher failed");}
+            }
+        }
         if clean { if let Some(marker)=&self.active_request { clean=retire_request(marker,&self.receipt).is_ok(); } }
         self.clean.store(clean,Ordering::SeqCst);
         if let Ok(mut registration)=self.owned_run.lock() {
@@ -729,7 +778,7 @@ fn spawn_supervised_inner(command: &Command, clear_env: bool, clean: Arc<AtomicB
     };
     let id = child.id().expect("newly spawned child has a pid") as libc::pid_t;
     clean.store(false, Ordering::SeqCst);
-    Ok((child, ProcessGroup { id, receipt, clean, active_request, vm_preflight, resource_required:resource_policy.is_some(), resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(!admission),fresh_native_session:None, owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None), resource_admission:std::sync::Mutex::new(None), _directory: owned_directory }))
+    Ok((child, ProcessGroup { id, receipt, clean, active_request, vm_preflight, resource_required:resource_policy.is_some(), resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(!admission),fresh_native_session:None, owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None), resource_admission:std::sync::Mutex::new(None), gvisor_sandbox:None, _directory: owned_directory }))
 }
 
 #[cfg(test)]
@@ -759,7 +808,7 @@ mod tests {
             let clean=Arc::new(AtomicBool::new(false));
             let group=ProcessGroup{id,receipt,clean:clean.clone(),active_request:None,
                 resource_required:false,vm_preflight:false,resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(false),fresh_native_session:None,
-                owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),_directory:Some(directory)};
+                owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),gvisor_sandbox:None,_directory:Some(directory)};
             drop(group);writer.join().unwrap();
             assert!(clean.load(Ordering::SeqCst),"receipt existence was mistaken for completed publication");
         }
@@ -789,7 +838,7 @@ mod tests {
         let group=ProcessGroup {id:i32::MAX,receipt,clean:Arc::new(AtomicBool::new(false)),
             active_request:None,resource_required:true,vm_preflight:false,
             resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(false),fresh_native_session:None,owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),
-            resource_admission:std::sync::Mutex::new(None),_directory:Some(directory)};
+            resource_admission:std::sync::Mutex::new(None),gvisor_sandbox:None,_directory:Some(directory)};
         assert!(group.verified_quiescence().is_err(),"a file without admission is not authority");
         group.admit_command("verification",None).await.unwrap();
         assert!(group.verified_quiescence().is_err(),"admitted is not completed");
@@ -842,6 +891,82 @@ mod tests {
         assert!(matches!(proof["verified_state"].as_str(),Some("removed_empty_subtree"|"kernel_empty_subtree_removed")));
         drop(group);
         assert!(directory.join("resource-accounting.json").exists(),"caller-owned recovery receipts were deleted");
+    }
+
+    /// A group whose supervisor already published its complete receipt, under a gVisor launch.
+    fn reaped_gvisor_group(sandbox:&std::path::Path,launcher:Vec<std::ffi::OsString>)->(ProcessGroup,Arc<AtomicBool>) {
+        let directory=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt=directory.path().join("cleanup-complete");
+        std::fs::write(&receipt,b"all-descendants-reaped\n").unwrap();
+        std::fs::set_permissions(&receipt,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let clean=Arc::new(AtomicBool::new(false));
+        let group=ProcessGroup{id:i32::MAX,receipt,clean:clean.clone(),active_request:None,
+            resource_required:false,vm_preflight:false,resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(true),fresh_native_session:None,
+            owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),
+            gvisor_sandbox:None,_directory:Some(directory)}
+            .with_gvisor_sandbox(GvisorSandbox::with_launcher(sandbox.to_path_buf(),launcher));
+        (group,clean)
+    }
+    fn private_file(path:&std::path::Path,bytes:&[u8]) {
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn gvisor_launch_without_sandbox_proof_is_unverified() {
+        let sandbox=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(sandbox.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launcher=vec!["/usr/bin/true".into()];
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(!clean.load(Ordering::SeqCst),"SUP's receipt alone verified a gVisor launch");
+        for wrong in [b"sandbox-deleted".as_slice(),b"sandbox-deleted\r\n",b"all-descendants-reaped\n"] {
+            let proof=sandbox.path().join("sandbox-proof");let _=std::fs::remove_file(&proof);
+            private_file(&proof,wrong);
+            let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+            drop(group);
+            assert!(!clean.load(Ordering::SeqCst),"inexact proof accepted: {wrong:?}");
+        }
+        let proof=sandbox.path().join("sandbox-proof");std::fs::remove_file(&proof).unwrap();
+        private_file(&proof,b"sandbox-deleted\n");
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(clean.load(Ordering::SeqCst),"both proofs present but cleanup not verified");
+        std::fs::set_permissions(&proof,std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher);
+        drop(group);
+        assert!(!clean.load(Ordering::SeqCst),"a public proof file was trusted");
+    }
+
+    #[test]
+    fn gvisor_kill_path_deletes_sandbox_id_through_launcher() {
+        let sandbox=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(sandbox.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log=sandbox.path().join("launcher.log");
+        let fake=sandbox.path().join("jarvis-runsc");
+        std::fs::write(&fake,format!("#!/bin/sh\necho \"$*\" >> '{}'\n",log.display())).unwrap();
+        std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launcher=vec![fake.clone().into_os_string()];
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(!log.exists(),"deleted without a recorded sandbox id");
+        assert!(!clean.load(Ordering::SeqCst));
+        for bad in [b"0123456789ABCDEF\n".as_slice(),b"0123456789abcdef",b"../../etc/passwd\n",b"0123456789abcdef0\n"] {
+            let id=sandbox.path().join("sandbox-id");let _=std::fs::remove_file(&id);
+            private_file(&id,bad);
+            let (group,_)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+            drop(group);
+            assert!(!log.exists(),"launcher called with an invalid id {bad:?}");
+        }
+        let id=sandbox.path().join("sandbox-id");std::fs::remove_file(&id).unwrap();
+        private_file(&id,b"0123456789abcdef\n");
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher);
+        drop(group);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(),"delete 0123456789abcdef\n");
+        assert!(!clean.load(Ordering::SeqCst),"a kill-path delete is not a cleanup proof");
+        let default=GvisorSandbox::new(sandbox.path().to_path_buf());
+        assert_eq!(default.launcher,["sudo","-n","/usr/local/libexec/jarvis-runsc"].map(std::ffi::OsString::from).to_vec());
     }
 
     #[test]

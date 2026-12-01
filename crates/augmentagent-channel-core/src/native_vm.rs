@@ -529,6 +529,7 @@ const HELPERS: &[(&str, &[u8])] = &[
             ("native-provider-gateway.py", include_bytes!("../../../scripts/native-provider-gateway.py")),
             ("codex-build-vm.py", include_bytes!("../../../scripts/codex-build-vm.py")),
             ("sandbox_backend.py", include_bytes!("../../../scripts/sandbox_backend.py")),
+            ("gvisor-wrapper.py", include_bytes!("../../../scripts/gvisor-wrapper.py")),
             ("build-dependency-proxy.py", include_bytes!("../../../scripts/build-dependency-proxy.py")),
     ];
 
@@ -1076,6 +1077,7 @@ mod tests {
     fn embedded_inventory_imports_without_checkout_siblings() {
         let names=HELPERS.iter().map(|(name,_)|*name).collect::<Vec<_>>();
         assert!(names.contains(&"sandbox_backend.py"),"the launch module codex-build-vm.py imports is not embedded: {names:?}");
+        assert!(names.contains(&"gvisor-wrapper.py"),"the gVisor cleanup wrapper the launch module starts is not embedded: {names:?}");
         let temp=tempfile::tempdir().unwrap();
         for (name,contents) in HELPERS {write(&temp.path().join(name),contents).unwrap();}
         let output=std::process::Command::new("/usr/bin/python3").args(["-I","-c",
