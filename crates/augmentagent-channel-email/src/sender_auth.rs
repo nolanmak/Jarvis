@@ -65,6 +65,33 @@ where
     Some(auth)
 }
 
+/// Inbound trust stage 1 — the raw `dmarc=` and `arc=` results from the
+/// same top-most `mx.google.com` header [`sender_auth_from_headers`] reads,
+/// lowercased (`pass`, `fail`, `none`, …). `None` when Google wrote no header;
+/// a missing method is `None` inside. Kept apart from [`SenderAuth`], whose
+/// `dmarc_pass` cannot tell a real `fail` from `none`.
+pub fn auth_results_from_headers<'a, I>(headers: I) -> Option<(Option<String>, Option<String>)>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let value = headers.into_iter().find_map(|(name, value)| {
+        (name.trim().eq_ignore_ascii_case("Authentication-Results") && is_google_authserv(value)).then_some(value)
+    })?;
+    let (mut dmarc, mut arc) = (None, None);
+    for resinfo in strip_comments(value).split(';').skip(1) {
+        let Some((method, verdict)) = resinfo.split_whitespace().next().and_then(|r| r.split_once('=')) else {
+            continue;
+        };
+        let verdict = verdict.trim().to_ascii_lowercase();
+        match method.to_ascii_lowercase().as_str() {
+            "dmarc" if dmarc.is_none() => dmarc = Some(verdict),
+            "arc" if arc.is_none() => arc = Some(verdict),
+            _ => {}
+        }
+    }
+    Some((dmarc, arc))
+}
+
 /// Whether the header's authserv-id — the first token before the first
 /// `;` — is Google's. A trailing version (`mx.google.com 1`) is allowed by
 /// RFC 8601.
@@ -258,5 +285,26 @@ mod tests {
         // Comments mentioning dmarc=pass don't count.
         let h = "mx.google.com; dmarc=fail (looks like dmarc=pass but is not) header.from=work.example.test";
         assert!(!auth(&[("Authentication-Results", h)], FROM).unwrap().trusted());
+    }
+
+    #[test]
+    fn raw_dmarc_and_arc_results_come_from_googles_own_header_only() {
+        let fail = "mx.google.com; dkim=pass header.i=@x.example.test; arc=pass (i=1 spf=pass); dmarc=fail (p=REJECT) header.from=work.example.test";
+        assert_eq!(
+            auth_results_from_headers([("Authentication-Results", fail)]),
+            Some((Some("fail".into()), Some("pass".into())))
+        );
+        let none = "mx.google.com; dkim=pass header.d=work.example.test; dmarc=none header.from=work.example.test";
+        assert_eq!(auth_results_from_headers([("Authentication-Results", none)]), Some((Some("none".into()), None)));
+        // A sender-written copy below Google's, or another authserv, never counts.
+        let forged = "mx.google.com; dmarc=pass header.from=bank.example.test";
+        assert_eq!(
+            auth_results_from_headers([("Authentication-Results", fail), ("Authentication-Results", forged)]),
+            Some((Some("fail".into()), Some("pass".into())))
+        );
+        assert_eq!(auth_results_from_headers([("Authentication-Results", "other.example; dmarc=pass")]), None);
+        // Text inside a comment is not a result.
+        let commented = "mx.google.com; spf=pass (dmarc=pass looks real); dmarc=fail";
+        assert_eq!(auth_results_from_headers([("Authentication-Results", commented)]), Some((Some("fail".into()), None)));
     }
 }
