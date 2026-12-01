@@ -30,7 +30,11 @@ pub struct ConversationSnapshot {
 /// Reads the conversation an approval answers. `Ok(None)`: no such action.
 #[async_trait]
 pub trait ConversationReader: Send + Sync {
-    async fn recent(&self, action_id: &str, limit: usize) -> Result<Option<ConversationSnapshot>, String>;
+    async fn recent(
+        &self,
+        action_id: &str,
+        limit: usize,
+    ) -> Result<Option<ConversationSnapshot>, String>;
 }
 
 /// The dashboard's public origin from `AUGMENTAGENT_PUBLIC_URL`, trimmed and
@@ -46,7 +50,10 @@ pub(crate) fn public_base_from(raw: &str) -> Option<String> {
 
 /// The dashboard deep link that opens `action_id`'s conversation drawer.
 pub fn conversation_url(base: &str, action_id: &str) -> String {
-    format!("{base}/web?pane=approvals&action={}&view=conversation", percent_encode(action_id))
+    format!(
+        "{base}/web?pane=approvals&action={}&view=conversation",
+        percent_encode(action_id)
+    )
 }
 
 fn percent_encode(raw: &str) -> String {
@@ -73,12 +80,21 @@ pub fn format_conversation(snapshot: &ConversationSnapshot, older_link: Option<&
         head.push_str(&format!("**Conversation with {counterpart}**\n"));
     }
     if snapshot.partial {
-        let reason = snapshot.reason.as_deref().map(str::trim).filter(|r| !r.is_empty())
+        let reason = snapshot
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
             .unwrap_or("live history unavailable");
-        head.push_str(&format!("_Partial: {}. Showing stored messages._\n", cut(reason, 200)));
+        head.push_str(&format!(
+            "_Partial: {}. Showing stored messages._\n",
+            cut(reason, 200)
+        ));
     }
     let tail = match older_link {
-        Some(link) if snapshot.has_more || !snapshot.messages.is_empty() => format!("\nOlder messages: {link}"),
+        Some(link) if snapshot.has_more || !snapshot.messages.is_empty() => {
+            format!("\nOlder messages: {link}")
+        }
         _ => String::new(),
     };
     if snapshot.messages.is_empty() {
@@ -113,7 +129,11 @@ fn message_header(m: &ViewMessage) -> String {
         "Me".to_string()
     } else {
         let label = clean_label(&m.sender, 60);
-        if label.is_empty() { "Them".to_string() } else { label }
+        if label.is_empty() {
+            "Them".to_string()
+        } else {
+            label
+        }
     };
     let mut header = format!("**{who}**");
     if m.timestamp_ms > 0 {
@@ -137,7 +157,10 @@ fn quote(body: &str) -> String {
     if body.is_empty() {
         return "> [no text]".to_string();
     }
-    body.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+    body.lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The largest per-body cap such that the bodies, each cut to it, fit
@@ -174,7 +197,11 @@ fn cut(s: &str, max: usize) -> String {
 
 /// Last guard: never hand Discord more than its limit.
 fn fit(s: String) -> String {
-    if s.len() <= DISCORD_CONTENT_LIMIT { s } else { cut(&s, DISCORD_CONTENT_LIMIT) }
+    if s.len() <= DISCORD_CONTENT_LIMIT {
+        s
+    } else {
+        cut(&s, DISCORD_CONTENT_LIMIT)
+    }
 }
 
 #[cfg(test)]
@@ -193,13 +220,23 @@ mod tests {
     }
 
     fn snapshot(messages: Vec<ViewMessage>) -> ConversationSnapshot {
-        ConversationSnapshot { counterpart: "Pat".into(), messages, ..Default::default() }
+        ConversationSnapshot {
+            counterpart: "Pat".into(),
+            messages,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn public_base_accepts_only_http_origins() {
-        assert_eq!(public_base_from("  https://jarvis.example/ "), Some("https://jarvis.example".into()));
-        assert_eq!(public_base_from("http://box:3000"), Some("http://box:3000".into()));
+        assert_eq!(
+            public_base_from("  https://jarvis.example/ "),
+            Some("https://jarvis.example".into())
+        );
+        assert_eq!(
+            public_base_from("http://box:3000"),
+            Some("http://box:3000".into())
+        );
         assert_eq!(public_base_from(""), None);
         assert_eq!(public_base_from("javascript:alert(1)"), None);
         assert_eq!(public_base_from("ftp://x"), None);
@@ -226,24 +263,42 @@ mod tests {
             Some("https://j.example/link"),
         );
         assert!(text.contains("**Me** · <t:1000:f>\n> hi Pat"), "{text}");
-        assert!(text.contains("**Pat** · <t:2000:f> · ↩ this card replies to this\n> can you send the deck?"), "{text}");
+        assert!(
+            text.contains(
+                "**Pat** · <t:2000:f> · ↩ this card replies to this\n> can you send the deck?"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("owner@x"));
         // Oldest first, newest at the bottom, link last.
         assert!(text.find("hi Pat").unwrap() < text.find("send the deck").unwrap());
-        assert!(text.ends_with("Older messages: https://j.example/link"), "{text}");
+        assert!(
+            text.ends_with("Older messages: https://j.example/link"),
+            "{text}"
+        );
     }
 
     #[test]
     fn long_threads_fit_discord_content_limit() {
         let long = "word ".repeat(2_000);
-        let messages: Vec<_> = (0..40).map(|i| msg("Pat", &long, 1_000 * (i + 1), i % 2 == 0)).collect();
+        let messages: Vec<_> = (0..40)
+            .map(|i| msg("Pat", &long, 1_000 * (i + 1), i % 2 == 0))
+            .collect();
         let mut snap = snapshot(messages);
         snap.has_more = true;
-        let text = format_conversation(&snap, Some("https://j.example/web?pane=approvals&action=x&view=conversation"));
+        let text = format_conversation(
+            &snap,
+            Some("https://j.example/web?pane=approvals&action=x&view=conversation"),
+        );
         assert!(text.len() <= DISCORD_CONTENT_LIMIT, "{} bytes", text.len());
-        assert_eq!(text.matches("**Pat**").count() + text.matches("**Me**").count(), SHOW_LIMIT);
+        assert_eq!(
+            text.matches("**Pat**").count() + text.matches("**Me**").count(),
+            SHOW_LIMIT
+        );
         assert!(text.contains('…'));
-        assert!(text.ends_with("Older messages: https://j.example/web?pane=approvals&action=x&view=conversation"));
+        assert!(text.ends_with(
+            "Older messages: https://j.example/web?pane=approvals&action=x&view=conversation"
+        ));
         // The newest message is the one at the bottom.
         assert!(text.contains("<t:40:f>"));
         assert!(!text.contains("<t:25:f>"));
@@ -252,7 +307,9 @@ mod tests {
     #[test]
     fn multibyte_bodies_cut_on_char_boundaries() {
         let long = "é🙂".repeat(1_000);
-        let messages: Vec<_> = (0..15).map(|i| msg("Pat", &long, 1_000 * (i + 1), false)).collect();
+        let messages: Vec<_> = (0..15)
+            .map(|i| msg("Pat", &long, 1_000 * (i + 1), false))
+            .collect();
         let text = format_conversation(&snapshot(messages), None);
         assert!(text.len() <= DISCORD_CONTENT_LIMIT);
     }
@@ -261,7 +318,10 @@ mod tests {
     fn short_messages_stay_whole_beside_long_ones() {
         let long = "x".repeat(5_000);
         let text = format_conversation(
-            &snapshot(vec![msg("Pat", "short one", 1_000, false), msg("Pat", &long, 2_000, false)]),
+            &snapshot(vec![
+                msg("Pat", "short one", 1_000, false),
+                msg("Pat", &long, 2_000, false),
+            ]),
             None,
         );
         assert!(text.contains("> short one\n"));
@@ -275,13 +335,22 @@ mod tests {
         snap.partial = true;
         snap.reason = Some("sign-in expired".into());
         let text = format_conversation(&snap, None);
-        assert!(text.starts_with("**Conversation with Pat**\n_Partial: sign-in expired. Showing stored messages._\n"), "{text}");
+        assert!(
+            text.starts_with(
+                "**Conversation with Pat**\n_Partial: sign-in expired. Showing stored messages._\n"
+            ),
+            "{text}"
+        );
         assert!(!text.contains("Older messages"));
     }
 
     #[test]
     fn compose_card_says_new_conversation() {
-        let snap = ConversationSnapshot { counterpart: "Pat".into(), compose: true, ..Default::default() };
+        let snap = ConversationSnapshot {
+            counterpart: "Pat".into(),
+            compose: true,
+            ..Default::default()
+        };
         let text = format_conversation(&snap, Some("https://j.example/l"));
         assert!(text.contains("New conversation, no earlier messages."));
         assert!(!text.contains("Older messages"));
@@ -289,7 +358,10 @@ mod tests {
 
     #[test]
     fn sender_markdown_cannot_break_the_label() {
-        let text = format_conversation(&snapshot(vec![msg("**evil**\nname", "x", 1_000, false)]), None);
+        let text = format_conversation(
+            &snapshot(vec![msg("**evil**\nname", "x", 1_000, false)]),
+            None,
+        );
         assert!(text.contains("**evil name** · <t:1:f>"), "{text}");
     }
 }
