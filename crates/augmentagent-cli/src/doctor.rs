@@ -1431,19 +1431,53 @@ enum VmConfigProbe {
 const KVM_DEVICE: &str = "/dev/kvm";
 
 fn check_build_vm() -> Finding {
-    use augmentagent_channel_core::codex_tools::{build_runner, BuildRunner};
-    let runner = build_runner();
-    let config = match &runner {
+    use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+    check_build_vm_with(
+        &augmentagent_channel_core::codex_tools::build_runner(),
+        sandbox_for_config,
+        || probe_kvm(std::path::Path::new(KVM_DEVICE)),
+        &user,
+    )
+}
+
+/// D8: a v2 (gVisor) runtime config reports the preflight `sandbox:<status>`
+/// from the shared probe and cache, and `/dev/kvm` is never examined. A v1
+/// (QEMU) config keeps today's KVM finding until Stage 9b removes it.
+fn check_build_vm_with(
+    runner: &augmentagent_channel_core::codex_tools::BuildRunner,
+    sandbox: impl FnOnce(&std::path::Path) -> Option<String>,
+    kvm: impl FnOnce() -> KvmProbe,
+    user: &str,
+) -> Finding {
+    use augmentagent_channel_core::codex_tools::BuildRunner;
+    if let BuildRunner::Vm(path) = runner {
+        if let Some(status) = sandbox(path) {
+            return sandbox_finding(&status);
+        }
+    }
+    let config = match runner {
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
-    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
-    build_vm_finding(
-        &runner,
-        &config,
-        &probe_kvm(std::path::Path::new(KVM_DEVICE)),
-        &user,
-    )
+    build_vm_finding(runner, &config, &kvm(), user)
+}
+
+fn sandbox_finding(status: &str) -> Finding {
+    const NAME: &str = "build_vm";
+    let message = format!("sandbox:{status}");
+    let (detail, fix) = match status {
+        "ready" => return Finding::ok(NAME, format!("{message} — gVisor runtime pinned, launcher permitted, smoke test passed")),
+        "unsupported-os" => ("the gVisor sandbox needs Linux; Codex builds are denied on this host", "see docs/BUILD-VM.md"),
+        "config-invalid" => ("runtime.json v2 failed its schema or pin checks (gvisor_dir, gvisor_manifest, launcher_sha256)",
+            "augmentagent autopr readiness --json  # runtime.build_status names the failing check"),
+        "launcher-unavailable" => ("the root runsc launcher is missing, not root-owned, or not permitted by sudo",
+            "sudo -n -l /usr/local/libexec/jarvis-runsc  # see docs/RUNSC-LAUNCHER.md"),
+        "smoke-failed" => ("the sandbox smoke test (P1, P4, loopback-only networking) did not pass",
+            "python3 -I scripts/sandbox_backend.py --smoke <runtime.json>"),
+        _ => ("unrecognised sandbox status", "see docs/BUILD-VM.md"),
+    };
+    Finding::error(NAME, format!("{message} — {detail}; Codex builds are denied"), Some(fix))
 }
 
 fn probe_vm_config(path: &std::path::Path) -> VmConfigProbe {
@@ -2902,6 +2936,45 @@ mod tests {
                 Some("augmentagent handoff-prune --dry-run")
             );
         }
+    }
+
+    /// D8 — a v2 (gVisor) config reports the preflight sandbox status.
+    #[test]
+    fn build_vm_finding_reports_sandbox_status_for_v2_config() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        let durable = KvmProbe { exists: true, read_write: true, durable: true };
+        for status in ["unsupported-os", "config-invalid", "launcher-unavailable", "smoke-failed", "ready"] {
+            let finding = check_build_vm_with(&vm, |_| Some(status.to_owned()), || durable.clone(), "u");
+            assert!(finding.message.starts_with(&format!("sandbox:{status}")), "{}", finding.message);
+            assert!(!finding.message.contains("kvm"), "{}", finding.message);
+            assert_eq!(finding.severity, if status == "ready" { Severity::Ok } else { Severity::Error }, "{status}");
+        }
+        // Through the real shared probe: doctor's status is exactly preflight's.
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let shared = augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config(&config).unwrap();
+        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()),
+            augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config, || durable.clone(), "u");
+        assert!(finding.message.starts_with(&format!("sandbox:{shared} ")), "{}", finding.message);
+    }
+
+    /// D8 — `/dev/kvm` means nothing on a gVisor host; v1 keeps its KVM finding.
+    #[test]
+    fn v2_config_never_checks_dev_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        for status in ["config-invalid", "ready"] {
+            check_build_vm_with(&vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
+        }
+        let probed = std::cell::Cell::new(false);
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        let finding = check_build_vm_with(&vm, |_| None, || { probed.set(true); missing.clone() }, "u");
+        assert!(probed.get(), "v1 config skipped its KVM check");
+        assert_eq!(finding.message, build_vm_finding(&vm, &VmConfigProbe::Missing, &missing, "u").message);
     }
 
     /// #1041 — doctor names each build-VM readiness state, with injected probes.
