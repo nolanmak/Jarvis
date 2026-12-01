@@ -21,11 +21,25 @@ class ContractTests(unittest.TestCase):
                     {'autoship_commands_cli','autoship_resolution_cli','autoship_submit_cli','env_key_snapshot_cli'})
  def fixture(self,root,body='printf ok',matrix=None):
   workflows=root/'.github/workflows';workflows.mkdir(parents=True);source=workflows/'test.yml';source.write_text('fixture')
-  job={'runs-on':'${{ matrix.os }}' if matrix else 'ubuntu-latest','steps':[{'command_id':'test/check/0'}]}
+  job={'runs-on':'${{ matrix.os }}' if matrix else 'macos-latest' if sys.platform=='darwin' else 'ubuntu-latest','steps':[{'command_id':'test/check/0'}]}
   if matrix:job['strategy']={'matrix':{'os':matrix}}
   return {'version':1,'commands':{'test/check/0':{'body':body,'shell':'bash'}},'workflows':{'.github/workflows/test.yml':{'role':'validation','sha256':hashlib.sha256(b'fixture').hexdigest(),'events':{'pull_request':{'paths':['src/**']}},'env':{},'jobs':{'check':job}}}}
  def args(self,root,**changes):
   return argparse.Namespace(**dict({'root':str(root),'head':'head','base':'base','platform':'linux','changed_file':['src/a.rs'],'probe_prerequisites':False},**changes))
+ def test_fixture_default_runner_matches_host(self):
+  # `step` refuses a job whose runner is another system, so a fixture that
+  # executes locally has to name the runner of the host running the test.
+  def job(contract):return contract['workflows']['.github/workflows/test.yml']['jobs']['check']
+  def host(job):
+   runner=ci.resolve(job['runs-on'],{})
+   return 'darwin' if runner.startswith('macos-') else 'linux' if runner.startswith('ubuntu-') else 'unsupported'
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);self.assertEqual(host(job(self.fixture(root))),sys.platform)
+   for platform in ['darwin','linux']:
+    with patch.object(sys,'platform',platform):
+     self.assertEqual(host(job(self.fixture(root/platform))),platform)
+   explicit=job(self.fixture(root/'matrix',matrix=['ubuntu-latest','macos-latest']))
+   self.assertEqual(explicit['runs-on'],'${{ matrix.os }}');self.assertEqual(explicit['strategy']['matrix']['os'],['ubuntu-latest','macos-latest'])
  def test_vm_provisioning_is_exact_and_does_not_skip_unrelated_tests(self):
   c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
   with patch.object(ci,'prerequisite_check',return_value=[]):
