@@ -6,6 +6,18 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# #3037 — the sweep belongs to the auto-ship worker's host. A daemon-only host
+# skips it; an invalid host role refuses.
+# shellcheck source=lib/autopr-host-role.sh
+. ./scripts/lib/autopr-host-role.sh
+if ! role=$(autopr_host_role); then
+  echo "autopr-host-role-invalid: $(autopr_host_role_file); stale PR sweep refused" >&2
+  exit 1
+fi
+if [ "$role" = daemon-only ]; then
+  echo "auto-ship worker hosted remotely (daemon-only); stale PR sweep skipped"
+  exit 0
+fi
 if [ -f .env ]; then
   set -a
   . ./.env
