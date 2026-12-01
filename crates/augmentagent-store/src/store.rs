@@ -1408,6 +1408,8 @@ impl Store {
         crate::team_coverage::migrate(conn)?;
         // #1833 — trusted-contact autonomy state and D12 sender auth.
         crate::autonomy::migrate(conn)?;
+        // docs/INBOUND-TRUST.md stage 1 — needs email_sender_auth (above).
+        crate::inbound_trust::migrate(conn)?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS email_guard_observations (
             id INTEGER PRIMARY KEY, message_id TEXT NOT NULL, action_id TEXT NOT NULL,
             attempt_n INTEGER NOT NULL, guard TEXT NOT NULL, disposition TEXT NOT NULL,
