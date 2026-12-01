@@ -1,3 +1,5 @@
+/* Vendored from edwardjones7/keepos brain-graph/web/graph.js (MIT, see LICENSE here).
+ * Pinned commit and the list of Jarvis patches: public/vendor/VERSIONS.md. Patched lines say "jarvis:". */
 /*
  * The brain graph engine. A force layout decides which notes sit together, then the
  * flat map is folded over a cortex, so linked notes stay neighbours on the surface.
@@ -19,7 +21,8 @@ function hilite(text, q) {
   return i < 0 ? esc(text) : `${esc(text.slice(0, i))}<mark>${esc(text.slice(i, i + q.length))}</mark>${esc(text.slice(i + q.length))}`;
 }
 /** Opens the note in Obsidian. Anonymous exports have no vault to open. */
-const noteHref = (id) => (window.BRAIN.vault ? `obsidian://open?vault=${encodeURIComponent(window.BRAIN.vault)}&file=${encodeURIComponent(id)}` : "");
+// jarvis: the page can supply its own link per note (dashboard routes instead of obsidian://).
+const noteHref = (id) => window.BRAIN.noteHref ? window.BRAIN.noteHref(id) || "" : (window.BRAIN.vault ? `obsidian://open?vault=${encodeURIComponent(window.BRAIN.vault)}&file=${encodeURIComponent(id)}` : "");
 
 /* ---------- graph engine: a 2D force layout (d3-force style, hand-rolled), wrapped onto a 3D brain ---------- */
 // The force layout still decides who sits next to whom; gWrap then folds that flat map over the cortex like a
@@ -44,8 +47,8 @@ function gSetData(idx) {
   GS.theme = null;
   const nodes = idx.notes.map((n, i) => {
     const o = old.get(n.id);
-    const gi = n.unresolved ? -1 : GS.groups.findIndex((g) => (g.prefixes || []).some((p) => n.id.startsWith(p)));
-    return { i, id: n.id, title: n.title, folder: n.folder || "", un: !!n.unresolved, deg: n.degree || 0, gi,
+    const gi = n.unresolved ? -1 : Number.isInteger(n.group) ? n.group : GS.groups.findIndex((g) => (g.prefixes || []).some((p) => n.id.startsWith(p)));  // jarvis: explicit group index
+    return { i, id: n.id, title: n.title, folder: n.folder || "", un: !!n.unresolved, deg: n.degree || 0, gi, ring: n.ring || "", fade: n.fade || 1, // jarvis: freshness ring and fade
       r: Math.min(22, 3.2 + Math.sqrt(n.degree || 0) * 1.6), ph: ((((i + 1) * 2654435761) >>> 0) % 6283) / 1000, amp: 0.035 + Math.min(0.09, Math.sqrt(n.degree || 0) * 0.011), fl: 0,
       x: o ? o.x : NaN, y: o ? o.y : NaN, vx: 0, vy: 0, fx: null, fy: null,
       X: o ? o.X : NaN, Y: o ? o.Y : NaN, Z: o ? o.Z : NaN, sx: NaN, sy: NaN, sz: 0, sp: 1, sr: 2 };
@@ -59,7 +62,7 @@ function gSetData(idx) {
   }
   GS.nodes = nodes;
   GS.byId = new Map(nodes.map((n) => [n.id, n]));
-  GS.edges = (idx.edges || []).filter(([s, t]) => s !== t && nodes[s] && nodes[t]).map(([s, t]) => [s, t]);
+  GS.edges = (idx.edges || []).filter(([s, t]) => s !== t && nodes[s] && nodes[t]).map(([s, t, k]) => [s, t, k || 0]); // jarvis: keep the edge style index
   GS.adj = nodes.map(() => []);
   for (const [s, t] of GS.edges) { GS.adj[s].push(t); GS.adj[t].push(s); }
   const degs = nodes.filter((n) => !n.un).map((n) => n.deg).sort((a, b) => b - a);
@@ -480,17 +483,20 @@ function gDraw(ts) {
     gProj(C, ((a.X + b.X) / 2) * f, ((a.Y + b.Y) / 2 - 0.08) * f + 0.08, ((a.Z + b.Z) / 2) * f);
     ec[e * 3] = PJ.x; ec[e * 3 + 1] = PJ.y; ec[e * 3 + 2] = a.sz + b.sz < 0 ? 1 : 0;
   }
-  c.globalAlpha = 1; c.lineWidth = 0.75;
-  for (const front of [0, 1]) {
+  // jarvis: one batch per edge style (window.BRAIN.edgeStyles: [{width, alpha}], indexed by edge[2]).
+  const ES = window.BRAIN.edgeStyles || [{ width: 0.75, alpha: 1 }];
+  for (const front of [0, 1]) for (let k = 0; k < ES.length; k++) {
+    c.globalAlpha = ES[k].alpha; c.lineWidth = ES[k].width;
     c.strokeStyle = hl ? th.edgeDim : front ? th.edge : th.edgeBack;
     c.beginPath();
     for (let e = 0; e < E.length; e++) {
-      if (ec[e * 3 + 2] !== front) continue;
+      if (ec[e * 3 + 2] !== front || (E[e][2] || 0) !== k) continue;
       const a = N[E[e][0]], b = N[E[e][1]];
       c.moveTo(a.sx, a.sy); c.quadraticCurveTo(ec[e * 3], ec[e * 3 + 1], b.sx, b.sy);
     }
     c.stroke();
   }
+  c.globalAlpha = 1; // jarvis
   const focus = sel && hl ? sel : GS.hover >= 0 ? N[GS.hover] : null;
   if (focus && GS.adjE[focus.i]) {
     c.strokeStyle = th.edgeHi; c.lineWidth = 1.2;
@@ -509,7 +515,7 @@ function gDraw(ts) {
     const f = n.fl + (rp ? rpAct(rp, i, rel) : 0);
     const br = RM ? 1 : 1 + n.amp * Math.sin(t * 1.7 + n.ph);
     const R = n.sr * 2.6 * br * (1 + Math.min(f, 1.5) * 0.7);
-    c.globalAlpha = Math.min(1, (hl && !hl.has(i) ? 0.07 : 0.18 + 0.4 * facing(n.sz)) + f * 0.45);
+    c.globalAlpha = Math.min(1, (hl && !hl.has(i) ? 0.07 : 0.18 + 0.4 * facing(n.sz)) * n.fade + f * 0.45); // jarvis: fade
     c.drawImage(n.gi >= 0 ? th.spr[n.gi] : th.sprOther, n.sx - R, n.sy - R, R * 2, R * 2);
   }
   for (const p of GS.parts) {
@@ -532,11 +538,12 @@ function gDraw(ts) {
   for (const i of GS.order) {
     const n = N[i], fc = facing(n.sz);
     const rr = n.sr * (RM ? 1 : 1 + n.amp * 0.6 * Math.sin(t * 1.7 + n.ph));
-    c.globalAlpha = hl && !hl.has(i) ? 0.18 : 0.35 + 0.65 * fc;
+    c.globalAlpha = (hl && !hl.has(i) ? 0.18 : 0.35 + 0.65 * fc) * n.fade; // jarvis: fade
     c.beginPath();
     c.arc(n.sx, n.sy, rr, 0, TAU);
     if (n.un) { c.lineWidth = 1; c.strokeStyle = th.faint; c.stroke(); }
     else { c.fillStyle = n.gi >= 0 ? th.core[n.gi] : th.coreOther; c.fill(); }
+    if (n.ring && !n.un) { c.lineWidth = 1.6; c.strokeStyle = n.ring; c.beginPath(); c.arc(n.sx, n.sy, rr + 2, 0, TAU); c.stroke(); } // jarvis: freshness ring
     if (sel === n || i === GS.hover) { c.globalAlpha = 1; c.lineWidth = 1.5; c.strokeStyle = th.ring; c.beginPath(); c.arc(n.sx, n.sy, rr + 4, 0, TAU); c.stroke(); }
   }
   if (rp && rel < 1.2 && N[rp.i] && !Number.isNaN(N[rp.i].sx)) {

@@ -25,3 +25,7 @@ The explicit gateway installer downloads the pinned [OmniRoute npm package](http
 ## Vendored TabAgent replay player
 
 `public/vendor/tabagent-replay-player.js` is the standalone replay player built from [TabAgent](https://github.com/nolanmak/tabagent) (`@nolmak/tabagent`), licensed under MIT. Only a header comment naming the version and source commit was added. Version, commit and SRI hash are in `public/vendor/VERSIONS.md`.
+
+## Vendored keepos brain graph renderer
+
+`public/vendor/brain-graph/graph.js` and `graph.css` come from [keepos](https://github.com/edwardjones7/keepos) (`brain-graph/web/`), Copyright (c) 2026 Edward Jones, licensed under MIT; the license text is in `public/vendor/brain-graph/LICENSE`. `graph.js` carries small Jarvis patches marked `jarvis:`. Commit, patch list and SRI hashes are in `public/vendor/VERSIONS.md`.
