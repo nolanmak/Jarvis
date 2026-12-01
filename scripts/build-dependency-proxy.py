@@ -135,11 +135,21 @@ def atomic(path, data):
             os.unlink(temporary)
 
 
-def read_request(path):
+def request_trusted(info, owners):
+    """None keeps the KVM rule (owner-private). A gVisor guest's root writes as the B2 sandbox
+    uid (spec B11), so there: a single-link regular file owned by a listed uid, not group or
+    other writable."""
+    if owners is None:
+        return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid in owners
+            and not info.st_mode & 0o022)
+
+
+def read_request(path, owners=None):
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor) as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 8192:
+        if not request_trusted(info, owners) or info.st_size > 8192:
             raise ValueError('untrusted package request')
         value = json.load(stream)
     if not isinstance(value, dict) or set(value) != {'route'}:
@@ -149,8 +159,9 @@ def read_request(path):
 
 
 class Broker:
-    def __init__(self, control, *, python=False):
+    def __init__(self, control, *, python=False, owners=None):
         self.python = python
+        self.owners = None if owners is None else frozenset(owners)
         self.wheels = {}
         self.control = Path(control)
         self.requests = 0
@@ -172,7 +183,7 @@ class Broker:
                 self.requests += 1
                 if self.requests > MAX_REQUESTS or self.bytes >= MAX_TOTAL:
                     raise ValueError('dependency retrieval budget exceeded')
-                route = read_request(path)
+                route = read_request(path, self.owners)
                 if route.startswith(('/pypi/', '/pypi-files/')) != self.python:
                     raise ValueError('package registry outside execution profile')
                 if route.startswith('/pypi-files/') and route not in self.wheels:
@@ -180,7 +191,8 @@ class Broker:
                 budget = min(20, deadline - time.monotonic())
                 if budget <= 0:
                     raise ValueError('dependency request deadline expired')
-                result = subprocess.run([sys.executable, '-I', __file__, '--fetch', str(path), str(body)],
+                owners = [] if self.owners is None else [','.join(str(uid) for uid in sorted(self.owners))]
+                result = subprocess.run([sys.executable, '-I', __file__, '--fetch', str(path), str(body), *owners],
                     env={'PATH': os.defpath}, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=budget, check=True)
                 metadata = json.loads(result.stdout)
@@ -216,7 +228,7 @@ GUEST_PROXY = r'''
 import http.server,json,ssl,threading,time,uuid
 from pathlib import Path
 
-def make_proxy(control, python=False):
+def make_proxy(control, python=False, mode=0o600):
     control=Path(control)
     origins={'registry.npmjs.org':'npm','index.crates.io':'cargo-index','static.crates.io':'cargo-download'}
     if python: origins={'pypi.org':'pypi','files.pythonhosted.org':'pypi-files'}
@@ -242,7 +254,7 @@ def make_proxy(control, python=False):
                 if len(self.path)>4096:
                     self.send_error(414); return
                 temporary.write_text(json.dumps({'route':'/'+origins[host]+self.path}))
-                temporary.chmod(0o600)
+                temporary.chmod(mode)
                 temporary.replace(request)
                 deadline=time.monotonic()+30
                 while not response.exists():
@@ -272,7 +284,7 @@ def make_proxy(control, python=False):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4 or sys.argv[1] != '--fetch':
+    if len(sys.argv) not in (4, 5) or sys.argv[1] != '--fetch':
         raise SystemExit(2)
     try:
         # A killed compute/build owner must not leave a credential-free but
@@ -283,7 +295,8 @@ if __name__ == '__main__':
         libc = ctypes.CDLL(None)
         if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent:
             raise RuntimeError('package fetch lost its owner')
-        status, content_type, body = fetch(read_request(Path(sys.argv[2])))
+        owners = None if len(sys.argv) == 4 else frozenset(int(uid) for uid in sys.argv[4].split(','))
+        status, content_type, body = fetch(read_request(Path(sys.argv[2]), owners))
         atomic(Path(sys.argv[3]), body)
         print(json.dumps({'status': status, 'content_type': content_type}))
     except Exception:
