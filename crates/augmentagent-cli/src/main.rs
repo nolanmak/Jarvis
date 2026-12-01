@@ -38,6 +38,7 @@ mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
 mod tabagent_tool;
+mod discord_live;
 #[cfg(test)]
 mod provider_channel_tests;
 #[cfg(test)]
@@ -12265,6 +12266,13 @@ impl QueryHandler for WikiQuerier {
         #[cfg(not(test))]
         let auth_bin = std::env::current_exe()?;
         tabagent_tool::configure(&mut opts, ctx, &auth_bin);
+        // #3091 — a Discord message turn's browser, live in its channel
+        // (JARVIS_DISCORD_LIVE=1). Dropped when this turn returns, however
+        // it ends, which edits the status to "Done".
+        let _discord_live = discord_live::start(
+            ctx,
+            opts.allowed_tools.iter().any(|tool| tool.starts_with("mcp__tabagent__")),
+        );
         composio_auth_tool::configure(
             &mut opts,
             ctx,

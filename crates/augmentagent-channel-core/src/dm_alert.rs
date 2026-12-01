@@ -141,12 +141,18 @@ pub fn evaluate(
 /// from the dashboard's own `AUGMENTAGENT_PUBLIC_URL` / `DASHBOARD_PORT`. A
 /// non-HTTP(S) origin is ignored, not allowed to fail every alert.
 pub fn dashboard_history_url() -> String {
+    format!("{}/history", dashboard_base_url())
+}
+
+/// The dashboard's origin, without a trailing slash: `AUGMENTAGENT_PUBLIC_URL`
+/// when it is an HTTP(S) origin, else `http://localhost:<DASHBOARD_PORT>`.
+pub fn dashboard_base_url() -> String {
     let public = std::env::var("AUGMENTAGENT_PUBLIC_URL").unwrap_or_default();
     let public = public.trim().trim_end_matches('/');
     if public.starts_with("https://") || public.starts_with("http://") {
-        return format!("{public}/history");
+        return public.to_string();
     }
-    format!("http://localhost:{}/history",
+    format!("http://localhost:{}",
         std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "3000".into()))
 }
 

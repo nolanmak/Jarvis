@@ -23,7 +23,8 @@ import os from "node:os";
 import path from "node:path";
 import { Router, type Request, type Response } from "express";
 import type { ReadDb } from "./readDb";
-import { RUN_ID_RE, runIdForTurn } from "./replay.logic";
+import { discordPrefix, listRecordings } from "./replay";
+import { RUN_ID_RE, runIdForDiscord, runIdForTurn } from "./replay.logic";
 import { TURN_ID_RE, webReadDb } from "./routes";
 
 /** Frames per second the panel asks TabAgent for (it may send fewer). */
@@ -342,6 +343,45 @@ export function createLiveRoutes(
       pollMs: opts.pollMs,
       keepaliveMs: opts.keepaliveMs,
       bridge: opts.bridge,
+    });
+  });
+
+  // A Discord message turn's browser (#3091), the page the Discord live
+  // status links to. Run `discord:<message_id>`; there is no turn row, so the
+  // stream ends on TabAgent's `end` (the turn's session ends with the turn).
+  router.get("/web/discord-turns/:msg/live", async (req: Request, res: Response) => {
+    const runId = runIdForDiscord(String(req.params.msg));
+    if (!runId) {
+      res.status(404).type("text/plain").set("Cache-Control", "no-store").send("Not found");
+      return;
+    }
+    await proxyLive(req, res, { runId, keepaliveMs: opts.keepaliveMs, bridge: opts.bridge });
+  });
+
+  router.get("/web/discord-turns/:msg", async (req: Request, res: Response) => {
+    const messageId = String(req.params.msg);
+    const runId = runIdForDiscord(messageId);
+    res.set("Cache-Control", "no-store");
+    if (!runId) {
+      res.status(404).type("text/plain").send("Not found");
+      return;
+    }
+    // The live link from Discord shows the stream until the turn's recording
+    // has ended; after that (or without ?live=1) the page is the replay.
+    let live = req.query.live === "1";
+    if (live) {
+      try {
+        const recs = await listRecordings(runId);
+        const newest = recs[recs.length - 1];
+        if (newest && newest.endedAt) live = false;
+      } catch {
+        // No recordings to go by: keep the live view.
+      }
+    }
+    res.status(200).render("web/discord-turn", {
+      live,
+      prefix: discordPrefix(messageId),
+      slot: `replay-discord-${messageId}`,
     });
   });
   return router;

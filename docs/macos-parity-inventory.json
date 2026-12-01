@@ -4304,6 +4304,34 @@
     "evidence": null
   },
   {
+    "id": "route:web/replay:GET:/web/discord-turns/:msg/replay",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/replay with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/replay with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/replay in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/replay:GET:/web/discord-turns/:msg/replay/:rec/frames/:file",
+    "source": "src/web/replay.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/replay/:rec/frames/:file with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/replay/:rec/frames/:file with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/replay/:rec/frames/:file in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/activity:GET:/web/turns/:id/activity",
     "source": "src/web/activity.ts",
     "linux_baseline": "Linux dashboard serves GET /web/turns/:id/activity with its current auth and response contract.",
@@ -4328,6 +4356,34 @@
     ],
     "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
     "test_plan": "Exercise GET /web/turns/:id/live in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/live:GET:/web/discord-turns/:msg/live",
+    "source": "src/web/live.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg/live with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg/live with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg/live in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/live:GET:/web/discord-turns/:msg",
+    "source": "src/web/live.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/discord-turns/:msg with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/discord-turns/:msg with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/discord-turns/:msg in a native Mac and Linux dashboard fixture, including unauthorized access.",
     "status": "unverified",
     "evidence": null
   },

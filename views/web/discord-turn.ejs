@@ -1,0 +1,39 @@
+<%# A Discord message turn's browser (#3091): live while it runs (?live=1, the
+    link in the Discord live status), then the TabAgent replay of run
+    discord:<message_id>. Linked from Discord; behind the dashboard's auth. %>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>Discord turn · Jarvis</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/tailwind.css">
+  <script src="/vendor/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"></script>
+  <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
+  <script src="/web.js" defer></script>
+  <script src="/web-live.js" defer></script>
+</head>
+<body class="j-body" data-pane="chat">
+  <main class="j-page">
+    <header class="j-page-head">
+      <a href="/" class="j-brand"><img src="/logo.svg" class="j-logo" width="28" height="28" alt="">Jarvis</a>
+      <h1 class="j-page-title">Browser · Discord turn</h1>
+    </header>
+    <% if (live) { %>
+    <div class="j-stream" data-live-stream="<%= prefix %>/live" data-replay="<%= prefix %>/replay" data-fps="2">
+      <figure class="j-live-screen is-live" hidden>
+        <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live · 2 fps</span></div>
+        <figcaption class="j-live-caption"></figcaption>
+      </figure>
+      <p class="j-replay-note j-stream-note" hidden></p>
+      <p class="j-replay-note j-page-hint">Waiting for the browser. The replay appears here when the turn ends.</p>
+    </div>
+    <% } else { %>
+    <div id="<%= slot %>" class="j-replay-slot" hx-get="<%= prefix %>/replay?settled=1" hx-trigger="load" hx-swap="outerHTML"></div>
+    <% } %>
+  </main>
+  <div id="j-toast" class="j-toast" role="status" aria-live="polite"></div>
+</body>
+</html>
