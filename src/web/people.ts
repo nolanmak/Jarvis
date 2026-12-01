@@ -145,7 +145,7 @@ function readPages(wikiDir: string, signature: string): Snapshot {
   return { signature, pages };
 }
 
-const isLive = (p: Page) => p.data.status !== "deprecated";
+const isLive = (p: Page) => p.data.status !== "deprecated" && p.data.status !== "draft" && !p.data.redirect;
 
 // ---------------------------------------------------------------------------
 // SSE: person-page change watcher (poll; starts with the first subscriber)
