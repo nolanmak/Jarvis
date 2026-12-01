@@ -1,0 +1,13 @@
+<%# A finished turn's "Show work": its activity (tool calls, notes, browser), loaded
+    by web.js when first opened. hx-preserve keeps it open across log refreshes. %>
+<details id="trace-<%= turnId %>" class="j-trace" hx-preserve data-activity="/web/turns/<%= encodeURIComponent(turnId) %>/activity">
+  <summary class="j-trace-summary"><span class="j-trace-label">Show work</span><span class="j-trace-meta"></span></summary>
+  <div class="j-live j-live-static">
+    <div class="j-live-stats"></div>
+    <figure class="j-live-screen" hidden>
+      <div class="j-live-frame"><img alt="Jarvis's browser at the end of the turn" decoding="async" referrerpolicy="no-referrer"></div>
+      <figcaption class="j-live-caption"></figcaption>
+    </figure>
+    <ol class="j-steps"></ol>
+  </div>
+</details>
