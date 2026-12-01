@@ -86,11 +86,17 @@ impl<H: ChatHistory> ConversationSource for WhatsappConversationSource<H> {
         if !is_device_account(request.account_id.as_deref()) || request.thread_id.is_empty() {
             return Ok(Vec::new());
         }
-        let messages = self
+        let messages = match self
             .history
             .history(&request.thread_id, HISTORY_WINDOW)
             .await
-            .map_err(source_error)?;
+        {
+            Ok(messages) => messages,
+            // The sidecar keeps no history to give: nothing failed, the
+            // stored rows are the whole view.
+            Err(e) if history_not_stored(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(source_error(e)),
+        };
         let mut rows: Vec<ViewMessage> = messages
             .into_iter()
             .filter(|m| m.chat.bare() == request.thread_id)
@@ -141,6 +147,11 @@ fn view_message(m: WaMessage) -> Option<ViewMessage> {
     })
 }
 
+/// The sidecar answers `Unavailable` only when it stores no chat history.
+fn history_not_stored(e: &WaError) -> bool {
+    matches!(e, WaError::Sidecar { kind, .. } if kind == "Unavailable")
+}
+
 fn source_error(e: WaError) -> SourceError {
     match e {
         WaError::NotConnected { .. } => {
@@ -152,7 +163,7 @@ fn source_error(e: WaError) -> SourceError {
         }
         WaError::Sidecar { kind, message } => match kind.as_str() {
             "NotPaired" => SourceError::AuthExpired,
-            "NotConnected" | "Unavailable" => SourceError::Unavailable(message),
+            "NotConnected" => SourceError::Unavailable(message),
             _ => SourceError::Other(format!("{kind}: {message}")),
         },
         other => SourceError::Other(other.to_string()),
@@ -330,8 +341,8 @@ mod tests {
             (WaError::Timeout, "unavailable"),
             (
                 WaError::Sidecar {
-                    kind: "Unavailable".into(),
-                    message: "chat history is not stored by this sidecar".into(),
+                    kind: "NotConnected".into(),
+                    message: "not connected".into(),
                 },
                 "unavailable",
             ),
@@ -355,6 +366,19 @@ mod tests {
             }
             assert_eq!(fake.calls.lock().unwrap().len(), 1, "never retried");
         }
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_without_stored_history_is_an_empty_answer_not_a_failure() {
+        let fake = Fake::new(Err(WaError::Sidecar {
+            kind: "Unavailable".into(),
+            message: "chat history is not stored by this sidecar".into(),
+        }));
+        let got = WhatsappConversationSource::new(&fake)
+            .fetch(&request(i64::MAX, 50))
+            .await
+            .unwrap();
+        assert!(got.is_empty());
     }
 
     #[tokio::test]
