@@ -52,6 +52,8 @@ enum Op {
         action_id: String,
         verb: String,
         note: Option<String>,
+        /// `fill_ask` only (#2818): one answer per open ask, in order.
+        answers: Option<Vec<String>>,
         when: Option<String>,
     },
 }
@@ -135,12 +137,23 @@ impl WebOps for WebSurface {
             action_id,
             verb,
             note,
+            answers,
             when,
         } = op
         {
             let Some(actions) = &self.actions else {
                 return Err(OpError::new("internal", "approvals are not available"));
             };
+            if verb == "fill_ask" {
+                let answers = answers.unwrap_or_default();
+                return crate::web_fill_ask::fill_ask(
+                    &self.store,
+                    actions.as_ref(),
+                    &action_id,
+                    &answers,
+                )
+                .await;
+            }
             return resolve_action(
                 actions.as_ref(),
                 &action_id,
