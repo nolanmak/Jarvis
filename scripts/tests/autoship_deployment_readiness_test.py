@@ -15,6 +15,25 @@ def write(path,value):
     path.write_text(json.dumps(value));path.chmod(0o600)
 
 class DeploymentTests(unittest.TestCase):
+    def test_daemon_only_role_reports_worker_remote_without_expected_active(self):
+        # #3037 — the worker runs on another host: nothing local to compare,
+        # and an enabled daemon must not make the absent worker "expected".
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);receipts=root/'receipts';receipts.mkdir(mode=0o700)
+            write(receipts/'daemon.json',{'version':1,'role':'daemon','pid':os.getpid(),'config':{'AUGMENTAGENT_AUTOPR':'1'}})
+            selection=root/'selection.env';selection.write_text('AUGMENTAGENT_NATIVE_VM_POLICY="/missing"\n')
+            with patch.object(m,'snapshot',side_effect=AssertionError('no snapshot on a daemon-only host')):
+                report=m.inspect(Path(sys.executable),selection,receipts,lambda role:0,host_role='daemon-only')
+            self.assertEqual((report['status'],report['matches'],report['expected_active'],report['live_verified'],report['services']),
+                             ('worker-remote',False,False,False,{}))
+            script=subprocess.run([sys.executable,'-I',str(Path(m.__file__)),'--binary',sys.executable,'--selection',str(selection),
+                '--receipts',str(receipts),'--host-role','daemon-only'],capture_output=True,text=True,timeout=30)
+            self.assertEqual(script.returncode,0,script.stderr)
+            self.assertEqual(json.loads(script.stdout)['status'],'worker-remote')
+            rejected=subprocess.run([sys.executable,'-I',str(Path(m.__file__)),'--receipts',str(receipts),'--host-role','remote'],
+                capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(rejected.returncode,0)
+
     @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
     def test_workflow_store_uses_effective_worker_receipt_and_rejects_stale_or_changed_process(self):
         with tempfile.TemporaryDirectory() as temporary:
