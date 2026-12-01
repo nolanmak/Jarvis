@@ -701,6 +701,7 @@ impl SweepGuard {
         };
         let existing = store.snapshot(&id)?;
         if issue.is_none() && existing.is_none() {
+            info!(pr, workflow = %id, "merge sweep lease declined: no workflow owns this PR");
             return Ok(None);
         }
         let binding = existing
@@ -719,6 +720,7 @@ impl SweepGuard {
             LEASE_MS,
         )?
         else {
+            info!(pr, workflow = %id, "merge sweep lease declined: workflow busy (another holder owns the lease)");
             return Ok(None);
         };
         // #2592: everything between the claim and the guard that owns it must
@@ -743,6 +745,7 @@ impl SweepGuard {
         // worker. Re-claiming it every tick only re-invalidated it and kept the
         // worker from running that verification; the worker's result decides.
         if existing.is_some_and(|s| s.checkpoint.next.action == "reverify_candidate") {
+            info!(pr, workflow = id, "merge sweep lease declined: awaiting the worker's queued reverification");
             return Ok(None);
         }
         // Bind merge metadata to the protected review that granted authority,
@@ -769,6 +772,14 @@ impl SweepGuard {
             true
         };
         if !authorized {
+            let why = if binding.head != head {
+                format!("workflow is bound to head {} but the PR head is {head}", binding.head)
+            } else if nightly {
+                "no recorded approval for this head".to_string()
+            } else {
+                "recorded review does not approve this head".to_string()
+            };
+            info!(pr, workflow = id, "merge sweep lease declined: {why}");
             return Ok(None);
         }
         store.attach_pr_in_repo(lease, repository, pr, now)?;
@@ -3162,6 +3173,26 @@ async fn git_evidence(worktree: &Path, args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2800: "workflow busy or approval evidence changed" hid three causes
+    /// (#2788 awaiting reverification, #2786 bound to an unpushed head, a held
+    /// lease). Every sweep-lease decline says which one it is.
+    #[test]
+    fn every_sweep_lease_decline_logs_its_reason() {
+        let src = include_str!("self_improve_workflow.rs");
+        let start = src.find("    fn acquire_source_at(").expect("sweep lease acquisition");
+        let end = start + src[start..].find("    fn finish_acquire(").expect("acquisition ends");
+        let body = &src[start..end];
+        let declines: Vec<usize> = body.match_indices("return Ok(None);").map(|(i, _)| i).collect();
+        assert!(declines.len() >= 4, "acquisition and authorization declines are all inspected");
+        for at in declines {
+            let before = &body[..at];
+            let line_start = before.rfind("info!(").expect("a decline with no log at all");
+            assert!(body[line_start..at].contains("merge sweep lease declined:")
+                && body[line_start..at].matches(';').count() == 1,
+                "decline without its own reason: {}", &body[at.saturating_sub(160)..at]);
+        }
+    }
 
     fn plan_repo()->tempfile::TempDir {
         let root=augmentagent_test_support::canonical_tempdir("workflow-plan-repo-").unwrap();
