@@ -25,7 +25,10 @@ kind: person | thread | project
 key: <slug matching filename>
 created: <ISO date>
 updated: <ISO date>
-sources: [<messageId>, ...]   # cite every message that contributed
+sources:
+  - id: source-1
+    resource: "jarvis:source/<URI-encoded-messageId>"
+    x-jarvis-message-id: "<messageId>"
 identities:                    # person pages only; optional, omit block if empty
   email: [<addr>, ...]         # array — people often use multiple addresses
   linkedin: <urn>              # scalar — one account per platform is the norm
@@ -99,7 +102,7 @@ Do exactly this, in order:
 ## Hard rules
 
 - **Never invent facts.** If the email doesn't state something explicitly, do not write it. "Infer" is allowed for tone and formatting, not for dates, names, URLs, job titles, or commitments.
-- **Cite sources.** Every claim that came from an email must be attributable via the `sources:` frontmatter. Prefer inline `(m: <messageId>)` citations when a specific claim needs pinpointing.
+- **Cite sources.** Every claim that came from an email must be attributable via the `sources:` frontmatter and its per-claim footnote. Keep existing inline `(m: <messageId>)` citations intact.
 - **Edit, don't rewrite.** When updating an existing page, preserve content you don't have new information about. Only rewrite a section if the new email contradicts it — and then note the contradiction and the superseded claim.
 - **Never edit `index.md`.** It is a derived file, regenerated from the pages on disk after every ingest — any edit you make is overwritten.
 - **Never delete pages** during ingest. If content is stale, note that inline; the periodic lint pass handles cleanup.
