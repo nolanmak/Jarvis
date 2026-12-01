@@ -278,6 +278,11 @@ async fn job_persists_ten_facts_in_agent_order_writes_note_and_reruns_as_no_op()
         .join(format!("phone/calls/2026-01-01-{}.md", &id[..8]));
     let body = std::fs::read_to_string(&note).expect("summary note at the dated path");
     assert!(body.contains("Planned the week."), "{body}");
+    // #3094 — the note write is recorded as a wiki touch, no summary text.
+    let touches = f.store.wiki_touches_since(0, 10).unwrap();
+    let touch = (touches[0].path.as_str(), touches[0].kind.as_str(), touches[0].actor.as_str());
+    let path = format!("phone/calls/2026-01-01-{}.md", &id[..8]);
+    assert_eq!((touches.len(), touch), (1, (path.as_str(), "write", "phone_memory")));
     let stored = f.store.phone_recent_call_summaries("canonical-owner", 3).unwrap();
     assert!(stored[0].chars().count() <= 800);
     let rows = (jobs(&f.store), facts(&f.store));
