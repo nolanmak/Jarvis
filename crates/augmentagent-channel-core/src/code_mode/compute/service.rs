@@ -219,14 +219,34 @@ impl Drop for CallGuard<'_> {
     }
 }
 
+/// A helper process together with the handle that signals exactly it. Absent
+/// when a disabled task is denied in the host and owns no helper at all.
+struct Backend {
+    helper: Mutex<Helper>,
+    owner: ProcessOwner,
+}
+
 pub struct ComputeService {
     budget: TaskBudget,
     config: ServiceConfig,
     inputs: BTreeMap<String, String>,
-    helper: Mutex<Helper>,
-    owner: ProcessOwner,
+    backend: Option<Backend>,
+    // A denied task has no helper to hold its terminal state, so the host
+    // records the close here and refuses later calls exactly as a helper does.
+    closed: AtomicBool,
     cancelled: AtomicBool,
     cleanup_deadline: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+
+/// The helper's structured denial, returned by the host when a task owns no
+/// helper. No request field reaches it, so nothing from the generated program
+/// can appear here.
+fn disabled_result() -> Value {
+    json!({"ok":false, "runner":"none", "executionId":uuid::Uuid::new_v4().simple().to_string(),
+        "exitCode":null, "stdout":"", "stderr":"", "dependencyLock":[],
+        "environmentReused":false, "artifacts":[],
+        "error":{"code":"compute_disabled", "message":"Compute is disabled for this context.",
+            "retryable":false}})
 }
 
 fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -307,15 +327,30 @@ impl ComputeService {
         linux: bool,
     ) -> Result<Arc<Self>> {
         anyhow::ensure!(
-            linux,
-            "sandbox_unavailable: compute requires Linux KVM"
-        );
-        anyhow::ensure!(
             (1..=900).contains(&config.policy.call_timeout.as_secs())
                 && (1..=3600).contains(&config.policy.task_timeout.as_secs()),
             "invalid compute host policy"
         );
         let budget = TaskBudget::new(config.policy.clone());
+        if !linux {
+            // The helper needs pidfd ownership and /proc descriptor paths, so
+            // enabled compute still fails closed here. A disabled task is
+            // denied in the host and never needs a helper, a runtime or any
+            // scratch, on this or any other platform.
+            anyhow::ensure!(
+                !config.policy.enabled,
+                "sandbox_unavailable: compute requires Linux KVM"
+            );
+            return Ok(Arc::new(Self {
+                budget,
+                config,
+                inputs: BTreeMap::new(),
+                backend: None,
+                closed: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                cleanup_deadline: std::sync::Mutex::new(None),
+            }));
+        }
         let (helper_parent, helpers, helper_path) = managed_helpers(&config.artifact_root)?;
         for (name, data) in [
             (
@@ -337,6 +372,14 @@ impl ComputeService {
             (
                 "codex-build-vm.py",
                 include_bytes!("../../../../../scripts/codex-build-vm.py").as_slice(),
+            ),
+            (
+                "sandbox_backend.py",
+                include_bytes!("../../../../../scripts/sandbox_backend.py").as_slice(),
+            ),
+            (
+                "gvisor-wrapper.py",
+                include_bytes!("../../../../../scripts/gvisor-wrapper.py").as_slice(),
             ),
             (
                 "build-dependency-proxy.py",
@@ -466,15 +509,18 @@ impl ComputeService {
             budget,
             config,
             inputs,
-            helper: Mutex::new(Helper {
-                child: Some(child),
-                stdin,
-                stdout,
-                finished: None,
-                helpers: Some(helpers),
-                _helper_parent: helper_parent,
+            backend: Some(Backend {
+                helper: Mutex::new(Helper {
+                    child: Some(child),
+                    stdin,
+                    stdout,
+                    finished: None,
+                    helpers: Some(helpers),
+                    _helper_parent: helper_parent,
+                }),
+                owner,
             }),
-            owner,
+            closed: AtomicBool::new(false),
             cancelled,
             cleanup_deadline: std::sync::Mutex::new(None),
         }))
@@ -497,7 +543,9 @@ impl ComputeService {
         self.cancelled.store(true, Ordering::SeqCst);
         self.cleanup_deadline.lock().expect("compute cleanup deadline")
             .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(5));
-        self.owner.terminate();
+        if let Some(backend) = &self.backend {
+            backend.owner.terminate();
+        }
     }
 
     pub async fn execute(&self, request: Value) -> Result<Value> {
@@ -514,6 +562,12 @@ impl ComputeService {
                     RequestError::BadArgs
                 }
             })?;
+        let Some(backend) = &self.backend else {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(RequestError::Cancelled.into());
+            }
+            return Ok(disabled_result());
+        };
         // The helper stops user work at the shared deadline. Keep the response
         // reader alive for its fixed cleanup allowance, instead of dropping a
         // partial frame at the instant the helper starts terminating the VM.
@@ -525,13 +579,13 @@ impl ComputeService {
         }
         bytes.push(b'\n');
         let mut guard = CallGuard {
-            owner: &self.owner,
+            owner: &backend.owner,
             cancelled: &self.cancelled,
             cleanup_deadline: Some(&self.cleanup_deadline),
             armed: true,
         };
         let operation = async {
-            let mut helper = self.helper.lock().await;
+            let mut helper = backend.helper.lock().await;
             if helper.finished.is_some() {
                 return Err(RequestError::Cancelled.into());
             }
@@ -550,7 +604,7 @@ impl ComputeService {
                     .cleanup_deadline
                     .lock()
                     .expect("compute cleanup deadline") = Some(watchdog);
-                self.owner.kill();
+                backend.owner.kill();
                 return Err(RequestError::Timeout.into());
             }
         };
@@ -577,7 +631,14 @@ impl ComputeService {
 
     /// Complete cleanup before exporting artifacts or reporting successful QA.
     pub async fn finish(&self) -> Result<Value> {
-        let mut helper = self.helper.lock().await;
+        let Some(backend) = &self.backend else {
+            // A denied task started no helper, no VM and no scratch, so this
+            // receipt is verified by construction and repeatable.
+            self.closed.store(true, Ordering::SeqCst);
+            return Ok(json!({"closed":true, "cleanupVerified":true,
+                "cancelled":self.cancelled.load(Ordering::SeqCst), "records":[]}));
+        };
+        let mut helper = backend.helper.lock().await;
         if let Some(value) = &helper.finished {
             return Ok(value.clone());
         }
@@ -592,7 +653,7 @@ impl ComputeService {
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(5));
         let operation = async {
             let receipt = if cancelled {
-                self.owner.terminate();
+                backend.owner.terminate();
                 Value::Null
             } else {
                 helper.stdin.write_all(b"{\"close\":true}\n").await?;
@@ -606,7 +667,7 @@ impl ComputeService {
                     match tokio::time::timeout_at(deadline - Duration::from_secs(2), child.wait()).await {
                         Ok(status) => status?,
                         Err(_) => {
-                            self.owner.kill();
+                            backend.owner.kill();
                             child.wait().await?
                         }
                     }
@@ -659,7 +720,9 @@ impl Drop for ComputeService {
     fn drop(&mut self) {
         // Do not SIGKILL here: the helper's SIGTERM handler owns VM shutdown
         // and scratch removal. Its supervisor also handles parent death.
-        self.owner.terminate();
+        if let Some(backend) = &self.backend {
+            backend.owner.terminate();
+        }
     }
 }
 
@@ -688,5 +751,63 @@ mod platform_tests {
         assert_eq!(std::fs::read(sentinel).unwrap(), b"unchanged");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1,
             "unsupported-platform startup created runtime files");
+    }
+
+    #[tokio::test]
+    async fn disabled_policy_denies_locally_without_a_helper_on_any_platform() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            policy: ComputePolicy { enabled: false, call_timeout: Duration::from_secs(600),
+                task_timeout: Duration::from_secs(1800) },
+            runtime: root.path().join("missing-runtime"),
+            scratch_root: root.path().join("must-not-create-scratch"),
+            artifact_root: root.path().join("must-not-create-artifacts"),
+            pip_runtime: None,
+            input_files: BTreeMap::from([("sheet".into(), root.path().join("missing-input"))]),
+            scratch_limits: None,
+        };
+        let service = ComputeService::start_on_platform(config, std::future::pending(), false)
+            .await.expect("a disabled task needs no helper, runtime or scratch");
+        assert!(service.inputs().is_empty(), "denied task exposed input capabilities");
+        let result = service
+            .execute(json!({"runtime":"python","dependencies":[],"code":"SOURCE_CANARY"}))
+            .await
+            .unwrap();
+        assert_eq!(result["error"]["code"], "compute_disabled");
+        assert_eq!(result["runner"], "none");
+        assert_eq!(result["ok"], false);
+        assert!(!result.to_string().contains("SOURCE_CANARY"));
+        assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
+        service.cancel();
+        let receipt = service.finish().await.unwrap();
+        assert_eq!(receipt["cleanupVerified"], true);
+        assert_eq!(receipt["cancelled"], true);
+        assert!(service.execute(json!({})).await.is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0,
+            "denied startup created runtime files");
+    }
+
+    #[tokio::test]
+    async fn closed_denial_refuses_later_calls_like_a_helper_backed_task() {
+        let root = tempfile::tempdir().unwrap();
+        let config = ServiceConfig {
+            policy: ComputePolicy { enabled: false, call_timeout: Duration::from_secs(600),
+                task_timeout: Duration::from_secs(1800) },
+            runtime: root.path().join("missing-runtime"),
+            scratch_root: root.path().join("must-not-create-scratch"),
+            artifact_root: root.path().join("must-not-create-artifacts"),
+            pip_runtime: None,
+            input_files: BTreeMap::new(),
+            scratch_limits: None,
+        };
+        let service = ComputeService::start_on_platform(config, std::future::pending(), false)
+            .await.unwrap();
+        let request = json!({"runtime":"python","dependencies":[],"code":"print(1)"});
+        assert_eq!(service.execute(request.clone()).await.unwrap()["error"]["code"],
+            "compute_disabled");
+        assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
+        let error = service.execute(request).await.err().expect("a closed task takes no calls");
+        assert!(matches!(error.downcast_ref(), Some(RequestError::Cancelled)), "{error}");
+        assert_eq!(service.finish().await.unwrap()["cleanupVerified"], true);
     }
 }

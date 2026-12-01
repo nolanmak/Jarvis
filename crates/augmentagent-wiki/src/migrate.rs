@@ -172,7 +172,10 @@ pub fn parse_sources(fm: &str) -> BTreeSet<String> {
         return BTreeSet::new();
     };
     seq.iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .filter_map(|value| {
+            value.as_str().or_else(|| value.get("x-jarvis-message-id").and_then(Value::as_str))
+        })
+        .map(str::to_owned)
         .collect()
 }
 
@@ -335,6 +338,23 @@ mod tests {
     fn classify_does_not_false_positive_on_substring_keys() {
         let page = "---\nkind: person\nkey: x\neventsource: foo\n---\n\nbody\n";
         assert_eq!(classify(page), MigrationDecision::Eligible);
+    }
+
+    #[test]
+    fn parse_sources_keeps_legacy_and_okf_message_ids() {
+        let fm = r#"
+sources:
+  - legacy-message
+  - id: linked-source
+    resource: jarvis:source/new-message
+    x-jarvis-message-id: new-message
+  - id: external-article
+    resource: https://example.com/article
+"#;
+        assert_eq!(
+            parse_sources(fm),
+            ["legacy-message".to_string(), "new-message".to_string()].into()
+        );
     }
 
     #[test]

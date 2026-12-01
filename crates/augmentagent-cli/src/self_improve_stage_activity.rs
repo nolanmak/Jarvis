@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn protected_native_tool_updates_its_workflow_after_model_admission() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("stage-activity-").unwrap();
         let repo = root.path().join("repo");
         let state = root.path().join("state");
         std::fs::create_dir(&repo).unwrap();

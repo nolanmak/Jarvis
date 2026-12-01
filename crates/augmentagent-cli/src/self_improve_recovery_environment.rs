@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn original_environment_matches_installed_controls_and_ignores_candidate_edits() {
-        let root=tempfile::tempdir_in("/tmp").unwrap();let root=root.path();
+        let root=augmentagent_test_support::canonical_tempdir("recovery-environment-").unwrap();let root=root.path();
         git(root,&["init","-q"]);
         for path in [".cargo","crates/a/.cargo","target/ignored","node_modules/ignored"] {std::fs::create_dir_all(root.join(path)).unwrap();}
         let original:BTreeMap<String,String>=BTreeMap::from([
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn original_environment_ignores_local_git_replacements() {
-        let root=tempfile::tempdir_in("/tmp").unwrap();let root=root.path();git(root,&["init","-q"]);
+        let root=augmentagent_test_support::canonical_tempdir("recovery-environment-").unwrap();let root=root.path();git(root,&["init","-q"]);
         std::fs::write(root.join("Cargo.lock"),"original lock\n").unwrap();git(root,&["add","."]);
         git(root,&["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","commit","-qm","original"]);
         let base=git(root,&["rev-parse","HEAD"]);let expected=environment_id(root).unwrap();
@@ -112,7 +112,7 @@ mod tests {
     #[test]
     fn original_environment_rejects_symlink_controls_and_overlay_parents() {
         for direct in [false,true] {
-            let root=tempfile::tempdir_in("/tmp").unwrap();let root=root.path();git(root,&["init","-q"]);
+            let root=augmentagent_test_support::canonical_tempdir("recovery-environment-").unwrap();let root=root.path();git(root,&["init","-q"]);
             std::fs::create_dir(root.join("actual")).unwrap();
             std::fs::write(root.join("actual/config.toml"),"[build]\njobs=1\n").unwrap();
             std::os::unix::fs::symlink(if direct {"actual/config.toml"}else{"actual"},root.join(if direct {"Cargo.toml"}else{".cargo"})).unwrap();
