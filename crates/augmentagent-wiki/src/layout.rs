@@ -31,6 +31,10 @@ impl WikiLayout {
         self.root.join("people")
     }
 
+    pub fn orgs_dir(&self) -> PathBuf {
+        self.root.join("orgs")
+    }
+
     pub fn threads_dir(&self) -> PathBuf {
         self.root.join("threads")
     }
@@ -64,12 +68,13 @@ impl WikiLayout {
     /// Idempotent — safe to call every startup.
     pub fn bootstrap(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(self.people_dir())?;
+        std::fs::create_dir_all(self.orgs_dir())?;
         std::fs::create_dir_all(self.threads_dir())?;
         std::fs::create_dir_all(self.projects_dir())?;
         if !self.index().exists() {
             std::fs::write(
                 self.index(),
-                "# Wiki Index\n\n*Auto-maintained by AugmentAgent. Do not edit by hand.*\n\n## People\n\n## Threads\n\n## Projects\n",
+                "# Wiki Index\n\n*Auto-maintained by AugmentAgent. Do not edit by hand.*\n\n## People\n\n## Organizations\n\n## Threads\n\n## Projects\n",
             )?;
         }
         if !self.log().exists() {
@@ -108,6 +113,7 @@ mod tests {
         let (_d, layout) = td();
         layout.bootstrap().unwrap();
         assert!(layout.people_dir().is_dir());
+        assert!(layout.orgs_dir().is_dir());
         assert!(layout.threads_dir().is_dir());
         assert!(layout.projects_dir().is_dir());
         assert!(layout.index().is_file());
