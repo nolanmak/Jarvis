@@ -5411,6 +5411,21 @@ impl Store {
         Ok(hit.is_some())
     }
 
+    /// Source-backed evidence of a sent reply in this Gmail account and thread.
+    pub fn gmail_thread_has_owner_send(&self, entity_id: &str, thread_id: &str) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM outbound_thread_log WHERE entity_id = ?1 AND thread_id = ?2
+                     UNION ALL
+                     SELECT 1 FROM self_sent_messages WHERE entity_id = ?1 AND thread_id = ?2
+                 )",
+                params![entity_id, thread_id],
+                |row| row.get(0),
+            )
+        })
+    }
+
     /// Load a single action row plus its email body. Used by the Discord
     /// event handler on approve/revise/skip clicks to reconstruct context.
     pub fn get_action_with_email(&self, action_id: &str) -> StoreResult<Option<ActionWithEmail>> {
