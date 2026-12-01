@@ -520,6 +520,12 @@ impl AutonomyGate {
                 if let Some(rule) = crate::registry::content_floor_hit(&text) {
                     return hold(Reason::ContentFloor, c, Some(format!("rule: {rule}")));
                 }
+                // 11b. Inbound trust D11: an auto-sent reply may only carry
+                // links the contact sent in this message; any other link
+                // (link_context, or one the model added) goes to a card.
+                if let Some(domain) = foreign_link(&text, &input.email.body) {
+                    return hold(Reason::ContentFloor, c, Some(format!("rule: link to {domain} the contact did not send")));
+                }
                 if text.is_empty() {
                     return hold(Reason::EvidenceIncomplete, c, Some("empty draft".into()));
                 }
@@ -706,3 +712,27 @@ pub fn admit(store: &Store, ready: &ReadyPlan, now_ms: i64, dry_run: bool) -> Ad
         }
     }
 }
+
+/// The first link domain in `draft` that does not appear in `inbound`.
+pub(crate) fn foreign_link(draft: &str, inbound: &str) -> Option<String> {
+    let sent: std::collections::BTreeSet<String> =
+        augmentagent_trust::urls::extract(inbound).into_iter().map(|f| f.domain).collect();
+    augmentagent_trust::urls::extract(draft)
+        .into_iter()
+        .map(|f| f.domain)
+        .find(|domain| !sent.contains(domain))
+}
+
+#[cfg(test)]
+mod inbound_trust_link_rule {
+    use super::foreign_link;
+
+    #[test]
+    fn auto_sent_replies_only_echo_links_the_contact_sent() {
+        assert_eq!(foreign_link("see you at 8", "dinner?"), None);
+        assert_eq!(foreign_link("here: https://maps.example.com/x", "where? maps.example.com/x"), None);
+        assert_eq!(foreign_link("book at https://evil.example.org/pay", "dinner?").as_deref(), Some("example.org"));
+        assert_eq!(foreign_link("try hxxps://evil[.]example[.]org", "hi").as_deref(), Some("example.org"));
+    }
+}
+

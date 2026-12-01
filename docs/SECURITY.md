@@ -149,3 +149,16 @@ Jarvis's autonomous self-improvement publisher performs the same check before
 any configured-public `git push`: it refuses if the installed common Git hook
 does not invoke `ccat-public-push-gate.sh`. This preserves the normal hook's
 deterministic scan, calibration check, CCat call, and receipt verification.
+
+## Inbound content
+
+Messages arriving by iMessage and Gmail are classified at ingest
+(`trusted`, `known`, `bulk`, `unknown`, `junk`, `scam`) from platform
+signals: Apple's junk filter, Gmail labels and DMARC/ARC results, Contacts,
+whether the owner has written to the sender, and the autonomy trusted
+contacts. Junk and scam never reach a model; links from senders the owner
+does not know are defanged for unattended agents, never fetched, and refused
+by a PreToolUse hook and the compose commands if an agent tries to send or
+save them. The owner reviews and overrides with `augmentagent inbound …`.
+Design and decisions: [INBOUND-TRUST.md](INBOUND-TRUST.md).
+

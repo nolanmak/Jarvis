@@ -38,6 +38,7 @@ proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
 augmentagent-finance = { path = "../augmentagent-finance" }
 augmentagent-phone = { path = "../augmentagent-phone" }
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-autonomy = { path = "../augmentagent-autonomy" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
 augmentagent-channel-reddit = { path = "../augmentagent-channel-reddit" }

@@ -457,6 +457,19 @@ impl Store {
         })?)
     }
 
+    /// `(junk, scam)` messages decided since `since_ms`, for the digest line
+    /// (D15). Counts only; no text leaves the store.
+    pub fn quarantined_counts_since(&self, since_ms: i64) -> StoreResult<(i64, i64)> {
+        Ok(self.with_conn(|c| {
+            c.query_row(
+                "SELECT COALESCE(SUM(level = 'junk'), 0), COALESCE(SUM(level = 'scam'), 0)
+                 FROM message_trust WHERE decided_at_ms >= ?1",
+                [since_ms],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })?)
+    }
+
     /// Drop provenance older than `cutoff_ms` (D12: 90 days).
     pub fn prune_link_provenance(&self, cutoff_ms: i64) -> StoreResult<usize> {
         Ok(self.with_conn(|c| c.execute("DELETE FROM link_provenance WHERE recorded_at_ms < ?1", [cutoff_ms]))?)

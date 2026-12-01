@@ -176,6 +176,7 @@ mod ops_archive;
 mod newsletter;
 mod notify;
 mod loop_cmd;
+mod inbound_cmd;
 mod loops;
 mod platform;
 mod research;
@@ -432,6 +433,12 @@ enum Cmd {
     Journal {
         #[command(subcommand)]
         op: JournalOp,
+    },
+    /// Inbound trust (docs/INBOUND-TRUST.md): withheld messages, owner
+    /// overrides, the backfill, and the hook acting agents run.
+    Inbound {
+        #[command(subcommand)]
+        op: inbound_cmd::Op,
     },
     /// iMessage history bundle → KB (#882). Opt-in: inert unless
     /// AUGMENTAGENT_IMESSAGE_REPO_DIR points at the bundle repo.
@@ -3286,6 +3293,17 @@ async fn drain_daemon_tasks(
     })
 }
 
+/// The database the daemon uses, absolute, for tool subprocesses (the
+/// inbound hook) that run with another working directory.
+fn daemon_db_path() -> PathBuf {
+    let db = std::env::var("AUGMENTAGENT_DB").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("data.db"));
+    if db.is_absolute() {
+        db
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&db)).unwrap_or(db)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -4869,6 +4887,24 @@ async fn main() -> Result<()> {
                 // staleness in #449. Opt out with
                 // AUGMENTAGENT_OUTBOUND_OBSERVER=0. Self-disables on
                 // Gmail-less ("--no-email") tenants.
+                // Inbound trust D4 — re-classify verdicts from an older
+                // classifier version (and anything never classified) once per
+                // start, off the async runtime; resumable because it selects
+                // only stale rows. Also prunes 90-day-old link provenance.
+                {
+                    let sweep_store = Arc::clone(&store);
+                    tokio::task::spawn_blocking(move || {
+                        match inbound_cmd::backfill(&sweep_store, 365, true, None) {
+                            Ok((g, i)) if g + i > 0 => info!(gmail = g, imessage = i, "inbound trust: startup sweep classified messages"),
+                            Ok(_) => {}
+                            Err(e) => warn!("inbound trust: startup sweep failed: {e:#}"),
+                        }
+                        let cutoff = chrono::Utc::now().timestamp_millis() - 90 * 86_400_000;
+                        if let Err(e) = sweep_store.prune_link_provenance(cutoff) {
+                            warn!("inbound trust: provenance prune failed: {e:#}");
+                        }
+                    });
+                }
                 let outbound_enabled = std::env::var("AUGMENTAGENT_OUTBOUND_OBSERVER")
                     .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                     .unwrap_or(true);
@@ -5491,6 +5527,7 @@ async fn main() -> Result<()> {
         Cmd::WhatsappHistory { op } => whatsapp_history::policy_command(&store, &op),
         Cmd::Messages { op } => messages_cmd::run(store, op, cli.wiki_dir.clone()).await,
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
+        Cmd::Inbound { op } => inbound_cmd::run(&store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
         Cmd::AppleNotes { op } => match op {
@@ -7833,6 +7870,7 @@ async fn run_gmail_compose(
     let cc = normalize_recipients("--cc", &cc)?;
     let bcc = normalize_recipients("--bcc", &bcc)?;
     let body = read_body(body, body_file)?;
+    inbound_cmd::refuse_low_trust_links(&store, &format!("{subject}\n{body}"))?;
     // #994 — the inbound is read here, ahead of the body gate, so a reply
     // is held to the recipient's own casing before any Gmail write.
     let inbound = read_optional_body(reply_to_body, reply_to_body_file)?;
@@ -10021,6 +10059,19 @@ async fn run_digest(
         Ok(None) => {}
         Err(error) => warn!("LinkedIn session state unavailable for the digest: {error:#}"),
     }
+    // Inbound trust D15 — appended after composition, like the LinkedIn
+    // line: counts only, so no attacker-written text reaches the digest model.
+    match store.quarantined_counts_since(since_ms) {
+        Ok((junk, scam)) if junk + scam > 0 => {
+            let mut line = format!("{} messages withheld ({junk} junk, {scam} possible scam); run `augmentagent inbound list`.", junk + scam);
+            if scam > 0 {
+                line = format!("⚠ {line} Possible scams: `augmentagent inbound list --level scam`.");
+            }
+            digest = format!("{}\n\n{line}", digest.trim_end());
+        }
+        Ok(_) => {}
+        Err(error) => warn!("inbound trust counts unavailable for the digest: {error:#}"),
+    }
 
     println!("{digest}");
 
@@ -12194,6 +12245,16 @@ impl QueryHandler for WikiQuerier {
             }
         }
 
+        // Inbound trust D9/D10 — the agent's tools know its session and
+        // whether the owner is in the turn; the hook checks outbound links.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &ctx.session_id,
+            ctx.owner_authorized,
+            &daemon_db_path(),
+        );
+
         // #1288 — per-turn environment from the surface running this turn
         // (Slack's inbound file directory, which the scope guard and the
         // Codex bridge grant read-only). Empty for Discord turns.
@@ -12798,6 +12859,15 @@ impl LoopRunner for LoopReasonerRunner {
     ) -> anyhow::Result<String> {
         let mut opts = ask_opts(self.wiki_root.clone(), self.repo_root.clone());
         opts.session_id = Some(request_id.to_string());
+        // Inbound trust D10 — loops are unattended: memory tools defang an
+        // unknown sender's links and the hook refuses to fetch or send them.
+        augmentagent_channel_core::reasoner::install_trust_guard(
+            &mut opts,
+            &self.repo_root.join("target/release/augmentagent"),
+            &format!("loop:{request_id}"),
+            false,
+            &daemon_db_path(),
+        );
         let mut newsletter_ctx = augmentagent_approval_discord::AuditCtx::empty();
         newsletter_ctx.session_id = request_id.to_string();
         newsletter_ctx.owner_authorized = self.allowed_owner_id.as_deref() == Some(owner);

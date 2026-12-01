@@ -3,6 +3,7 @@
 pub mod classify;
 pub mod gate;
 pub mod handle;
+pub mod hook;
 pub mod record;
 pub mod urls;
 

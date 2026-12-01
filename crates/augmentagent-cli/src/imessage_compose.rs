@@ -659,6 +659,7 @@ pub(crate) async fn run(
     args: &ComposeArgs,
 ) -> anyhow::Result<()> {
     let body = crate::read_body(args.body.clone(), args.body_file.clone())?;
+    crate::inbound_cmd::refuse_low_trust_links(store, &body)?;
     let config = ComposeConfig::from_env(wiki_root);
     let dry_run = args.dry_run || !args.post;
     let send_at_ms = parse_send_at(args.send_at.as_deref(), args.post)?;

@@ -4635,6 +4635,8 @@ impl Store {
             "SELECT fromEmail, subject, triageResult \
              FROM emails \
              WHERE firstSeenAt >= ?1 \
+               AND NOT EXISTS (SELECT 1 FROM message_trust t WHERE t.message_id = emails.messageId \
+                               AND t.level IN ('junk', 'scam')) \
              ORDER BY firstSeenAt DESC \
              LIMIT ?2",
         )?;

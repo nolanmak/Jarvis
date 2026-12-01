@@ -295,6 +295,10 @@ impl AutonomyGate {
             if let Some(rule) = crate::registry::content_floor_hit(text) {
                 return hold(Reason::ContentFloor, Some(format!("rule: {rule}")));
             }
+            // 11b. Inbound trust D11: heartbeat outreach never carries a link.
+            if let Some(found) = augmentagent_trust::urls::extract(text).into_iter().next() {
+                return hold(Reason::ContentFloor, Some(format!("rule: outreach link to {}", found.domain)));
+            }
             // 12. Daily cap (D9); the insert re-checks it atomically.
             match store.autonomous_plans_in_cap_window(&contact.slug, now_ms) {
                 Ok(n) if n >= i64::from(contact.daily_cap) => hold(Reason::DailyCap, None),

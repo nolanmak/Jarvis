@@ -1,6 +1,9 @@
 # Inbound trust: keeping spam, scams and injected instructions away from agents that act
 
-Status: draft spec v4, 2026-11-28. Audits: v1 fresh-eyes + 44-seam check;
+Status: v4, built 2026-11-30 (stages 1–7). The owner CLI is `augmentagent inbound …`
+(`augmentagent trust …` is the unrelated autonomy trusted-contacts command).
+Decisions below describe the build; differences from the v4 draft are noted
+under §9. Audits: v1 fresh-eyes + 44-seam check;
 v2.1 fresh-eyes (30 findings, resolved in v3). v4 rebalances toward utility
 (owner direction 2026-11-28: "the goal is not to remove all risk at the
 price of utility"): quarantine only clear signals, and otherwise act only
@@ -69,7 +72,7 @@ goal below requires otherwise.
 
 - G1. Text of a quarantined message (clear junk/scam signals only, D3)
   ingested after rollout never reaches a model. The owner reads it via
-  `trust show --owner` (D15). Wiki pages written before rollout are out of
+  `inbound show --owner` (D15). Wiki pages written before rollout are out of
   scope (R3).
 - G2. A URL whose domain came from a message ranked `unknown` or lower is
   never fetched by Jarvis (link_context, agent WebFetch), never included in
@@ -95,7 +98,7 @@ goal below requires otherwise.
   senders on the phone.
 - N6. tabagent / computer-use content and navigation.
 - N7. Replaying drafts, cards or wiki ingest for past messages after an
-  upgrade, except one explicit `trust release --reprocess` (D15).
+  upgrade, except one explicit `inbound release --reprocess` (D15).
 - N8. HTML anchor-text vs href mismatch detection, and URL-shortener
   detection (cut: unreliable on stored `text/plain` bodies, and shorteners
   such as t.co appear in legitimate notification mail). Revisit under OT-4.
@@ -209,7 +212,7 @@ goal below requires otherwise.
   - Owner-sent mail: a poller lists `in:sent` (metadata only: To, Cc,
     Date) per connected account every poll cycle and upserts
     `owner_sent_recipients`; iMessage own entries upsert the chat's
-    participant handles. `trust backfill` seeds both from the last 365
+    participant handles. `inbound backfill` seeds both from the last 365
     days and re-fetches labels/auth for stored Gmail mail of the last 365
     days (`format=metadata`, within the Gmail rate budget).
 
@@ -226,9 +229,9 @@ goal below requires otherwise.
   "Links defanged" = every extracted URL rewritten per Glossary; the rest of
   the text unchanged. `skip:trust` = no model call; terminal triage outcome
   recorded and the message marked processed. Alert line, fixed text:
-  "⚠ N possible scam messages withheld; run `augmentagent trust list
+  "⚠ N possible scam messages withheld; run `augmentagent inbound list
   --level scam`". Bulk is still classified (reason codes are useful in
-  `trust list`), but no handling depends on it in v4.
+  `inbound list`), but no handling depends on it in v4.
 
 - **D7. One gate.**
   `trust::view(conn, platform, message_id, purpose, session: Option<&str>) -> TrustedView`;
@@ -275,7 +278,7 @@ goal below requires otherwise.
     from the body (URL extractor) and refuse when any domain is in the
     session's provenance at rank `unknown` or lower, with the message
     "contains a link from an unknown sender; forward it yourself or
-    `trust release` the sender". Wiki Write/Edit is checked the same way by
+    `inbound release` the sender". Wiki Write/Edit is checked the same way by
     the hook.
   - Codex fallback: native web bypasses hooks and the bridge refuses to
     launch when a hook targets web tools (`codex_tools.rs:409`). Acting
@@ -308,17 +311,17 @@ goal below requires otherwise.
   skipped. The batch's synthetic id is never classified.
 
 - **D15. Owner surface** (no preset may reach these; a test asserts no
-  preset Bash pattern matches `trust show`, `trust release`, `trust block`,
+  preset Bash pattern matches `trust show`, `inbound release`, `trust block`,
   `trust revoke` or `--owner`):
   - Digest: "N messages withheld (J junk, S possible scam)" and the D6
     alert line.
-  - `trust list [--level L] [--since 7d]`: metadata view rows.
-  - `trust show <platform> <message_id> --owner`: full text, TTY only.
-  - `trust release <platform> (--sender H | --message ID) [--level known|bulk] [--reprocess]`:
+  - `inbound list [--level L] [--days 7]`: metadata view rows.
+  - `inbound show <platform> <message_id> --owner`: full text, TTY only.
+  - `inbound release <platform> (--sender H | --message ID) [--level known|bulk] [--reprocess]`:
     sets an override. Affects future reads. `--reprocess` (message only)
     re-queues that one message for triage once.
-  - `trust block <platform> (--sender H | --message ID)`: override `junk`.
-  - `trust revoke <platform> (--sender H | --message ID)`: deletes the
+  - `inbound block <platform> (--sender H | --message ID)`: override `junk`.
+  - `inbound revoke <platform> (--sender H | --message ID)`: deletes the
     override.
   All write `trust_override_log` with `actor = owner` and trigger D4.
 
@@ -360,7 +363,7 @@ goal below requires otherwise.
    `owner_sent_recipients`. Exit: each field lands in fixtures.
 2. **Classifier.** `trust::sender_handle` (short-code case),
    `trust::classify` (D3, Appendix A, version + hash test), ingest hook
-   (D1), `trust backfill`, D4 events. Exit: test per reason code;
+   (D1), `inbound backfill`, D4 events. Exit: test per reason code;
    group-chat stranger stays `unknown`; a sender override does not clear
    `dmarc_fail`; a trusted contact in an `is_filtered = 2` chat stays
    `trusted`; backfill on a DB copy prints level counts.
@@ -386,6 +389,43 @@ goal below requires otherwise.
    survive reclassification; `--reprocess` triages once; preset test proves
    no agent can reach these commands.
 7. **Docs.** `docs/SECURITY.md` gains "Inbound content" pointing here.
+
+## 9. Build notes (where the build refines the spec)
+
+- **CLI name.** The owner surface is `augmentagent inbound list|show|release|block|revoke|backfill`
+  and the hook is `augmentagent inbound hook`, because `augmentagent trust`
+  already manages autonomy trusted contacts.
+- **Crate.** Everything lives in `crates/augmentagent-trust`: `classify`
+  (D3, `CLASSIFIER_VERSION` pinned to a hash of Appendix A), `urls` (the one
+  extractor; defang/strip), `handle` (trust handles; registrable domains use a
+  small built-in list of multi-label suffixes instead of the full public
+  suffix list, which can only over-group, i.e. block more), `record` (signals
+  from the store, verdicts, D4 upgrades), `gate` (D6 views, provenance,
+  `gate_json` for memory tools), `hook` (D10).
+- **Marker.** The gate decides what text is shown; wrapping it in the
+  untrusted-data marker stays with the existing prompt builders
+  (`sanitize_untrusted`), which already do it.
+- **Scope of gating (N3).** Triage, drafts, cards, link fetch and wiki
+  ingest are gated only for classified platforms (iMessage, Gmail). Memory
+  tool results (P12) treat every unclassified message as `unknown`.
+- **Agent environment (D9).** Acting agents get `AUGMENTAGENT_AGENT_SESSION`,
+  `AUGMENTAGENT_OWNER_PRESENT` (owner chat and web turns `1`, loops `0`) and an
+  absolute `AUGMENTAGENT_DB`; the memory server and the `inbound hook` read them.
+- **Send check on every provider.** `gmail compose` and `imessage compose`
+  also refuse a body with a low-trust link when run inside an agent session,
+  because the Codex bridge does not run PreToolUse hooks for Bash. On Codex,
+  acting presets with the trust hook run without native web tools.
+- **D11.** Autonomy replies may only carry links whose domain the contact
+  sent in the message being answered; any other link holds the plan as a card.
+  Heartbeat outreach with any link is held.
+- **D4 events built:** owner replied (iMessage import, Gmail outbound
+  observer), trusted set changed (autonomy `TrustWatch`), conversation facts
+  changed (iMessage import compares a per-conversation fingerprint), override
+  changed (`inbound release|block|revoke` re-classify their subject now),
+  classifier version (startup sweep: `inbound backfill --stale-only`, which
+  also prunes provenance older than 90 days).
+- **Not built:** `display_name_spoof` matches active trusted contacts only (as
+  specified); a per-message content scan remains OT-4.
 
 ## Appendix A. Reason codes
 

@@ -57,8 +57,40 @@ pub fn snapshot_read_only(store: &Store, report: LoadReport) -> TrustSnapshot {
     snap
 }
 
+/// Inbound trust D4 — publish the active trusted contacts' handles and
+/// names so the classifier can rank their messages `trusted` and detect
+/// display-name spoofs. Writes only when the set changed.
+fn publish_trusted(store: &Store, active: &[crate::config::TrustedContact], people_dir: Option<&std::path::Path>) {
+    let rows: Vec<(String, String, String)> = active
+        .iter()
+        .flat_map(|contact| {
+            let name = people_dir
+                .and_then(|dir| std::fs::read_to_string(dir.join(format!("{}.md", contact.slug))).ok())
+                .and_then(|page| page.lines().find_map(|l| l.strip_prefix("# ").map(|t| t.trim().to_string())))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| contact.slug.clone());
+            contact.handles.iter().map(move |handle| {
+                let shown = handle.to_string();
+                let value = shown.split_once(':').map(|(_, v)| v).unwrap_or(&shown);
+                (augmentagent_trust::handle::sender_handle("gmail", value), contact.slug.clone(), name.clone())
+            })
+        })
+        .collect();
+    if let Err(e) = augmentagent_trust::record::on_trusted_set_changed(store, &rows) {
+        tracing::warn!("inbound trust: publishing trusted contacts failed: {e}");
+    }
+}
+
 impl TrustSource for TrustWatch {
     fn snapshot(&self, now_ms: i64) -> TrustSnapshot {
+        let snap = self.snapshot_inner(now_ms);
+        publish_trusted(&self.store, &snap.active, self.people_dir.as_deref());
+        snap
+    }
+}
+
+impl TrustWatch {
+    fn snapshot_inner(&self, now_ms: i64) -> TrustSnapshot {
         let report = load_config(&self.path);
         let mut cache = self.cache.lock().expect("trust cache poisoned");
         let changed = cache

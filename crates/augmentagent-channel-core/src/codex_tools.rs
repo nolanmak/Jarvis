@@ -406,6 +406,19 @@ impl BridgeLaunch {
             compute_launch.is_none() || !tool.starts_with("mcp__compute__")).collect();
         let web_search = opts.allowed_tools.iter().any(|tool| tool == "WebSearch");
         let web_fetch = opts.allowed_tools.iter().any(|tool| tool == "WebFetch");
+        // Inbound trust D10 — native web cannot run the trust hook, so an
+        // acting preset carrying it runs on Codex without web tools rather
+        // than refusing to launch (or fetching unchecked links).
+        let trust_guarded = settings
+            .pointer("/hooks/PreToolUse")
+            .and_then(|value| value.as_array())
+            .is_some_and(|groups| groups.iter().any(|group| {
+                group.get("hooks").and_then(|value| value.as_array()).is_some_and(|hooks| {
+                    hooks.iter().any(|hook| hook.get("command").and_then(|c| c.as_str())
+                        .is_some_and(|c| c.ends_with(augmentagent_trust::hook::HOOK_SUBCOMMAND)))
+                })
+            }));
+        let (web_search, web_fetch) = if trust_guarded { (false, false) } else { (web_search, web_fetch) };
         if web_search || web_fetch {
             // Native web exposes search and page retrieval as one capability.
             // It does not traverse the bridge's original PreToolUse hooks.

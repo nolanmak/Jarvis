@@ -9,6 +9,7 @@ description = "Trusted-contact autonomy (#1833): trust config, canonical handles
 
 [dependencies]
 augmentagent-store = { path = "../augmentagent-store" }
+augmentagent-trust = { path = "../augmentagent-trust" }
 augmentagent-messages = { path = "../augmentagent-messages" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
 # C5–C9: the gate, planner, broker decorator and sweeps live here. Only the
