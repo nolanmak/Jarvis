@@ -307,14 +307,17 @@ pub fn web_message(start: &Start) -> String {
             // `(` and `)` would end the markdown link early.
             let url = url.replace('(', "%28").replace(')', "%29");
             text.push_str(&format!(
-                "[Take over in browser]({url})\n\nA one-time link for this tab only{}; it stops working when the handoff ends. Tap Done when you finish.",
+                "[Take over in browser]({url})\n\nA one-time link for this tab only{}; it stops working when the handoff ends. Tap **Done** in the browser when you finish.",
                 expires(start.expires_at.as_deref())
             ));
         }
         None => text.push_str(
-            "Finish it in the browser on the Legion, then press Done in its side panel.",
+            "Finish it in the browser on the Legion, then press **Done** in its side panel.",
         ),
     }
+    text.push_str(
+        "\n\nJarvis resumes this request automatically. New chat messages are queued as separate requests.",
+    );
     text
 }
 
