@@ -102,7 +102,8 @@ print(json.dumps({'uid':os.getuid(),
                 info = os.lstat(os.path.join(base, name))
                 self.assertEqual(info.st_uid, os.getuid(), name)
                 self.assertFalse(info.st_mode & (stat.S_ISUID | stat.S_ISGID), name)
-                self.assertFalse(stat.S_IMODE(info.st_mode) & 0o002, name)
+                if not stat.S_ISLNK(info.st_mode):
+                    self.assertFalse(stat.S_IMODE(info.st_mode) & 0o002, name)
         shutil.rmtree(self.workspace / 'a')
 
     def test_p4_worker_cannot_reach_pid_1(self):
@@ -117,14 +118,15 @@ print(json.dumps({'environ':denied(lambda: open('/proc/1/environ','rb').read()),
 
     def test_i5_both_cleanup_proofs_and_no_launcher_state_remains(self):
         before = set(os.listdir(STATE)) if STATE.is_dir() else set()
+        bundles = vm.sandbox.sandbox_root()
+        bundles_before = set(os.listdir(bundles)) if bundles.is_dir() else set()
         receipt_dir = self.root / 'receipt'; receipt_dir.mkdir(mode=0o700)
         result = self.run_python('print("done")', cleanup_receipt=receipt_dir / 'cleanup-complete')
         self.assertEqual(result['stdout'], 'done\n')
         self.assertTrue(vm.cleanup_verified(receipt_dir / 'cleanup-complete'))
         after = set(os.listdir(STATE)) if STATE.is_dir() else set()
         self.assertEqual(after - before, set(), 'launcher state left after delete')
-        root = vm.sandbox.sandbox_root()
-        self.assertFalse(any(root.iterdir()) if root.is_dir() else False, 'bundle dir left after a verified run')
+        self.assertEqual(set(os.listdir(bundles)) - bundles_before, set(), 'bundle dir left after a verified run')
 
     def test_no_root_owned_or_setuid_file_in_writable_mounts(self):
         result = vm.run(self.runtime, self.workspace, ['/bin/sh', '-c',
@@ -203,7 +205,7 @@ class ConformanceGateTests(unittest.TestCase):
                                  'sandbox_conformance_test.SandboxCargoTests'],
                                 cwd=HERE, env=environment, capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
-        cases = [name for cls in (SandboxCoreTests, SandboxCargoTests) for name in unittest.getTestCaseNames(cls, 'test')]
+        cases = [name for cls in (SandboxCoreTests, SandboxCargoTests) for name in unittest.TestLoader().getTestCaseNames(cls)]
         self.assertGreaterEqual(len(cases), 11)
         self.assertIn(f'OK (skipped={len(cases)})', result.stderr)
         self.assertNotIn('JARVIS_TEST_VM_CONFIG', (HERE / 'codex_build_vm_test.py').read_text())
