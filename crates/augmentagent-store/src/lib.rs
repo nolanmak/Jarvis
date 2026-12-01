@@ -19,6 +19,7 @@ pub mod daemon_report;
 pub mod delivery;
 pub mod imessage;
 pub mod imessage_owner;
+pub mod whatsapp_outbox;
 pub mod models;
 pub mod linkedin_archive;
 pub mod notes;
@@ -61,7 +62,7 @@ pub use surface::{
 
 pub use models::{
     Account, ActionRecord, ActionStatus, AgentPrRun, AgentRepo, ChannelSubscription,
-    ConnectionRequestRow, DriveAccount, Email, EmailRetryFailure, FriendWatch, GmailRateRefusal, LearnedPattern,
+    ConnectionRequestRow, ConversationKind, DriveAccount, Email, EmailRetryFailure, FriendWatch, GmailRateRefusal, LearnedPattern,
     LinkedInConnectionSync,
     OwnPost, PhoneIdentity, RateAuditRow, RateEvent, RateHalt, RateWarmup, ScheduledPost,
     ScheduledPostStatus, SlackWorkspace, SocialapiAccount, SocialapiWebhookEvent, SubscriptionMode,
@@ -74,7 +75,7 @@ pub use store::{
     NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,
     StoreError, StoreResult, SurfaceTurnResolution, SurfaceTurnState, SurfaceTurnStatus,
-    NUDGE_INTERVAL_MS,
+    NUDGE_INTERVAL_MS, WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS,
 };
 
 /// Re-exported so extension crates (`augmentagent-proactive`, …) can write

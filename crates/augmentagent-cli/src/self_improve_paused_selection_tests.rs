@@ -10,10 +10,8 @@ async fn exercise(case:&str,test:&str) {
     if std::env::var_os(CHILD).is_some() {child(case).await;return;}
     let routes:&[&str]=if case=="race" || case=="terminal-race" || case.starts_with("trust-") {&["primary"]}else{&["primary","configured"]};
     for &route in routes {
-        let root=tempfile::tempdir_in("/tmp").unwrap();
-        // SQLite's no-follow opens require the physical path on macOS,
-        // where /tmp is a symlink. Keep the same isolated fixture on Linux.
-        let physical_root=root.path().canonicalize().unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("paused-selection-").unwrap();
+        let physical_root=root.path().to_path_buf();
         let gh=root.path().join("github.py");
         augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/python3
 import json, os, sys, subprocess

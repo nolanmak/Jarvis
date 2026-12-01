@@ -74,6 +74,7 @@ class InitializationTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'timeout')
             self.assertEqual(list(root.iterdir()), [])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'compute initialization descendant reaping is Linux-only; refused off Linux (#1253)')
     def test_timeout_reaps_detached_descendants_and_removes_phase_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -154,6 +155,7 @@ time.sleep(30)
             self.assertNotEqual(result.returncode, 0, 'supervisor ignored its originating parent identity')
             self.assertFalse((root / 'started').exists())
 
+    @unittest.skipUnless(sys.platform == 'linux', 'compute initialization descendant reaping is Linux-only; refused off Linux (#1253)')
     def test_killed_initializer_owner_cannot_leave_worker_or_detached_child(self):
         self.assertTrue(hasattr(compute, 'run_host_phase'), 'initialization needs supervised parent-death handling')
         with tempfile.TemporaryDirectory() as tmp:

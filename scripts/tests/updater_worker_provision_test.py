@@ -28,6 +28,7 @@ class WorkerProvisionTests(unittest.TestCase):
             root=Path(temporary)
             for name in ['check-for-updates.sh','lib/service-restart.sh','lib/update-build.sh',
                          'ensure-autopr-worker.sh','secure-release-executables.py','systemd/augmentagent-autopr.service',
+                         'systemd/augmentagent-liveness.service','systemd/augmentagent-liveness.timer',
                          'recover-autopr-worker.py']:
                 target=root/'scripts'/name;target.parent.mkdir(parents=True,exist_ok=True)
                 shutil.copy(ROOT/'scripts'/name,target)

@@ -2574,7 +2574,7 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
         }
     }
     // The compose subprocess must use the daemon's existing bundle and gate.
-    for key in ["AUGMENTAGENT_IMESSAGE_REPO_DIR", "AUGMENTAGENT_IMESSAGE_SEND_ENABLED", "AUGMENTAGENT_DRAFT_CONTEXT_PLATFORMS"] {
+    for key in ["AUGMENTAGENT_IMESSAGE_REPO_DIR", "AUGMENTAGENT_IMESSAGE_SEND_ENABLED", "AUGMENTAGENT_IMESSAGE_SMS_ENABLED", "AUGMENTAGENT_DRAFT_CONTEXT_PLATFORMS"] {
         if let Ok(value) = std::env::var(key) {
             if !value.trim().is_empty() { env.push((key.into(), value)); }
         }

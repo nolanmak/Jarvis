@@ -454,6 +454,56 @@ async fn a_receipt_without_timed_work_reports_no_budget_consumer() {
     assert_eq!(receipt["step_timings"], serde_json::json!([]));
 }
 
+/// #1730 — a latency benchmark needs the stages separately: an owner ask that
+/// is slow because its baseline is large is a different problem from one that
+/// is slow because the model is.
+#[tokio::test]
+async fn an_acknowledgment_needs_no_lookup_and_its_receipt_partitions_the_stages() {
+    use augmentagent_channel_core::draft_evidence::StepKind;
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let wiki = dir.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("about")).unwrap();
+    std::fs::write(wiki.join("about/me.md"), "# Owner\nKeep replies short.").unwrap();
+    let mut incoming = message(1);
+    incoming.body = "SYNTHETIC_PRIVATE_MESSAGE_BODY".into();
+    let context = augmentagent_channel_core::draft_workflow::prepare(
+        &store,
+        &script(vec![json!({"action":"ready","facts":[],"gaps":[]})]),
+        &incoming,
+        "Acknowledge the message; no lookup is needed.",
+        Some(&wiki),
+    )
+    .await
+    .unwrap();
+    assert!(context.evidence.complete, "{:?}", context.evidence.gaps);
+    assert!(
+        context.evidence.reads.is_empty(),
+        "an acknowledgment retrieved sources it does not need"
+    );
+    assert_eq!(context.evidence.elapsed_ms_for(StepKind::Retrieval), 0);
+    let raw = persisted_receipt(&store, &context, &incoming);
+    assert!(!raw.contains("SYNTHETIC_PRIVATE_MESSAGE_BODY"));
+    assert!(!raw.contains("Keep replies short"));
+    let receipt: Value = serde_json::from_str(&raw).unwrap();
+    let stage = |name: &str| receipt[name].as_u64().expect(name);
+    assert!(stage("baseline_elapsed_ms") > 0, "{receipt}");
+    assert!(stage("model_decision_elapsed_ms") > 0, "{receipt}");
+    assert_eq!(stage("retrieval_elapsed_ms"), 0);
+    assert_eq!(stage("source_operations"), 0);
+    assert!(
+        stage("workflow_elapsed_ms") > stage("baseline_elapsed_ms"),
+        "the workflow total must stay distinguishable from its baseline stage: {receipt}"
+    );
+    assert_eq!(receipt["baseline_size"]["messages"], 1);
+    assert_eq!(receipt["baseline_size"]["wiki_pages"], 1);
+    assert_eq!(
+        receipt["baseline_size"]["message_chars"],
+        incoming.body.chars().count()
+    );
+}
+
 #[tokio::test]
 async fn retrieval_reads_cross_platform_source_before_citing_it() {
     use serde_json::json;
@@ -653,6 +703,7 @@ fn owner_requested_context_refreshes_turns_after_the_original_inbound() {
 
 #[tokio::test]
 async fn retrieval_discovers_and_reads_project_wiki_before_citing_it() {
+    use augmentagent_channel_core::draft_evidence::StepKind;
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("db")).unwrap();
@@ -683,6 +734,10 @@ async fn retrieval_discovers_and_reads_project_wiki_before_citing_it() {
         .as_str()
         .unwrap()
         .contains("Friday"));
+    // #1730: a check that did retrieve must report retrieval time of its own,
+    // not leave it folded into the model total.
+    assert!(result.elapsed_ms_for(StepKind::Retrieval) > 0);
+    assert!(result.elapsed_ms_for(StepKind::ModelDecision) > 0);
 }
 
 #[tokio::test]
@@ -934,4 +989,41 @@ async fn fast_decisions_keep_searching_until_the_last_step() {
         .iter()
         .all(|p| p["budget"]["final_decision"] == false));
     assert_eq!(prompts[7]["budget"]["final_decision"], true);
+}
+
+/// #2834: CRM tags (romantic included) reach the drafter as private context so
+/// relationship type can steer tone, and the prompt forbids mentioning them.
+#[tokio::test]
+async fn crm_tags_reach_draft_context_with_no_mention_guidance() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let wiki = dir.path().join("wiki");
+    std::fs::create_dir_all(wiki.join("people")).unwrap();
+    std::fs::write(
+        wiki.join("people/peer.md"),
+        "---\nidentities:\n  imessage: [peer@example.invalid]\ntags: [friend, romantic]\ntag_evidence:\n  friend: [\"imessage:peer:batch:1\"]\n  romantic: [\"imessage:peer:batch:77\"]\ntags_computed: 2026-11-28\n---\n# Peer\nClimbing partner.",
+    )
+    .unwrap();
+    let seed = load_seed(&store, &message(1), Some(&wiki)).unwrap();
+    assert_eq!(seed.person_slug.as_deref(), Some("peer"));
+    let prompt = seed.prompt();
+    assert!(prompt.contains("Climbing partner"));
+    assert!(prompt.contains("tags: [friend, romantic]"), "{prompt}");
+    assert!(prompt.contains(augmentagent_channel_core::draft_context::CRM_TAG_GUIDANCE));
+
+    let agent = script(vec![
+        json!({"action":"read_wiki","path":"people/peer.md","reason":"read"}),
+        json!({"action":"ready","facts":[],"gaps":[]}),
+    ]);
+    let result = augmentagent_channel_core::draft_evidence::gather(
+        &store,
+        &agent,
+        &seed,
+        "draft reply",
+        Some(&wiki),
+    )
+    .await;
+    let page = result.reads[0].result.to_string();
+    assert!(page.contains("Climbing partner") && page.contains("romantic"), "{page}");
 }

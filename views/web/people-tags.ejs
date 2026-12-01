@@ -1,0 +1,1 @@
+<% tags.forEach((t) => { %><span class="j-tag" data-tag="<%= t %>"<% if (ownerOnlyTags.includes(t)) { %> title="<%= t %>"<% } %>><%- tagLabel(t) %></span> <% }) %>

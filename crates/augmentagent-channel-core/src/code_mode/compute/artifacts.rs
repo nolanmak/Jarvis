@@ -384,7 +384,9 @@ fn copy_verified(
         Ok(pending)
 }
 
-#[cfg(all(test, unix))]
+// Pinned directories are addressed through /proc/self/fd, which only Linux
+// provides, so these tests cannot run on another Unix host.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     #[test]

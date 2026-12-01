@@ -7,7 +7,7 @@ use crate::{
     live_transport::{MediaStream, StreamInput},
     PhoneService,
 };
-use augmentagent_store::phone::{PhoneCall, LiveUsagePhase, LiveUsageFinal};
+use augmentagent_store::phone::{PhoneCall, LiveRejectionRecord, LiveUsagePhase, LiveUsageFinal};
 use axum::extract::ws::{Message, WebSocket};
 use futures::SinkExt;
 use std::{
@@ -215,12 +215,22 @@ async fn conversation(
                             playback.received_output(audio.len());
                             pending_audio = Some(audio.clone());
                         }
-                        LiveInput::CommentaryRejected{client_event_id}=>{
-                            if let Some(result)=coordinator.rejected_delegation(client_event_id)? {
-                                let event=connection.prepare_commentary(None,&result.result)?;
-                                let event_id=event["event_id"].as_str().ok_or(LiveError::Protocol)?;
-                                coordinator.track_reply(event_id,&result.delegation_id)?;
-                                connection.send_prepared(event).await?;
+                        LiveInput::Rejected(rejection)=>{
+                            // Diagnostics must never terminate a usable call.
+                            if service.store.phone_record_live_rejection(&call.id,&session_id,&LiveRejectionRecord {
+                                category:rejection.category, event_id:rejection.client_event_id.as_deref(),
+                                command:rejection.command, delegated:rejection.delegated,
+                                command_bytes:rejection.command_bytes, command_age_ms:rejection.command_age_ms,
+                            }).is_err() {
+                                tracing::warn!(call_id=%call.id,"phone Live rejection evidence not retained");
+                            }
+                            if let Some(event_id)=rejection.repair_target() {
+                                if let Some(result)=coordinator.rejected_delegation(event_id)? {
+                                    let event=connection.prepare_commentary(None,&result.result)?;
+                                    let event_id=event["event_id"].as_str().ok_or(LiveError::Protocol)?;
+                                    coordinator.track_reply(event_id,&result.delegation_id)?;
+                                    connection.send_prepared(event).await?;
+                                }
                             }
                         }
                         LiveInput::Closed{reason,seconds}=>{

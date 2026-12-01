@@ -6,6 +6,8 @@
 //! knows *where* files go and how to name them.
 
 pub mod crm;
+pub mod crm_contacts;
+pub mod crm_mcp;
 pub mod freshness;
 pub mod identity;
 pub mod index;
@@ -13,8 +15,13 @@ pub mod layout;
 pub mod locks;
 pub mod migrate;
 pub mod reader;
+#[cfg(test)]
+mod reader_tests;
+pub mod roles;
 pub mod search;
 pub mod slug;
+pub mod tags;
+pub mod touch;
 
 pub use crm::{merge_person_page, MergeResult, PersonPatch};
 pub use identity::{Identities, IdentityIndex, PersonPage};
@@ -23,3 +30,5 @@ pub use layout::WikiLayout;
 pub use locks::{with_page_lock, LOCK_TIMEOUT};
 pub use reader::WikiReader;
 pub use slug::slug_from_email;
+pub use tags::{public_tags, redact_owner_only, PageTags};
+pub use touch::{TouchEvent, TouchKind, TouchSink};
