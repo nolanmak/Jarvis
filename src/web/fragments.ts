@@ -20,6 +20,7 @@ import {
   listApprovals,
   listThreads,
   resolveApproval,
+  resolveLoopReminder,
   resetSession,
   submitTurn,
   threadLog,
@@ -159,7 +160,9 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
 
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
-  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+  const log = threadLog(db, threadId, {});
+  const controls = db.loopControls([...new Set(log.messages.map((m) => m.turn_id))]);
+  return { thread, rows: logRows(log, controls), clockTime };
 }
 
 /**
@@ -244,6 +247,11 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.post("/web/turns/:id/cancel", handle(async (req, res) => {
     await cancelTurn(String(req.params.id));
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
+  router.post("/web/turns/:id/loop", handle(async (req, res) => {
+    await resolveLoopReminder(String(req.params.id), req.body);
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
   }));
 

@@ -31,6 +31,7 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_loop_commands;
 mod conversation_sources;
 mod web_attachments;
 mod web_surface;
@@ -4284,6 +4285,12 @@ async fn main() -> Result<()> {
                 }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
                     "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
                     as Arc<dyn ApprovalActionHandler>),
+                    // #2817 — `loop …` and "remind me …" typed in a thread.
+                    vec![Arc::new(web_loop_commands::WebLoopCommands::new(
+                        store.clone(),
+                        Arc::new(LoopReasonerParser { reasoner: build_reasoner() }),
+                        web_loop_commands::WebLoopCommands::owner_from_env(),
+                    )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
                     shutdown.clone()) {
                     tasks.push(worker);
@@ -4896,7 +4903,7 @@ async fn main() -> Result<()> {
                             slack: slack_ready,
                             discord: token.is_some(),
                         });
-                        let poster = Arc::new(SurfaceLoopPoster {
+                        let surfaces = Arc::new(SurfaceLoopPoster {
                             slack: slack_ready.then(|| {
                                 Arc::new(SlackLoopPoster::new(Arc::clone(&store)))
                                     as Arc<dyn LoopPoster>
@@ -4907,6 +4914,12 @@ async fn main() -> Result<()> {
                                 }) as Arc<dyn LoopPoster>
                             }),
                         });
+                        // #2817 — loops made in a Jarvis Dashboard thread
+                        // post back into that thread.
+                        let poster = Arc::new(augmentagent_approval_discord::WebAwareLoopPoster::new(
+                            Arc::clone(&store),
+                            Some(surfaces as Arc<dyn LoopPoster>),
+                        ));
                         // #2246 — loops may read their instructions from the
                         // wiki and email findings to allowlisted owner addresses.
                         let loops = Arc::new(
