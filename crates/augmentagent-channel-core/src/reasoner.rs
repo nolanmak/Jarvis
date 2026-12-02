@@ -1189,12 +1189,14 @@ pub(crate) fn release_refused_lease(lease: Option<crate::native_session::Lease>,
     }
 }
 
-/// #2802 — the quota refusal behind a failed `claude` exit, wherever the CLI
-/// put it. The result text is consulted first (the live weekly wall arrives
-/// there, with `is_error`), then each stderr line. Both are checked before the
-/// generic non-zero exit errors, so unrelated stderr — a Node deprecation
-/// warning, a partial result block — can never mask the refusal and leave the
-/// chain latching `Unavailable` instead of failing over.
+/// #2802 — the quota refusal behind a `claude` turn, wherever the CLI put it
+/// and whatever it exited with. The result text is consulted first (the live
+/// weekly wall arrives there, with `is_error`), then each stderr line. Both
+/// are checked before the generic non-zero exit errors and before the clean
+/// exit's empty-result and auth branches, so neither unrelated stderr — a Node
+/// deprecation warning, a partial result block — nor a silent exit 0 can mask
+/// the refusal and leave the chain latching `Unavailable` (or retrying an
+/// `EmptyOutput`) instead of failing over.
 fn quota_refusal_message(final_text: &str, stderr: &str) -> Option<String> {
     let result = final_text.trim();
     if is_rate_limited(result) {
@@ -1821,6 +1823,14 @@ impl ClaudeCliReasoner {
         if let Some(logger) = &audit_logger {
             logger.drain_checked().await?;
         }
+        // #2802 — stderr is drained whatever the exit status: the CLI also
+        // prints the quota wall there on a clean exit 0, and that refusal has
+        // to be classified (and latched) rather than mistaken for an answer.
+        let mut stderr_buf = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = err.read_to_string(&mut stderr_buf).await;
+        }
         if !status.success() {
             // #2802 — the CLI failed and its whole stream has been read. With
             // no tool use in it, nothing happened on the native side (a quota
@@ -1829,11 +1839,6 @@ impl ClaudeCliReasoner {
             // continues. After a tool, the lease drops and inspect-first holds.
             if !tools_ran {
                 release_refused_lease(native_lease.take(), false);
-            }
-            let mut stderr_buf = String::new();
-            if let Some(mut err) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let _ = err.read_to_string(&mut stderr_buf).await;
             }
             warn!("claude exited {status:?}: {stderr_buf}");
             if is_cli_api_error(&final_text) {
@@ -1880,6 +1885,16 @@ impl ClaudeCliReasoner {
                 )));
             }
         }
+        // #2802 — the quota wall on a *clean* exit, wherever the CLI put it:
+        // as its result text (#448) or only on stderr. Checked ahead of the
+        // empty-result and auth branches so a stderr-only refusal is typed
+        // `RateLimited` — latched and failed over to Codex — instead of
+        // becoming an `EmptyOutput` the chain treats as a transient blip.
+        if let Some(message) = quota_refusal_message(&final_text, &stderr_buf) {
+            warn!("claude REFUSED ON QUOTA: {message}");
+            release_refused_lease(native_lease.take(), tools_ran);
+            return Err(CallError::RateLimited { message });
+        }
         if final_text.is_empty() {
             return Err(CallError::EmptyOutput);
         }
@@ -1897,15 +1912,6 @@ impl ClaudeCliReasoner {
                 crate::providers::CapabilityClass::TextOnly,
                 final_text.trim().to_string(),
             )));
-        }
-        // #448 — the quota refusal is a *successful* completion. Catch it here,
-        // before it reaches a JSON parser that would mislabel it a parse error
-        // and trigger a retry storm against a wall we're already up against.
-        if is_rate_limited(&final_text) {
-            release_refused_lease(native_lease, tools_ran);
-            return Err(CallError::RateLimited {
-                message: final_text.trim().to_string(),
-            });
         }
         if let Some(lease) = native_lease {
             lease.finish()?;
@@ -6705,6 +6711,35 @@ exit 1
             }
             other => panic!("expected RateLimited, got {other:?} (err: {err:#})"),
         }
+    }
+
+    /// #2802 — the wall printed ONLY on stderr while the CLI still exits 0.
+    /// stderr is consulted on a clean exit too, so the refusal is typed
+    /// `RateLimited` (latched, failed over) instead of the bare `EmptyOutput`
+    /// the chain reads as a transient blip and retries into the same wall.
+    #[tokio::test]
+    async fn weekly_limit_on_stderr_with_a_clean_exit_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-weekly-stderr-exit0", r#"
+cat >/dev/null
+echo "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits" >&2
+exit 0
+"#);
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = crate::native_session::CURRENT
+            .scope(Arc::clone(&session), reasoner.call(&dummy_opts(), "hey"))
+            .await
+            .expect_err("a quota refusal is never an answer");
+        match ReasonerError::find_in(&err) {
+            Some(ReasonerError::RateLimited { provider, message, .. }) => {
+                assert_eq!(provider, "claude");
+                assert!(message.contains("weekly limit"), "{message}");
+            }
+            other => panic!("expected RateLimited, got {other:?} (err: {err:#})"),
+        }
+        assert!(!session.is_uncertain(), "a refused request must not wedge the conversation");
     }
 
     /// #2802 — a refusal after a tool already ran keeps the inspect-first
