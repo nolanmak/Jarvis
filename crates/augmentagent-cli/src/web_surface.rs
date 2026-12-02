@@ -110,6 +110,17 @@ impl WebSurface {
         sources: ConversationSources,
     ) -> Self {
         let conversations = Arc::new(ConversationViewer::new(Arc::clone(&store), sources));
+        Self::with_viewer(store, runner, actions, conversations)
+    }
+
+    /// #3108 — share one viewer (and its cache) with the Discord card's
+    /// "Show conversation".
+    pub fn with_viewer(
+        store: Arc<Store>,
+        runner: Arc<WebTurnRunner>,
+        actions: Option<Arc<dyn ApprovalActionHandler>>,
+        conversations: Arc<ConversationViewer>,
+    ) -> Self {
         Self {
             store,
             runner,
@@ -377,7 +388,7 @@ pub fn start(
     store: Arc<Store>,
     query: impl FnOnce(PathBuf) -> Arc<dyn augmentagent_approval_discord::QueryHandler>,
     actions: Option<Arc<dyn ApprovalActionHandler>>,
-    sources: ConversationSources,
+    conversations: Arc<ConversationViewer>,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
     let Some(value) = std::env::var_os("AUGMENTAGENT_WEB_SOCKET") else {
@@ -416,7 +427,7 @@ pub fn start(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let handler = query(wiki.clone());
     let runner = WebTurnRunner::new(Arc::clone(&store), handler, cwd.display().to_string());
-    let surface = Arc::new(WebSurface::with_sources(store, runner, actions, sources));
+    let surface = Arc::new(WebSurface::with_viewer(store, runner, actions, conversations));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
     Some(tokio::spawn(async move {
         if let Err(error) = listener.serve(surface, stop.clone()).await {
