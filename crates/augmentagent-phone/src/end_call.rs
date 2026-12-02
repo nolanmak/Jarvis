@@ -1,6 +1,6 @@
-//! Agent-initiated call end (#1557). The fast layer's `end_call` tool, and a
-//! fixed goodbye-phrase shortcut, speak one goodbye and then send
-//! ConversationRelay's `end` message. `handoffData` comes back on the signed
+//! Agent-initiated call end (#1557). A fixed goodbye-phrase shortcut speaks
+//! one goodbye and then sends ConversationRelay's `end` message. No model
+//! tool ends a call. `handoffData` comes back on the signed
 //! `<Connect action>` (relay-ended) callback, which records why the call ended.
 //!
 //! Only fixed category codes are logged; goodbye text and raw `handoffData`
@@ -8,7 +8,8 @@
 use serde::Deserialize;
 use std::time::Duration;
 
-/// Why the agent ended the call. The model may pick exactly these.
+/// Why the agent ended the call. Exactly these reasons are persisted from a
+/// relay-ended `handoffData`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndCallReason {
     OwnerGoodbye,
