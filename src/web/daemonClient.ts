@@ -193,7 +193,7 @@ export async function threadResetSession(args: { thread_id: string }, opts?: Req
 }
 
 export async function turnSubmit(
-  args: { thread_id: string; turn_id: string; text: string },
+  args: { thread_id: string; turn_id: string; text: string; attachments?: string[] },
   opts?: RequestOptions,
 ): Promise<TurnResult> {
   const res = await request("turn.submit", args, RESPONSE_TIMEOUT_MS, opts);
