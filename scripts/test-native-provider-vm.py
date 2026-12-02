@@ -27,6 +27,15 @@ vm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vm)
 native = vm
 
+# Tests that launch the real supervisor need the Linux child subreaper and
+# /proc. A host without them (macOS) skips them with the reason, or fails them
+# in CI, where REQUIRE_ENFORCEABLE_SANDBOX=1.
+CAPABILITIES_SPEC = importlib.util.spec_from_file_location(
+    'host_capabilities', HERE / 'tests' / 'host_capabilities.py')
+capabilities = importlib.util.module_from_spec(CAPABILITIES_SPEC)
+CAPABILITIES_SPEC.loader.exec_module(capabilities)
+requires_supervisor = capabilities.requirement(capabilities.supervisor_unavailable_reason())
+
 
 class NativeVmTests(unittest.TestCase):
     def wait_file(self, path, process):
@@ -62,6 +71,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
         return subprocess.Popen([sys.executable, '-I', str(HERE / 'provider-supervisor.py'),
                                  str(root / 'cleanup-complete'), sys.executable, str(worker)], env=env)
 
+    @requires_supervisor
     def test_preflight_waits_for_complete_readiness_publication(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -88,6 +98,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                     process.terminate()
                     process.wait(timeout=5)
 
+    @requires_supervisor
     def test_preflight_rejects_malformed_readiness_without_admission(self):
         for value in ('ready\nextra', 'wrong\n'):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as name:
@@ -103,6 +114,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                         process.terminate()
                         process.wait(timeout=5)
 
+    @requires_supervisor
     def test_cancel_partial_readiness_reaps_worker_without_admission(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -140,6 +152,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
             self.assertFalse(parent.exists())
             self.assertEqual(artifact.read_text(), '{"retained":true}')
 
+    @requires_supervisor
     def test_preflight_ready_does_not_dispatch_without_controller_admission(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -156,6 +169,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                     process.kill()
                     process.wait()
 
+    @requires_supervisor
     def test_cancel_waiting_vm_cleans_without_model_dispatch(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
