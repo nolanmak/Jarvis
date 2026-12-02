@@ -501,16 +501,26 @@ augmentagent imessage outbox health
 
 Do not run `send.py` manually for unattended acceptance. Leave the 15-second
 launchd job to claim the row. Record creation and confirmed-send times, verify
-the elapsed time is under 60 seconds while healthy, and separately ask the owner
-to confirm phone receipt and notification visibility. Check again after reloading
-the sender job; login and awake operation remain prerequisites. Test high urgency
-with `--urgency high --escalation-seconds 60`, then repeat with acknowledgment
+the elapsed time is under 60 seconds while healthy, and record the phone-receipt
+follow-up below. Check again after reloading the sender job; login and awake
+operation remain prerequisites. Test high urgency with
+`--urgency high --escalation-seconds 60`, then repeat with acknowledgment
 before that threshold. `alerts acknowledge ID` (alias `seen`) is the CLI form of
 the **Mark as seen** button: it records that you saw the item, which stays open
 with its preparation reminders armed. `alerts resolve ID` (alias `done`) is the
 CLI form of **Mark done / stop reminders** and is the only control that ends
 them. Neither authorizes any reply. `alerts snooze ID --seconds 600`
 rejects crossing the deadline unless `--override-deadline` is explicit.
+
+Phone receipt and notification visibility are a manual owner follow-up, and stay
+recorded as **unverified** until the owner reports back. A `sent` status, a
+`chat.db` row with `is_sent=1` and `error=0`, and a healthy sender together only
+prove the Mac handed the text to Messages. None of them, and no offline test,
+prove the iPhone showed a notification. So ask the owner to look at the phone for
+the synthetic alert, with that conversation unmuted and Messages notifications
+allowed. Until then, write acceptance records as "sent, phone receipt unverified".
+This follow-up does not block the transport or the sender rollout, and it never
+becomes verified from mocks, heartbeats or send status alone.
 
 Acknowledgment/resolution cancels queued texts at reconciliation or the final
 atomic claim. A text already handed to the Mac cannot be recalled. Owner claims
