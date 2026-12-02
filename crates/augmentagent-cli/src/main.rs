@@ -31,7 +31,9 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod conversation_sources;
 mod web_surface;
+mod web_fill_ask;
 mod web_surface_transport;
 mod web_turn_runner;
 mod discord_phone;
@@ -3096,6 +3098,26 @@ mod wiki_ask_help_tests {
     }
 }
 
+/// #3093 — `wiki graph --help` documents the payload's privacy guarantee.
+#[cfg(test)]
+mod wiki_graph_help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn wiki_graph_help() {
+        let mut cli = Cli::command();
+        let help = cli
+            .find_subcommand_mut("wiki")
+            .and_then(|wiki| wiki.find_subcommand_mut("graph"))
+            .expect("wiki graph subcommand")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("never page bodies"), "{help}");
+        insta::assert_snapshot!("wiki_graph_help", help);
+    }
+}
+
 #[cfg(test)]
 mod transcripts_cli_args_tests {
     use super::*;
@@ -3237,6 +3259,17 @@ enum WikiOp {
         image: PathBuf,
         /// Asset folder name, `[a-z0-9-]+` (usually the page's file stem).
         page_key: String,
+    },
+    /// Print the wiki as a graph of pages and typed edges (#3093).
+    ///
+    /// Nodes are core-section pages plus ghosts for missing link targets.
+    /// Edges are `link`, `org` (person to org page) and `cosource` (pages
+    /// citing the same message). Names, paths, public tags and freshness
+    /// only: never page bodies or owner-only tags.
+    Graph {
+        /// Print `{nodes, edges, groups, generated_at_ms}` as JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
@@ -3437,7 +3470,17 @@ async fn main() -> Result<()> {
         } else {
             augmentagent_wiki::crm_contacts::Audience::Shared
         };
-        return Ok(augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience).serve()?);
+        let mut server = augmentagent_wiki::crm_mcp::CrmServer::new(wiki, audience);
+        // #3094 — record page touches only when a database is named and
+        // already exists; the default `crm mcp` stays database-free.
+        let db = cli
+            .db
+            .clone()
+            .or_else(|| std::env::var_os("AUGMENTAGENT_DB").map(PathBuf::from));
+        if let Some(store) = db.filter(|p| p.is_file()).and_then(|p| Store::open(p).ok()) {
+            server = server.with_touch_sink(move |e| augmentagent_wiki::touch::record(&store, e));
+        }
+        return Ok(server.serve()?);
     }
     if let Cmd::PhoneTool = cli.cmd {
         return Ok(augmentagent_phone::mcp::serve()?);
@@ -3706,6 +3749,13 @@ async fn main() -> Result<()> {
             store.evidence_first_seen_at(id).ok().flatten()
         }));
     }
+    // Brain view (#3094): ingest passes report the pages they wrote.
+    {
+        let store = Arc::clone(&store);
+        augmentagent_channel_core::ingest::set_touch_sink(Arc::new(move |event| {
+            augmentagent_wiki::touch::record(&store, event)
+        }));
+    }
 
     match cli.cmd {
         Cmd::Newsletter { .. } => unreachable!("newsletter dispatched before general store"),
@@ -3943,6 +3993,13 @@ async fn main() -> Result<()> {
                 install_owner_image_archive();
             }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
+            // #3108 — one conversation viewer (one live-fetch cache) behind
+            // both the dashboard drawer and the Discord card's "Show
+            // conversation".
+            let conversation_viewer = Arc::new(augmentagent_channel_core::conversation_view::ConversationViewer::new(
+                store.clone(),
+                conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+            ));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
                 Arc::clone(&store),
@@ -3953,6 +4010,7 @@ async fn main() -> Result<()> {
                 interrupted_discord_turns,
                 Some(discord_phone_pending.clone()),
                 true,
+                Some(conversation_viewer.clone() as Arc<dyn augmentagent_approval_discord::ConversationReader>),
             )
             .await
             {
@@ -4221,7 +4279,9 @@ async fn main() -> Result<()> {
                         as Arc<dyn QueryHandler>
                 }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
                     "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
-                    as Arc<dyn ApprovalActionHandler>), shutdown.clone()) {
+                    as Arc<dyn ApprovalActionHandler>),
+                    conversation_viewer.clone(),
+                    shutdown.clone()) {
                     tasks.push(worker);
                 }
             }
@@ -4999,6 +5059,7 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
+            WikiOp::Graph { json } => run_wiki_graph(&cli, Arc::clone(&store), *json),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
@@ -10358,7 +10419,7 @@ fn wiki_freshness_section(
 ) -> String {
     use augmentagent_wiki::freshness::{self, PageStatus};
 
-    const STALE_DAYS: i64 = 90; // matches the schema's lint guidance
+    use augmentagent_wiki::graph::STALE_DAYS; // matches the schema's lint guidance
     const LIST_CAP: usize = 20;
 
     let today = freshness::today_utc();
@@ -10480,6 +10541,23 @@ mod wiki_freshness_section_tests {
 }
 
 /// `wiki index` — inspect or rebuild the derived index.md (#642).
+fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool) -> Result<()> {
+    let wiki_root = cli
+        .wiki_dir
+        .clone()
+        .context("--wiki-dir is required for wiki graph")?;
+    let graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
+        store.evidence_first_seen_at(id).ok().flatten()
+    })?;
+    if json {
+        println!("{}", serde_json::to_string(&graph)?);
+    } else {
+        let (nodes, edges) = (graph.nodes.len(), graph.edges.len());
+        println!("wiki graph: {nodes} nodes, {edges} edges");
+    }
+    Ok(())
+}
+
 fn run_wiki_index(cli: &Cli, store: Arc<Store>, rebuild: bool) -> Result<()> {
     let wiki_root = cli
         .wiki_dir
@@ -17007,6 +17085,7 @@ async fn build_broker(
         Vec::new(),
         None,
         false,
+        None,
     )
     .await
 }
@@ -17027,6 +17106,7 @@ async fn build_approval_surfaces(
     interrupted_discord_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     start_owner_worker: bool,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<(Arc<dyn ApprovalBroker>, Option<Arc<ReplyApprover>>)> {
     if dry_run {
         return Ok((Arc::new(NoopBroker), None));
@@ -17128,6 +17208,7 @@ async fn build_approval_surfaces(
             interrupted_discord_turns,
             phone_pending,
             shared_query.clone(),
+            conversations,
         )
         .await
         {
@@ -17221,6 +17302,7 @@ async fn start_discord_broker(
     interrupted_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     shared_query: Option<Arc<WikiQuerier>>,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<DiscordApprovalBroker> {
     let channel_id: u64 = std::env::var("DISCORD_CHANNEL_ID")
         .context("DISCORD_CHANNEL_ID env var required")?
@@ -17269,6 +17351,7 @@ async fn start_discord_broker(
         journal_ops,
         voice_socket_path,
         interrupted_turns,
+        conversations,
     })
     .await
     .context("start discord broker")?;
@@ -18544,6 +18627,7 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
         serde_json::json!({
             "conversations_with_new": stats.conversations_with_new,
             "emails_inserted": stats.emails_inserted,
+            "messages_reclassified": stats.messages_reclassified,
             "first_run_conversations": deltas.iter().filter(|d| d.first_run).count(),
         })
     );
@@ -18553,7 +18637,24 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
 /// #888 — one attachment for the ask agent, into this session's (verified) dir.
 async fn run_imessage_fetch_attachment(s3_uri: &str) -> Result<()> {
     use augmentagent_channel_journal::s3;
-    run_fetch_attachment(s3::AttachmentSource::from_env()?, s3_uri).await
+    let source = s3::AttachmentSource::from_env()?;
+    let name = s3::local_name(&source.resolve_key(s3_uri)?);
+    if !Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(augmentagent_channel_imessage::heic::is_heic)
+    {
+        return run_fetch_attachment(source, s3_uri).await;
+    }
+
+    let dir = s3::session_dir();
+    s3::prepare_tmp_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let destination = dir.join(name).with_extension("jpg");
+    let bytes = augmentagent_channel_imessage::heic::fetch_jpeg(
+        &source, s3_uri, &destination, s3::MAX_ATTACHMENT_BYTES,
+    ).await?;
+    println!("saved: {} ({bytes} bytes, converted from HEIC/HEIF)", destination.display());
+    Ok(())
 }
 
 /// #1061 — the Apple Notes bundle's own bucket, same session dir and caps.
@@ -18753,11 +18854,12 @@ async fn imessage_poll_loop(
                 continue;
             }
         };
-        if stats.emails_inserted > 0 {
+        if stats.emails_inserted > 0 || stats.messages_reclassified > 0 {
             info!(
                 conversations = stats.conversations_with_new,
                 emails = stats.emails_inserted,
-                "imessage poll ingested new messages"
+                messages_reclassified = stats.messages_reclassified,
+                "imessage poll updated the message archive"
             );
         }
         let replies = replier.handle_deltas(&deltas).await;

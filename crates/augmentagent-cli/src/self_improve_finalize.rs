@@ -43,6 +43,42 @@ pub(super) fn step(checks_green: Option<bool>, state: MergeState) -> Step {
     }
 }
 
+/// #2800: GitHub reports BEHIND only under strict protection. With that rule
+/// off a head that lacks main reads CLEAN, so a green CLEAN head is checked
+/// against main itself; one that lacks main takes the update-branch path, as
+/// a BEHIND one does. An unreadable answer keeps GitHub's state, and the
+/// merge path refuses a behind head on its own read either way.
+pub(super) fn effective_merge_state(state: MergeState, contains_main: Option<bool>) -> MergeState {
+    match (state, contains_main) {
+        (MergeState::Other, Some(false)) => MergeState::Behind,
+        (state, _) => state,
+    }
+}
+
+/// From GitHub's `compare/main...head`: whether the head contains main.
+/// `None` for anything that is not a well-formed comparison.
+pub(super) fn compare_contains_base(raw: &str) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let behind = value.get("behind_by")?.as_u64()?;
+    let status = value.get("status")?.as_str()?;
+    match status {
+        "ahead" | "identical" => Some(behind == 0),
+        "behind" | "diverged" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `head` contains current main, from one REST read. `None` when
+/// GitHub's answer is unavailable.
+pub(super) async fn head_contains_main(root: &Path, repository: &str, head: &str) -> Option<bool> {
+    if !commit_id(head) { return None; }
+    let endpoint = format!("repos/{repository}/compare/main...{head}");
+    match run(&gh_bin(), &["api", &endpoint, "--jq", "{status,behind_by}"], root).await {
+        Ok((true, raw, _)) => compare_contains_base(&raw),
+        _ => None,
+    }
+}
+
 /// #2583: nightly review mode only. A draft whose required checks went red
 /// while it sat BEHIND main may be red only because the main it merged was
 /// red; main may since have been fixed. Merging current main in is the one
@@ -186,6 +222,28 @@ mod tests {
         git(root, &["checkout", "-q", "--detach", reviewed]);
         git(root, &["merge", "-q", "--no-ff", "--no-edit", main]);
         git(root, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn without_strict_protection_a_green_clean_head_lacking_main_updates_first() {
+        // #2800: strict off, so GitHub said CLEAN for heads that lacked main.
+        let clean = merge_state(&serde_json::json!({"mergeStateStatus": "CLEAN"}));
+        let lacks = compare_contains_base(r#"{"status":"diverged","ahead_by":4,"behind_by":3}"#);
+        assert_eq!(lacks, Some(false));
+        assert_eq!(step(Some(true), effective_merge_state(clean, lacks)), Step::UpdateBranch);
+        let current = compare_contains_base(r#"{"status":"ahead","behind_by":0}"#);
+        assert_eq!(current, Some(true));
+        assert_eq!(step(Some(true), effective_merge_state(clean, current)), Step::Merge);
+        // Unknown ancestry keeps GitHub's state; the merge path re-reads it.
+        assert_eq!(effective_merge_state(clean, None), MergeState::Other);
+        assert_eq!(effective_merge_state(MergeState::Behind, Some(true)), MergeState::Behind);
+        // Never green from this: a red or pending head still waits.
+        assert_eq!(step(Some(false), effective_merge_state(clean, lacks)), Step::AwaitChecks);
+        assert_eq!(step(None, effective_merge_state(clean, lacks)), Step::AwaitChecks);
+        assert_eq!(compare_contains_base(r#"{"status":"identical","behind_by":0}"#), Some(true));
+        for malformed in ["", "{}", r#"{"status":"ahead"}"#, r#"{"behind_by":0}"#, r#"{"status":"odd","behind_by":0}"#] {
+            assert_eq!(compare_contains_base(malformed), None, "{malformed}");
+        }
     }
 
     #[test]

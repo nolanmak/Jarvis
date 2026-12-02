@@ -7,6 +7,8 @@ import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { fillApproval } from "./fillAsk";
+import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
 import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
@@ -123,6 +125,9 @@ function approvalsLocals(freshId?: string) {
     platformLabel,
     cardRecipients,
     cardSubject,
+    // #2818 — open needs-input asks on the card.
+    parseNeedsInput,
+    askLabel,
     freshId,
     // #2816 — the Schedule picker and send times, in the owner's zone.
     schedulePresets: WEB_SCHEDULE_PRESETS,
@@ -243,6 +248,13 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
     const { thread } = await resetSession(String(req.params.id));
     res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.post("/web/approvals/:id/fill", handle(async (req, res) => {
+    const actionId = String(req.params.id);
+    const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {

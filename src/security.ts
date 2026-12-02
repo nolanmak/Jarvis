@@ -486,7 +486,7 @@ export function contentSecurityPolicy(_req: Request, res: Response, next: NextFu
       "default-src 'self'",
       "script-src 'self'",
       "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data:",
+      "img-src 'self' data: blob:",
       "connect-src 'self'",
       "font-src 'self' data:",
       "frame-ancestors 'none'",
