@@ -49,6 +49,9 @@ enum Op {
         thread_id: String,
         turn_id: String,
         text: String,
+        /// Staged composer uploads (`web_attachments`), in order.
+        #[serde(default)]
+        attachments: Vec<String>,
     },
     #[serde(rename = "turn.cancel")]
     TurnCancel { turn_id: String },
@@ -68,6 +71,9 @@ enum Op {
         before: Option<i64>,
         limit: Option<usize>,
     },
+    /// #2817 — a web reminder's Acknowledge (`ack`) / Dismiss (`dismiss`).
+    #[serde(rename = "loop.resolve")]
+    LoopResolve { turn_id: String, verb: String },
 }
 
 /// The thread object the dashboard client expects (`WebThread` in
@@ -110,6 +116,17 @@ impl WebSurface {
         sources: ConversationSources,
     ) -> Self {
         let conversations = Arc::new(ConversationViewer::new(Arc::clone(&store), sources));
+        Self::with_viewer(store, runner, actions, conversations)
+    }
+
+    /// #3108 — share one viewer (and its cache) with the Discord card's
+    /// "Show conversation".
+    pub fn with_viewer(
+        store: Arc<Store>,
+        runner: Arc<WebTurnRunner>,
+        actions: Option<Arc<dyn ApprovalActionHandler>>,
+        conversations: Arc<ConversationViewer>,
+    ) -> Self {
         Self {
             store,
             runner,
@@ -135,14 +152,16 @@ impl WebSurface {
                 thread_id,
                 turn_id,
                 text,
+                attachments,
             } => {
-                let submitted = self.runner.submit(&thread_id, &turn_id, &text)?;
+                let submitted = self.runner.submit_with(&thread_id, &turn_id, &text, &attachments)?;
                 json!({"turn_id": turn_id, "status": submitted.status.as_str()})
             }
             Op::TurnCancel { turn_id } => {
                 let status = self.runner.cancel(&turn_id)?;
                 json!({"turn_id": turn_id, "status": status.as_str()})
             }
+            Op::LoopResolve { turn_id, verb } => resolve_loop(&self.store, &turn_id, &verb)?,
             Op::ActionResolve { .. } | Op::ConversationRead { .. } => {
                 unreachable!("dispatched async")
             }
@@ -198,6 +217,33 @@ impl WebOps for WebSurface {
         }
         self.run(op).map_err(refusal)
     }
+}
+
+/// `loop.resolve` (#2817): close the nag cycle a web reminder was posted
+/// for, exactly as the Discord Acknowledge / Dismiss buttons do.
+fn resolve_loop(store: &Store, turn_id: &str, verb: &str) -> Result<Value, WebChatError> {
+    use augmentagent_approval_discord::{resolve_web_reminder, WebReminderOutcome};
+    let dismissed = match verb {
+        "ack" => false,
+        "dismiss" => true,
+        _ => return Err(WebChatError::BadRequest("verb must be ack or dismiss".into())),
+    };
+    // A post without controls is refused before anything is recorded.
+    store.web_loop_control(turn_id)?;
+    let outcome = resolve_web_reminder(store, turn_id, dismissed).map_err(|error| {
+        match error.downcast::<WebChatError>() {
+            Ok(refusal) => refusal,
+            Err(error) => WebChatError::Store(augmentagent_store::StoreError::InvalidInput(
+                format!("{error:#}"),
+            )),
+        }
+    })?;
+    let outcome = match outcome {
+        WebReminderOutcome::Acknowledged => "acknowledged",
+        WebReminderOutcome::Dismissed => "dismissed",
+        WebReminderOutcome::AlreadyHandled => "already_handled",
+    };
+    Ok(json!({"turn_id": turn_id, "outcome": outcome}))
 }
 
 /// `conversation.read` (#3106): one page of the conversation an approval
@@ -374,7 +420,8 @@ pub fn start(
     store: Arc<Store>,
     query: impl FnOnce(PathBuf) -> Arc<dyn augmentagent_approval_discord::QueryHandler>,
     actions: Option<Arc<dyn ApprovalActionHandler>>,
-    sources: ConversationSources,
+    commands: Vec<Arc<dyn crate::web_turn_runner::WebCommand>>,
+    conversations: Arc<ConversationViewer>,
     stop: CancellationToken,
 ) -> Option<tokio::task::JoinHandle<anyhow::Result<()>>> {
     let Some(value) = std::env::var_os("AUGMENTAGENT_WEB_SOCKET") else {
@@ -412,8 +459,14 @@ pub fn start(
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let handler = query(wiki.clone());
-    let runner = WebTurnRunner::new(Arc::clone(&store), handler, cwd.display().to_string());
-    let surface = Arc::new(WebSurface::with_sources(store, runner, actions, sources));
+    let runner = WebTurnRunner::with_commands_and_uploads(
+        Arc::clone(&store),
+        handler,
+        cwd.display().to_string(),
+        commands,
+        Some(crate::web_attachments::upload_dir(&path)),
+    );
+    let surface = Arc::new(WebSurface::with_viewer(store, runner, actions, conversations));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
     Some(tokio::spawn(async move {
         if let Err(error) = listener.serve(surface, stop.clone()).await {
@@ -559,11 +612,75 @@ mod tests {
         assert_eq!(read["ok"], true, "{read}");
         assert_eq!(read["conversation"]["action_id"], action.as_str());
         assert_eq!(read["conversation"]["draft_body"], "hello");
+        let attached = json!({"v":1,"op":"turn.submit","thread_id":id,"turn_id":"t4","text":"hi",
+            "attachments":["0f8fad5b-d9cb-469f-a165-70867728950e"]});
+        assert_eq!(code(call(&surface, attached).await), "bad_request", "no upload dir, no attachments");
         let extra = json!({"v":1,"op":"thread.create","colour":"red"});
         assert_eq!(code(call(&surface, extra).await), "bad_request");
         let archived = json!({"v":1,"op":"thread.set","thread_id":id,"archived":true});
         call(&surface, archived).await;
         let late = json!({"v":1,"op":"turn.submit","thread_id":id,"turn_id":"t3","text":"hi"});
         assert_eq!(code(call(&surface, late).await), "thread_archived");
+    }
+}
+
+#[cfg(test)]
+mod loop_resolve_tests {
+    use super::*;
+    use crate::surface_conformance_tests::{isolated, querier};
+    use crate::web_surface_transport::respond;
+    use augmentagent_approval_discord::{web_loop_ref, LoopPoster, WebAwareLoopPoster};
+    use augmentagent_channel_core::providers::ProviderKind;
+    use augmentagent_channel_core::surface_conformance::RecordingNativeProvider;
+
+    async fn call(surface: &WebSurface, request: Value) -> Value {
+        respond(request.to_string().as_bytes(), surface).await
+    }
+
+    /// #2817 — a web reminder's Acknowledge / Dismiss buttons.
+    #[tokio::test]
+    async fn loop_resolve_acks_and_dismisses_web_reminders_once() {
+        let Some(root) = isolated(
+            "web_surface::loop_resolve_tests::loop_resolve_acks_and_dismisses_web_reminders_once",
+            "WEB_SURFACE_LOOP_ROOT",
+        ) else {
+            return;
+        };
+        let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+        let handler = querier(&root, &provider);
+        let store = handler.conversation_store.clone().unwrap();
+        let runner = WebTurnRunner::new(Arc::clone(&store), Arc::new(handler), root.display().to_string());
+        let surface = WebSurface::new(Arc::clone(&store), runner, None);
+        let thread = store.web_create_thread(None).unwrap().id;
+        let channel_ref = web_loop_ref(&thread);
+        let loop_id = store
+            .create_user_loop_with_model("owner", "web", &channel_ref, 3600, "meds", None, None, None, None, true)
+            .unwrap();
+        store.open_nag_cycle(&loop_id, 1_000).unwrap();
+        let poster = WebAwareLoopPoster::new(Arc::clone(&store), None);
+        poster.post_reminder(&channel_ref, "take meds", &loop_id, 1_000).await.unwrap();
+        let turn_id: String = store
+            .with_conn(|c| c.query_row("SELECT turn_id FROM web_loop_controls", [], |r| r.get(0)))
+            .unwrap();
+
+        let acked = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":turn_id,"verb":"ack"})).await;
+        assert_eq!(acked, json!({"ok":true,"turn_id":turn_id,"outcome":"acknowledged"}));
+        let again = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":turn_id,"verb":"dismiss"})).await;
+        assert_eq!(again["outcome"], "already_handled");
+        assert!(store.list_user_loops("owner").unwrap()[0].nag_cycle_ms.is_none());
+
+        store.open_nag_cycle(&loop_id, 2_000).unwrap();
+        poster.post_reminder(&channel_ref, "take meds", &loop_id, 2_000).await.unwrap();
+        let second: String = store
+            .with_conn(|c| c.query_row("SELECT turn_id FROM web_loop_controls WHERE cycle_ms = 2000", [], |r| r.get(0)))
+            .unwrap();
+        let dismissed = call(&surface, json!({"v":1,"op":"loop.resolve","turn_id":second,"verb":"dismiss"})).await;
+        assert_eq!(dismissed["outcome"], "dismissed");
+
+        let code = |v: Value| v["code"].as_str().unwrap().to_string();
+        let bad = json!({"v":1,"op":"loop.resolve","turn_id":second,"verb":"approve"});
+        assert_eq!(code(call(&surface, bad).await), "bad_request");
+        let missing = json!({"v":1,"op":"loop.resolve","turn_id":"nope","verb":"ack"});
+        assert_eq!(code(call(&surface, missing).await), "turn_not_found");
     }
 }

@@ -20,6 +20,7 @@ import {
   listApprovals,
   listThreads,
   resolveApproval,
+  resolveLoopReminder,
   resetSession,
   submitTurn,
   threadLog,
@@ -57,6 +58,8 @@ const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   turn_conflict: "That message was already sent with different text.",
   already_resolved: "Already resolved elsewhere.",
   text_too_large: "Message is over 32 KiB.",
+  file_too_large: "That file is over 20 MB.",
+  upload_not_found: "That file is no longer available.",
   thread_busy: "Jarvis is still working on this thread. Try again in a moment.",
   jarvis_offline: "Jarvis is offline right now.",
   web_disabled: "Jarvis web chat is not enabled on this server.",
@@ -157,7 +160,9 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
 
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
-  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+  const log = threadLog(db, threadId, {});
+  const controls = db.loopControls([...new Set(log.messages.map((m) => m.turn_id))]);
+  return { thread, rows: logRows(log, controls), clockTime };
 }
 
 /**
@@ -242,6 +247,11 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.post("/web/turns/:id/cancel", handle(async (req, res) => {
     await cancelTurn(String(req.params.id));
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
+  router.post("/web/turns/:id/loop", handle(async (req, res) => {
+    await resolveLoopReminder(String(req.params.id), req.body);
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
   }));
 

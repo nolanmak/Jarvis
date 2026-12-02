@@ -17,9 +17,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
+import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -343,16 +346,22 @@ MOUNT_OPTIONS = {RO: ['ro', 'nosuid', 'nodev', 'bind'], RW: ['rw', 'nosuid', 'no
 # §6 bind rows: guest path -> (access, modes that mount it).
 BIND_ROWS = {
     '/usr': (RO, MODES), '/etc/alternatives': (RO, ('build',)),
-    '/workspace': (RW, ('build',)), '/root/control': (RW_NOEXEC, ('build',)),
+    '/workspace': (RW, ('build',)), '/root/control': (RW_NOEXEC, ('build', 'compute')),
     '/toolchain': (RO, ('build',)), '/cargo/registry': (RO, ('build',)), '/cargo/git': (RO, ('build',)),
     '/ort-cache': (RO, ('build', 'compute')), '/ci-runtime': (RW, ('build',)),
     '/ci-git-objects': (RO, ('build',)), '/build-cache': (RW, ('build',)), '/native': (RO, ('native',)),
+    # #3135: compute dependency preparation only, always with /root/control and never with /ort-cache.
+    '/cache': (RW, ('compute',)),
 }
+COMPUTE_PREPARE = {'/cache', '/root/control'}
 REQUIRED_BINDS = {'build': {'/usr', '/etc/alternatives', '/workspace', '/root/control'},
                   'native': {'/usr', '/native'}, 'compute': {'/usr'}}
-NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
+# A workspace segment may hold single inner spaces (#3143): never leading, trailing or doubled.
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*( [A-Za-z0-9@+._-]+)*)*/node_modules\Z')
 TMPFS_ROWS = {'build': ['/tmp', '/home/worker'], 'native': ['/tmp', '/home/worker', '/workspace'],
-              'compute': ['/tmp', '/home/worker']}
+              'compute': ['/tmp', '/home/worker', '/work', '/outputs']}
+# #3135: compute's tmpfs rows are capped like the KVM compute guest's.
+COMPUTE_TMPFS_SIZES = {'/tmp': 'size=128m', '/home/worker': 'size=16m', '/work': 'size=256m', '/outputs': 'size=64m'}
 DROPPED_ENTRIES = ('dev/console', 'init')
 DROPPED_TREES = ('bootstrap', 'modules')
 
@@ -365,8 +374,9 @@ def d6_resources(memory_mb):
             'cpu': {'quota': 200000, 'period': 100000}, 'pids': {'limit': 512}}
 
 
-def _tmpfs(destination):
-    options = ['nosuid', 'nodev'] + (['mode=1777'] if destination == '/tmp' else [])
+def _tmpfs(destination, mode=None):
+    options = ['nosuid', 'nodev'] + ([COMPUTE_TMPFS_SIZES[destination]] if mode == 'compute' else [])
+    options += ['mode=1777'] if destination == '/tmp' else ['mode=0700'] if destination in ('/work', '/outputs') else []
     return {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs', 'options': options}
 
 
@@ -398,6 +408,8 @@ def _binds(mounts, mode):
                      'options': list(MOUNT_OPTIONS[access])})
     if not REQUIRED_BINDS[mode] <= seen:
         raise Unavailable('sandbox mount table is incomplete')
+    if mode == 'compute' and seen & COMPUTE_PREPARE and (not COMPUTE_PREPARE <= seen or '/ort-cache' in seen):
+        raise Unavailable('compute preparation takes exactly its cache and control rows')
     return rows
 
 
@@ -414,7 +426,7 @@ def bundle_config(mounts, mode, memory_mb):
         'root': {'path': 'rootfs', 'readonly': False},
         'hostname': 'jarvis-sandbox',
         'mounts': [{'destination': '/proc', 'type': 'proc', 'source': 'proc'},
-                   *[_tmpfs(path) for path in TMPFS_ROWS[mode]], *_binds(mounts, mode)],
+                   *[_tmpfs(path, mode) for path in TMPFS_ROWS[mode]], *_binds(mounts, mode)],
         # B5: the launcher, never the bundle, sets linux.cgroupsPath.
         'linux': {'namespaces': [{'type': name} for name in NAMESPACES], 'resources': d6_resources(memory_mb)},
     }
@@ -476,3 +488,117 @@ def oci_bundle(entries, mounts, mode, *, private_dir, memory_mb):
     with os.fdopen(descriptor, 'w') as stream:
         json.dump(config, stream)
     return config_path, rootfs
+
+
+# D8 readiness smoke: `python3 -I sandbox_backend.py --smoke <runtime.json>`, run by Rust preflight.
+GVISOR = 2
+LAUNCHER = '/usr/local/libexec/jarvis-runsc'
+SMOKE_SECONDS = 120
+SMOKE_CHECKS = ('p1', 'p4', 'loopback')
+# Runs as sandbox root inside the tiny bundle. A child drops to the worker uid with
+# no_new_privs (as the guest runner does) and must be refused: P1, a sandbox-root
+# 0700 file and setuid(0); P4, /proc/1/environ and signalling pid 1. Loopback: the
+# only interface is `lo` and an outside address can't be reached.
+SMOKE_PROBE = r'''import ctypes, json, os, socket, sys
+uid, gid = int(sys.argv[1]), int(sys.argv[2])
+os.makedirs('/root', mode=0o700, exist_ok=True); os.chmod('/root', 0o700)
+with open('/root/secret', 'w') as stream: stream.write('sandbox root only')
+os.chmod('/root/secret', 0o600)
+
+def refused(action):
+    try:
+        action()
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return False
+
+read, write = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(read)
+    ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0)
+    os.setgroups([]); os.setgid(gid); os.setuid(uid)
+    p1 = refused(lambda: open('/root/secret').read()) and refused(lambda: os.setuid(0))
+    p4 = refused(lambda: open('/proc/1/environ', 'rb').read()) and refused(lambda: os.kill(1, 0))
+    os.write(write, json.dumps({'p1': p1, 'p4': p4}).encode()); os._exit(0)
+os.close(write)
+with os.fdopen(read, 'rb') as stream: result = json.loads(stream.read() or b'{}')
+os.waitpid(child, 0)
+with open('/proc/net/dev') as stream:
+    interfaces = {line.split(':')[0].strip() for line in stream.readlines()[2:]}
+probe = socket.socket(); probe.settimeout(2)
+result['loopback'] = interfaces <= {'lo'} and probe.connect_ex(('192.0.2.1', 80)) != 0
+print(json.dumps({'p1': result.get('p1') is True, 'p4': result.get('p4') is True, 'loopback': result['loopback']}))
+'''
+
+
+def smoke_bundle(bundle, memory_mb):
+    """The probe bundle, in exactly the shape the launcher's D5 check accepts."""
+    rootfs = bundle / 'rootfs'
+    rootfs.mkdir(mode=0o755)
+    for name in ('bin', 'lib', 'lib64', 'sbin'):
+        (rootfs / name).symlink_to(f'usr/{name}')
+    (rootfs / 'usr').mkdir(); (rootfs / 'proc').mkdir(); (rootfs / 'tmp').mkdir()
+    (rootfs / 'smoke-probe.py').write_text(SMOKE_PROBE)
+    caps = ['CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_SETGID', 'CAP_SETUID', 'CAP_KILL']
+    config = {
+        'ociVersion': OCI_VERSION, 'hostname': 'jarvis-smoke', 'root': {'path': 'rootfs', 'readonly': False},
+        'process': {'user': {'uid': 0, 'gid': 0}, 'cwd': '/', 'env': list(PROCESS_ENV),
+                    'args': ['/usr/bin/python3', '-I', '/smoke-probe.py', str(os.getuid()), str(os.getgid())],
+                    'capabilities': {kind: caps for kind in ('bounding', 'effective', 'permitted')}},
+        'mounts': [{'destination': '/proc', 'type': 'proc', 'source': 'proc'}, _tmpfs('/tmp'),
+                   {'destination': '/usr', 'type': 'bind', 'source': '/usr', 'options': list(MOUNT_OPTIONS[RO])}],
+        'linux': {'namespaces': [{'type': kind} for kind in NAMESPACES], 'resources': d6_resources(memory_mb)},
+    }
+    descriptor = os.open(bundle / 'config.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as stream:
+        json.dump(config, stream)
+
+
+def smoke(runtime_path, *, run=subprocess.run, home=None):
+    """True only if the probe bundle reports P1, P4 and loopback-only networking."""
+    try:
+        descriptor = os.open(runtime_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor) as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return False
+            config = json.load(stream)
+        if not isinstance(config, dict) or version(config) != GVISOR or type(config.get('memory_mb')) is not int:
+            return False
+    except (OSError, ValueError):
+        return False
+    root = Path(home or pwd.getpwuid(os.getuid()).pw_dir) / '.local/state/augmentagent/sandbox'
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ident = secrets.token_hex(8)
+    bundle = Path(tempfile.mkdtemp(prefix='smoke-', dir=root))
+    command = ['sudo', '-n', LAUNCHER]
+    try:
+        smoke_bundle(bundle, max(512, min(config['memory_mb'], 4096)))
+        try:
+            outcome = run([*command, 'run', str(bundle), ident], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=SMOKE_SECONDS)
+            report = json.loads(outcome.stdout.decode().strip().splitlines()[-1])
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return False
+        return (outcome.returncode == 0 and isinstance(report, dict)
+                and all(report.get(check) is True for check in SMOKE_CHECKS))
+    finally:
+        try:
+            run([*command, 'delete', ident], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=SMOKE_SECONDS)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        shutil.rmtree(bundle, ignore_errors=True)
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] != '--smoke':
+        return 2
+    return 0 if smoke(argv[1]) else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

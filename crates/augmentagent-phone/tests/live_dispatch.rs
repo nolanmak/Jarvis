@@ -62,6 +62,15 @@ fn duplicate_delegation_and_result_receipts_survive_restart_and_chat_delivery() 
     assert!(store
         .phone_enqueue_live_dispatch(&id, "session-one", "del", "Delete calendar")
         .is_err());
+    assert_eq!(
+        store.phone_live_dispatch_task(&id, "del").unwrap().as_deref(),
+        Some(task.as_str()),
+        "the durable binding identifies a replayed delegation after restart"
+    );
+    assert!(store
+        .phone_live_dispatch_task(&id, "del-unknown")
+        .unwrap()
+        .is_none());
     assert_eq!(store.phone_pending_dispatches().unwrap().len(), 1);
     assert!(store.phone_start_dispatch(&id, &task).unwrap());
     store

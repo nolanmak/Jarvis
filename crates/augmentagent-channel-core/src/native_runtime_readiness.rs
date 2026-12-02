@@ -13,6 +13,10 @@ pub struct RuntimeReport {
     pub verified_files: usize,
     pub verified_bytes: u64,
     pub live_verified: bool,
+    /// D8 `sandbox:<status>`; present only when the runtime config declares a
+    /// non-v1 version, so v1 (QEMU) readiness output is unchanged.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub sandbox: Option<String>,
 }
 
 pub fn inspect() -> RuntimeReport {
@@ -22,9 +26,7 @@ pub fn inspect() -> RuntimeReport {
 
 pub fn inspect_at(path:Option<&Path>) -> RuntimeReport {
     use sha2::{Digest,Sha256};
-    let mut report=RuntimeReport {status:"policy-missing".into(),policy_sha256:None,guest_manifest_sha256:None,
-        build_status:"unverified".into(),build_config_sha256:None,build_artifact_sha256:BTreeMap::new(),providers:BTreeMap::new(),
-        verified_files:0,verified_bytes:0,live_verified:false};
+    let mut report=RuntimeReport::unverified();
     let Some(path)=path else{return report};
     let bytes=match private(path) {Ok(bytes)=>bytes,Err(error)=>{
         report.status=if error.downcast_ref::<std::io::Error>().is_some_and(|error|error.kind()==std::io::ErrorKind::NotFound) {
@@ -40,6 +42,9 @@ pub fn inspect_at(path:Option<&Path>) -> RuntimeReport {
     match verify_build_config(&policy.runtime_config) {
         Ok((config,artifacts))=>{report.build_status="build-declaration-verified".into();report.build_config_sha256=Some(config);report.build_artifact_sha256=artifacts;},
         Err(error)=>report.build_status=build_error_status(&error,&policy.runtime_config).into(),
+    }
+    if let Some(value)=declared_sandbox(&policy.runtime_config) {
+        report.sandbox=Some(sandbox_status(&report.build_status,&policy.runtime_config,&value,report.build_config_sha256.as_deref(),&LiveSandbox).into());
     }
     match verify_guest(&policy.guest_runtime) {
         Ok((manifest,files,bytes))=>{
@@ -294,13 +299,157 @@ fn verify_v2_build_config(bytes:Vec<u8>,value:&serde_json::Value,root_uid:u32,la
     Ok((format!("{:x}",Sha256::digest(bytes)),hashes))
 }
 
-/// A preflight rejection is authoritative only for the observed declaration.
-/// Success is not a role/resource/live readiness claim; launch revalidates it.
-pub fn preflight() -> Result<RuntimeReport> {
-    let report=inspect();
+/// D8: the gVisor smoke runs this exact embedded copy, never a file on disk.
+const SANDBOX_BACKEND:&[u8]=include_bytes!("../../../scripts/sandbox_backend.py");
+/// The embedded wrapper every gVisor launch runs; its digest keys the smoke cache.
+const GVISOR_WRAPPER:&[u8]=include_bytes!("../../../scripts/gvisor-wrapper.py");
+const SMOKE_TTL_SECS:u64=24*60*60;
+const SMOKE_DEADLINE:std::time::Duration=std::time::Duration::from_secs(180);
+
+/// Host facts behind D8's `sandbox:<status>`; tests substitute a fake.
+pub(crate) trait SandboxHost {
+    fn linux(&self)->bool;
+    fn launcher_available(&self)->bool;
+    fn smoke(&self,config:&Path,value:&serde_json::Value,config_sha256:&str)->bool;
+}
+
+/// The runtime config when it declares a non-v1 `version` (D9 migration
+/// switch). No `version`, `1`, or an unreadable config is never gated here;
+/// the existing build status already reports those.
+fn declared_sandbox(path:&Path)->Option<serde_json::Value> {
+    let value:serde_json::Value=serde_json::from_slice(&private(path).ok()?).ok()?;
+    match value.as_object()?.get("version") {None=>None,Some(version) if *version==1=>None,Some(_)=>Some(value)}
+}
+
+/// D8's shared probe for callers outside preflight (doctor): the same status,
+/// probes and smoke cache as `inspect`. `None` for a v1 (QEMU) config.
+pub fn sandbox_for_config(config:&Path)->Option<String> {sandbox_for_config_with(config,&LiveSandbox)}
+
+fn sandbox_for_config_with(config:&Path,host:&dyn SandboxHost)->Option<String> {
+    let value=declared_sandbox(config)?;
+    let verified=verify_build_config(config);
+    let build_status=match &verified {Ok(_)=>"build-declaration-verified",Err(error)=>build_error_status(error,config)};
+    Some(sandbox_status(build_status,config,&value,verified.as_ref().ok().map(|(digest,_)|digest.as_str()),host).into())
+}
+
+/// D8 precedence: unsupported-os, config-invalid, launcher-unavailable,
+/// smoke-failed, ready. Each probe runs only once the earlier ones pass.
+fn sandbox_status(build_status:&str,config:&Path,value:&serde_json::Value,config_sha256:Option<&str>,host:&dyn SandboxHost)->&'static str {
+    if !host.linux() {return "unsupported-os";}
+    let Some(digest)=config_sha256.filter(|_|build_status=="build-declaration-verified") else {return "config-invalid"};
+    if !host.launcher_available() {return "launcher-unavailable";}
+    if !host.smoke(config,value,digest) {return "smoke-failed";}
+    "ready"
+}
+
+/// The launcher must be a root-owned regular file without group/other write,
+/// and `sudo -n -l <launcher>` must permit it.
+fn launcher_available(path:&Path,root_uid:u32,sudo_permits:impl FnOnce()->bool)->bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata|metadata.is_file() && metadata.uid()==root_uid && metadata.mode() & 0o022==0)
+        && sudo_permits()
+}
+
+#[derive(Clone)]
+struct HostFacts {kernel_release:String,unprivileged_userns_clone:String,apparmor_restrict_unprivileged_userns:String}
+
+impl HostFacts {
+    fn observe()->Self {
+        let sysctl=|name:&str|std::fs::read_to_string(format!("/proc/sys/kernel/{name}")).map(|value|value.trim().to_owned()).unwrap_or_else(|_|"absent".into());
+        let mut name:libc::utsname=unsafe{std::mem::zeroed()};
+        let kernel_release=if unsafe{libc::uname(&mut name)}==0 {
+            unsafe{std::ffi::CStr::from_ptr(name.release.as_ptr())}.to_string_lossy().into_owned()
+        } else {"unknown".into()};
+        HostFacts{kernel_release,unprivileged_userns_clone:sysctl("unprivileged_userns_clone"),
+            apparmor_restrict_unprivileged_userns:sysctl("apparmor_restrict_unprivileged_userns")}
+    }
+}
+
+/// Every input the smoke result depends on; any change invalidates the cache.
+fn smoke_key(value:&serde_json::Value,config_sha256:&str,facts:&HostFacts)->BTreeMap<String,String> {
+    use sha2::{Digest,Sha256};
+    BTreeMap::from([
+        ("gvisor_manifest".into(),format!("{:x}",Sha256::digest(value["gvisor_manifest"].to_string()))),
+        ("launcher_sha256".into(),value["launcher_sha256"].as_str().unwrap_or_default().to_owned()),
+        ("kernel_release".into(),facts.kernel_release.clone()),
+        ("runtime_json".into(),config_sha256.to_owned()),
+        ("sandbox_backend".into(),format!("{:x}",Sha256::digest(SANDBOX_BACKEND))),
+        ("gvisor_wrapper".into(),format!("{:x}",Sha256::digest(GVISOR_WRAPPER))),
+        ("unprivileged_userns_clone".into(),facts.unprivileged_userns_clone.clone()),
+        ("apparmor_restrict_unprivileged_userns".into(),facts.apparmor_restrict_unprivileged_userns.clone()),
+    ])
+}
+
+/// Reuse a pass only when every key field matches and it is under 24 h old.
+/// Failures are never cached; an unreadable cache just reruns the smoke.
+fn smoke_cached(cache:&Path,key:&BTreeMap<String,String>,now:u64,run:impl FnOnce()->bool)->bool {
+    let key=serde_json::to_value(key).unwrap_or_default();
+    let cached=private(cache).ok().and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if cached.is_some_and(|cached|cached["key"]==key && cached["passed"]==true
+        && cached["at"].as_u64().is_some_and(|at|at<=now && now-at<SMOKE_TTL_SECS)) {return true;}
+    if !run() {return false;}
+    let pending=cache.with_extension(format!("tmp-{}",std::process::id()));
+    let _=std::fs::remove_file(&pending);
+    let body=serde_json::json!({"key":key,"passed":true,"at":now}).to_string();
+    if write(&pending,body.as_bytes()).and_then(|_|Ok(std::fs::rename(&pending,cache)?)).is_err() {let _=std::fs::remove_file(&pending);}
+    true
+}
+
+/// `python3 -I <embedded sandbox_backend.py> --smoke <runtime.json>`, bounded.
+fn run_smoke(state:&Path,config:&Path)->bool {
+    let script=state.join(format!("sandbox-smoke-{}.py",std::process::id()));
+    let _=std::fs::remove_file(&script);
+    if write(&script,SANDBOX_BACKEND).is_err() {return false;}
+    let passed=(||{
+        let mut child=std::process::Command::new("/usr/bin/python3").arg("-I").arg(&script).arg("--smoke").arg(config)
+            .env_clear().env("PATH","/usr/bin:/bin").stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?;
+        let deadline=std::time::Instant::now()+SMOKE_DEADLINE;
+        loop {
+            if let Some(status)=child.try_wait().ok()? {return Some(status.success());}
+            if std::time::Instant::now()>=deadline {let _=child.kill();let _=child.wait();return Some(false);}
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })().unwrap_or(false);
+    let _=std::fs::remove_file(&script);
+    passed
+}
+
+struct LiveSandbox;
+
+impl SandboxHost for LiveSandbox {
+    fn linux(&self)->bool {cfg!(target_os="linux")}
+    fn launcher_available(&self)->bool {
+        launcher_available(Path::new(RUNSC_LAUNCHER),0,||std::process::Command::new("/usr/bin/sudo").args(["-n","-l",RUNSC_LAUNCHER])
+            .env_clear().env("PATH","/usr/bin:/bin").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).status().is_ok_and(|status|status.success()))
+    }
+    fn smoke(&self,config:&Path,value:&serde_json::Value,config_sha256:&str)->bool {
+        let Some(state)=crate::state_dir::state_dir() else {return false};
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|elapsed|elapsed.as_secs()).unwrap_or(0);
+        smoke_cached(&state.join("sandbox-smoke.json"),&smoke_key(value,config_sha256,&HostFacts::observe()),now,||run_smoke(&state,config))
+    }
+}
+
+impl RuntimeReport {
+    fn unverified()->Self {
+        RuntimeReport{status:"policy-missing".into(),policy_sha256:None,guest_manifest_sha256:None,
+            build_status:"unverified".into(),build_config_sha256:None,build_artifact_sha256:BTreeMap::new(),providers:BTreeMap::new(),
+            verified_files:0,verified_bytes:0,live_verified:false,sandbox:None}
+    }
+}
+
+fn preflight_report(report:RuntimeReport)->Result<RuntimeReport> {
+    if let Some(status)=report.sandbox.as_deref().filter(|status|*status!="ready") {anyhow::bail!("native-runtime:sandbox-{status}");}
     ensure!(report.status=="native-guest-verified","native-runtime:{}",report.status);
     ensure!(report.build_status=="build-declaration-verified","native-runtime:{}",report.build_status);
     Ok(report)
+}
+
+/// A preflight rejection is authoritative only for the observed declaration.
+/// Success is not a role/resource/live readiness claim; launch revalidates it.
+/// A declared gVisor sandbox that is not ready blocks dispatch first (D8).
+pub fn preflight() -> Result<RuntimeReport> {
+    preflight_report(inspect())
 }
 
 #[derive(Debug,Serialize)]
@@ -591,6 +740,118 @@ mod tests {
             let expected=if scenario.starts_with("launcher") {"build-config-launcher-mismatch"} else {"build-config-gvisor-mismatch"};
             assert_eq!(status,expected,"{scenario}: {result:?}");
         }
+    }
+    struct FakeHost {linux:bool,launcher:bool,smoke:bool,smoked:std::cell::Cell<bool>}
+    impl SandboxHost for FakeHost {
+        fn linux(&self)->bool {self.linux}
+        fn launcher_available(&self)->bool {self.launcher}
+        fn smoke(&self,_config:&Path,_value:&serde_json::Value,_config_sha256:&str)->bool {self.smoked.set(true);self.smoke}
+    }
+    #[test]
+    fn sandbox_status_covers_each_state_in_order() {
+        let verified="build-declaration-verified";
+        for (linux,build,launcher,smoke,expected) in [
+            (false,"build-config-gvisor-mismatch",false,false,"unsupported-os"),
+            (true,"build-config-gvisor-mismatch",false,false,"config-invalid"),
+            (true,"build-config-launcher-mismatch",true,true,"config-invalid"),
+            (true,"build-runtime-invalid",true,true,"config-invalid"),
+            (true,verified,false,false,"launcher-unavailable"),
+            (true,verified,true,false,"smoke-failed"),
+            (true,verified,true,true,"ready")] {
+            let host=FakeHost{linux,launcher,smoke,smoked:Default::default()};
+            let sha=(build==verified).then_some("digest");
+            assert_eq!(sandbox_status(build,Path::new("/runtime.json"),&serde_json::json!({}),sha,&host),expected);
+            assert_eq!(host.smoked.get(),matches!(expected,"smoke-failed"|"ready"),"{expected}: smoke ran out of order");
+        }
+        // launcher-unavailable: a refused `sudo -n -l`, or a launcher not root-owned or writable.
+        let root=tempfile::tempdir().unwrap();let launcher=root.path().join("jarvis-runsc");
+        std::fs::write(&launcher,b"launcher").unwrap();mode(&launcher,0o755);
+        assert!(launcher_available(&launcher,euid(),||true));
+        assert!(!launcher_available(&launcher,euid(),||false),"refused sudo -n -l");
+        assert!(!launcher_available(&launcher,euid().wrapping_add(1),||true),"launcher not root-owned");
+        assert!(!launcher_available(&root.path().join("absent"),euid(),||true));
+        mode(&launcher,0o775);assert!(!launcher_available(&launcher,euid(),||true),"group-writable launcher");
+        // Only a config that declares a non-v1 version is gated; v1 hosts are never probed.
+        let v1=v1_fixture(root.path());let (v2,_)=v2_fixture(root.path());
+        for (name,value,gated) in [("v1",v1.clone(),false),("v1-explicit",{let mut v=v1;v["version"]=1.into();v},false),
+            ("v2",v2.clone(),true),("v3",{let mut v=v2;v["version"]=3.into();v},true)] {
+            let config=root.path().join(format!("{name}.json"));write(&config,value.to_string().as_bytes()).unwrap();
+            assert_eq!(declared_sandbox(&config).is_some(),gated,"{name}");
+        }
+        assert!(declared_sandbox(&root.path().join("absent.json")).is_none());
+        // The shared probe doctor uses: nothing for v1, the D8 status for v2
+        // (these fixtures are not root-pinned, so the config is invalid).
+        let host=FakeHost{linux:true,launcher:true,smoke:true,smoked:Default::default()};
+        assert_eq!(sandbox_for_config_with(&root.path().join("v1.json"),&host),None);
+        assert_eq!(sandbox_for_config_with(&root.path().join("v2.json"),&host).as_deref(),Some("config-invalid"));
+        assert!(!host.smoked.get());
+    }
+    fn report(sandbox:Option<&str>,build_status:&str)->RuntimeReport {
+        let mut report=RuntimeReport::unverified();
+        report.status="native-guest-verified".into();report.build_status=build_status.into();
+        report.sandbox=sandbox.map(Into::into);report
+    }
+    #[test]
+    fn preflight_blocks_dispatch_on_each_sandbox_failure() {
+        let verified="build-declaration-verified";
+        for status in ["unsupported-os","config-invalid","launcher-unavailable","smoke-failed"] {
+            let error=preflight_report(report(Some(status),verified)).unwrap_err();
+            assert_eq!(error.to_string(),format!("native-runtime:sandbox-{status}"));
+        }
+        // The sandbox status names a v2 config failure before the build status does.
+        assert_eq!(preflight_report(report(Some("config-invalid"),"build-config-gvisor-mismatch")).unwrap_err().to_string(),
+            "native-runtime:sandbox-config-invalid");
+        assert!(preflight_report(report(Some("ready"),verified)).is_ok());
+        // v1 hosts carry no sandbox status: preflight is exactly as before.
+        assert!(preflight_report(report(None,verified)).is_ok());
+        assert_eq!(preflight_report(report(None,"build-runtime-invalid")).unwrap_err().to_string(),"native-runtime:build-runtime-invalid");
+        let serialized=serde_json::to_value(report(None,verified)).unwrap();
+        assert!(serialized.get("sandbox").is_none(),"v1 readiness JSON gained a sandbox field");
+        assert_eq!(serde_json::to_value(report(Some("ready"),verified)).unwrap()["sandbox"],"ready");
+    }
+    #[test]
+    fn smoke_cache_key_changes_invalidate() {
+        let root=tempfile::tempdir().unwrap();let state=root.path().join("state");
+        std::fs::create_dir(&state).unwrap();mode(&state,0o700);let cache=state.join("sandbox-smoke.json");
+        let (value,_)=v2_fixture(root.path());
+        let facts=HostFacts{kernel_release:"6.8.0".into(),unprivileged_userns_clone:"1".into(),apparmor_restrict_unprivileged_userns:"absent".into()};
+        let key=smoke_key(&value,"config-digest",&facts);
+        assert_eq!(key.keys().map(String::as_str).collect::<Vec<_>>(),["apparmor_restrict_unprivileged_userns","gvisor_manifest",
+            "gvisor_wrapper","kernel_release","launcher_sha256","runtime_json","sandbox_backend","unprivileged_userns_clone"]);
+        assert_eq!(key["sandbox_backend"],format!("{:x}",Sha256::digest(SANDBOX_BACKEND)));
+        // D8: the embedded gvisor-wrapper.py is part of what the smoke proves.
+        assert_eq!(key.get("gvisor_wrapper").map(String::as_str),
+            Some(format!("{:x}",Sha256::digest(include_bytes!("../../../scripts/gvisor-wrapper.py")))).as_deref());
+        let runs=std::cell::Cell::new(0);
+        let smoke=|key:&BTreeMap<String,String>,now:u64,passes:bool|smoke_cached(&cache,key,now,||{runs.set(runs.get()+1);passes});
+        assert!(smoke(&key,1_000,true));assert_eq!(runs.get(),1);
+        assert!(smoke(&key,1_000+86_399,true));assert_eq!(runs.get(),1,"a fresh matching pass is reused");
+        assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777,0o600);
+        assert!(smoke(&key,1_000+86_400,true));assert_eq!(runs.get(),2,"a pass expires after 24 h");
+        let now=1_000+86_400;
+        let mut changed=Vec::new();
+        let mut manifest=value.clone();manifest["gvisor_manifest"]["runsc"]=serde_json::Value::from("0".repeat(64));
+        changed.push(smoke_key(&manifest,"config-digest",&facts));
+        let mut launcher=value.clone();launcher["launcher_sha256"]=serde_json::Value::from("1".repeat(64));
+        changed.push(smoke_key(&launcher,"config-digest",&facts));
+        changed.push(smoke_key(&value,"other-config-digest",&facts));
+        for field in 0..3 {
+            let mut facts=facts.clone();
+            match field {0=>facts.kernel_release="6.9.0".into(),1=>facts.unprivileged_userns_clone="0".into(),_=>facts.apparmor_restrict_unprivileged_userns="1".into()}
+            changed.push(smoke_key(&value,"config-digest",&facts));
+        }
+        let mut backend=key.clone();backend.insert("sandbox_backend".into(),"other".into());changed.push(backend);
+        let mut wrapper=key.clone();wrapper.insert("gvisor_wrapper".into(),"other".into());changed.push(wrapper);
+        for (index,other) in changed.iter().enumerate() {
+            assert_ne!(other,&key,"variant {index} did not change the key");
+            let before=runs.get();assert!(smoke(other,now,true));assert_eq!(runs.get(),before+1,"variant {index} reused a stale pass");
+            assert!(smoke(&key,now,true));assert_eq!(runs.get(),before+2);
+        }
+        // A failure is never cached; a corrupt cache is ignored.
+        assert!(!smoke(&changed[0],now,false));assert!(!smoke(&changed[0],now,false));
+        assert_eq!(runs.get(),2+2*changed.len()+2);
+        std::fs::write(&cache,b"not json").unwrap();
+        let before=runs.get();assert!(smoke(&key,now,true));assert_eq!(runs.get(),before+1);
     }
     #[test]
     fn runtime_readiness_verifies_bytes_inventory_and_never_repairs_artifacts() {

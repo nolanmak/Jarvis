@@ -116,7 +116,10 @@ by this command; `backfill.py` covers earlier history.
 HEIC and HEIF photos (the iPhone default) are uploaded as JPEG copies, because
 the drafting models cannot open HEIC. The conversion uses macOS `sips`; if it
 fails, the original file is uploaded unchanged. Photos uploaded before this
-was added stay HEIC.
+was added stay HEIC. Jarvis converts those older objects to a temporary,
+readable JPEG when it fetches them for chat or drafting. On Linux, make
+`heif-convert` (provided by Ubuntu's `libheif-examples` package) available on
+the Jarvis service's PATH. On macOS, Jarvis uses the built-in `sips`.
 
 ### Setting up the bucket
 
@@ -389,12 +392,18 @@ augmentagent imessage compose --to +15555550100 --body-file - --post < message.t
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "hi"            # preview only
 augmentagent imessage compose --to "#Trip planning" --body "running late" --post                     # a group chat
 augmentagent imessage compose --chat-guid "any;+;chat123456789" --body "running late" --post          # same, by GUID
+augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --to "Sam" --body "hi both" --post  # the group of exactly Jane and Sam
+augmentagent imessage compose --to "imessage:chat123456789" --body "running late" --post              # a group by thread id
 ```
 
 `--to` takes a person from the wiki (full or first name, or page slug, matched
 against the explicit `imessage:` identities on `people/*.md`), an E.164
 phone number, an Apple-ID email, or `#<group title>` for an existing iMessage
 group chat (`--chat-guid <guid>` picks one of several groups sharing a title).
+Repeat `--to` to name a group by its members: it resolves to the one existing
+group whose members are exactly those people (in any order); a group's thread
+id (`imessage:chat…`) also addresses it (#3174). A new group is never started:
+create it in Messages on the Mac first.
 The group card lists its members; Approve sends to the group's exported chat
 GUID, the same way a group reply does. Resolution fails closed, and every
 refusal names what to do:

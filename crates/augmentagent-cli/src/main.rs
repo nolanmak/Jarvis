@@ -31,11 +31,15 @@ mod phone_metrics;
 mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
+mod web_loop_commands;
 mod conversation_sources;
+mod web_attachments;
+mod uploads_cmd;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
 mod web_turn_runner;
+mod web_commands;
 mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
@@ -54,6 +58,8 @@ mod whatsapp_phone_session_tests;
 mod surface_conformance_tests;
 #[cfg(test)]
 mod web_turn_runner_tests;
+#[cfg(test)]
+mod web_command_tests;
 #[cfg(test)]
 mod web_surface_action_tests;
 #[cfg(test)]
@@ -513,6 +519,12 @@ enum Cmd {
     AppleNotes {
         #[command(subcommand)]
         op: apple_notes::Op,
+    },
+    /// Files the owner sent on Discord or the Jarvis Dashboard, archived to
+    /// S3 (#995): list them, or fetch one back for the ask agent.
+    Uploads {
+        #[command(subcommand)]
+        op: uploads_cmd::Op,
     },
     /// The wiki CRM (#2790): `crm mcp` serves it to other agents (#2798);
     /// `crm tags` classifies contacts into category tags (#2793).
@@ -1825,6 +1837,14 @@ enum PersonOp {
     /// #927 — on demand, the scan the daemon also runs after every iMessage
     /// poll: a card per high-confidence duplicate. Writes nothing until Approve.
     ProposeMerges,
+    /// #3183 — list likely duplicate person pages: pages sharing a normalized
+    /// identity (strong) and nickname + surname matches (suggestion). Reports
+    /// only; merging stays explicit (`person merge`).
+    Duplicates {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3993,6 +4013,13 @@ async fn main() -> Result<()> {
                 install_owner_image_archive();
             }
             let discord_phone_pending: discord_phone::PendingSlot = Arc::new(std::sync::Mutex::new(None));
+            // #3108 — one conversation viewer (one live-fetch cache) behind
+            // both the dashboard drawer and the Discord card's "Show
+            // conversation".
+            let conversation_viewer = Arc::new(augmentagent_channel_core::conversation_view::ConversationViewer::new(
+                store.clone(),
+                conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+            ));
             let (broker, approver) = match build_approval_surfaces(
                 &cli,
                 Arc::clone(&store),
@@ -4003,6 +4030,7 @@ async fn main() -> Result<()> {
                 interrupted_discord_turns,
                 Some(discord_phone_pending.clone()),
                 true,
+                Some(conversation_viewer.clone() as Arc<dyn augmentagent_approval_discord::ConversationReader>),
             )
             .await
             {
@@ -4272,7 +4300,13 @@ async fn main() -> Result<()> {
                 }, approver.clone().map(|approver| Arc::new(augmentagent_approval_discord::SyncingActionHandler::new(
                     "web", approver as Arc<dyn ApprovalActionHandler>, card_surfaces.clone()))
                     as Arc<dyn ApprovalActionHandler>),
-                    conversation_sources::build(&conversation_sources::SourceContext { store: store.clone() }),
+                    // #2817 — `loop …` and "remind me …" typed in a thread.
+                    vec![Arc::new(web_loop_commands::WebLoopCommands::new(
+                        store.clone(),
+                        Arc::new(LoopReasonerParser { reasoner: build_reasoner() }),
+                        web_loop_commands::WebLoopCommands::owner_from_env(),
+                    )) as Arc<dyn web_turn_runner::WebCommand>],
+                    conversation_viewer.clone(),
                     shutdown.clone()) {
                     tasks.push(worker);
                 }
@@ -4884,7 +4918,7 @@ async fn main() -> Result<()> {
                             slack: slack_ready,
                             discord: token.is_some(),
                         });
-                        let poster = Arc::new(SurfaceLoopPoster {
+                        let surfaces = Arc::new(SurfaceLoopPoster {
                             slack: slack_ready.then(|| {
                                 Arc::new(SlackLoopPoster::new(Arc::clone(&store)))
                                     as Arc<dyn LoopPoster>
@@ -4895,6 +4929,12 @@ async fn main() -> Result<()> {
                                 }) as Arc<dyn LoopPoster>
                             }),
                         });
+                        // #2817 — loops made in a Jarvis Dashboard thread
+                        // post back into that thread.
+                        let poster = Arc::new(augmentagent_approval_discord::WebAwareLoopPoster::new(
+                            Arc::clone(&store),
+                            Some(surfaces as Arc<dyn LoopPoster>),
+                        ));
                         // #2246 — loops may read their instructions from the
                         // wiki and email findings to allowlisted owner addresses.
                         let loops = Arc::new(
@@ -5554,6 +5594,11 @@ async fn main() -> Result<()> {
                 run_person_merge(&cli, store, from, into, *apply)?;
                 Ok(())
             }
+            PersonOp::Duplicates { json } => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                print!("{}", person_duplicates_report(wiki, *json)?);
+                Ok(())
+            }
             PersonOp::ProposeMerges => {
                 let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
                 let (broker, _) = build_broker(&cli, Arc::clone(&store), false).await?;
@@ -5574,6 +5619,7 @@ async fn main() -> Result<()> {
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
+        Cmd::Uploads { op } => uploads_cmd::run(op).await,
         Cmd::AppleNotes { op } => match op {
             apple_notes::Op::PollOnce { dry_run } => apple_notes::poll_command(store, dry_run).await,
             apple_notes::Op::FetchAttachment { s3_uri } => {
@@ -12587,6 +12633,14 @@ impl QueryHandler for WikiQuerier {
         )
     }
 
+    fn is_web_owner_command(&self, text: &str) -> bool {
+        web_commands::is_command(text)
+    }
+
+    async fn web_owner_command(&self, thread_id: &str, turn_id: &str, text: &str) -> Option<String> {
+        web_commands::run(self, thread_id, turn_id, text).await
+    }
+
     fn yolo_tag(&self) -> String {
         // The id is validated by readiness; an invalid one is never printed.
         match augmentagent_channel_core::yolo::readiness() {
@@ -17077,6 +17131,7 @@ async fn build_broker(
         Vec::new(),
         None,
         false,
+        None,
     )
     .await
 }
@@ -17097,6 +17152,7 @@ async fn build_approval_surfaces(
     interrupted_discord_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     start_owner_worker: bool,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<(Arc<dyn ApprovalBroker>, Option<Arc<ReplyApprover>>)> {
     if dry_run {
         return Ok((Arc::new(NoopBroker), None));
@@ -17198,6 +17254,7 @@ async fn build_approval_surfaces(
             interrupted_discord_turns,
             phone_pending,
             shared_query.clone(),
+            conversations,
         )
         .await
         {
@@ -17291,6 +17348,7 @@ async fn start_discord_broker(
     interrupted_turns: Vec<augmentagent_store::InterruptedDiscordTurn>,
     phone_pending: Option<discord_phone::PendingSlot>,
     shared_query: Option<Arc<WikiQuerier>>,
+    conversations: Option<Arc<dyn augmentagent_approval_discord::ConversationReader>>,
 ) -> Result<DiscordApprovalBroker> {
     let channel_id: u64 = std::env::var("DISCORD_CHANNEL_ID")
         .context("DISCORD_CHANNEL_ID env var required")?
@@ -17339,6 +17397,7 @@ async fn start_discord_broker(
         journal_ops,
         voice_socket_path,
         interrupted_turns,
+        conversations,
     })
     .await
     .context("start discord broker")?;
@@ -18408,6 +18467,27 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     Ok(pairs)
 }
 
+/// #3183 — `person duplicates`: the report as text (one group per line) or
+/// JSON. Reads the wiki only.
+fn person_duplicates_report(wiki_dir: &Path, json: bool) -> Result<String> {
+    let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
+    let groups = augmentagent_wiki::find_duplicates(&index);
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&groups)?));
+    }
+    let mut out = String::new();
+    for g in &groups {
+        let evidence = match g.evidence {
+            augmentagent_wiki::Evidence::Strong => "strong",
+            augmentagent_wiki::Evidence::Suggestion => "suggestion",
+        };
+        out.push_str(&format!("{evidence}\t{}\t{}\n", g.slugs.join(", "), g.reasons.join("; ")));
+    }
+    out.push_str(&format!("{} group(s); merge with `augmentagent person merge`\n", groups.len()));
+    Ok(out)
+}
+
 /// #927 — a first pass over a 1,300-page wiki must not bury the channel.
 const MAX_MERGE_CARDS_PER_SCAN: usize = 5;
 
@@ -18614,6 +18694,7 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
         serde_json::json!({
             "conversations_with_new": stats.conversations_with_new,
             "emails_inserted": stats.emails_inserted,
+            "messages_reclassified": stats.messages_reclassified,
             "first_run_conversations": deltas.iter().filter(|d| d.first_run).count(),
         })
     );
@@ -18623,7 +18704,24 @@ fn run_imessage_poll_once(store: Arc<Store>) -> Result<()> {
 /// #888 — one attachment for the ask agent, into this session's (verified) dir.
 async fn run_imessage_fetch_attachment(s3_uri: &str) -> Result<()> {
     use augmentagent_channel_journal::s3;
-    run_fetch_attachment(s3::AttachmentSource::from_env()?, s3_uri).await
+    let source = s3::AttachmentSource::from_env()?;
+    let name = s3::local_name(&source.resolve_key(s3_uri)?);
+    if !Path::new(&name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(augmentagent_channel_imessage::heic::is_heic)
+    {
+        return run_fetch_attachment(source, s3_uri).await;
+    }
+
+    let dir = s3::session_dir();
+    s3::prepare_tmp_dir(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let destination = dir.join(name).with_extension("jpg");
+    let bytes = augmentagent_channel_imessage::heic::fetch_jpeg(
+        &source, s3_uri, &destination, s3::MAX_ATTACHMENT_BYTES,
+    ).await?;
+    println!("saved: {} ({bytes} bytes, converted from HEIC/HEIF)", destination.display());
+    Ok(())
 }
 
 /// #1061 — the Apple Notes bundle's own bucket, same session dir and caps.
@@ -18645,18 +18743,23 @@ async fn run_fetch_attachment(
     Ok(())
 }
 
-/// #2914 — owner Discord images are archived through the shared S3 signer; the Discord crate
-/// sits below channel-journal, so the daemon hands it the upload. No bucket configured
-/// installs nothing, and archiving is a silent no-op.
+/// #2914/#995 — owner files (Discord and the Jarvis Dashboard) are archived through the
+/// shared S3 signer and indexed for `augmentagent uploads`; the Discord crate sits below
+/// channel-journal, so the daemon hands it the upload. No bucket configured installs
+/// nothing, and archiving is a silent no-op.
 fn install_owner_image_archive() {
     use augmentagent_channel_journal::s3;
     let Ok(source) = s3::AttachmentSource::from_owner_upload_env() else { return };
-    info!(bucket = source.bucket(), "owner Discord images are archived to S3");
+    let index = uploads_cmd::index_path();
+    info!(bucket = source.bucket(), index = %index.display(), "owner files are archived to S3");
     let source = Arc::new(source);
-    augmentagent_approval_discord::owner_images::set_owner_image_uploader(Box::new(move |key, body, content_type| {
-        let source = Arc::clone(&source);
-        Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
-    }));
+    augmentagent_approval_discord::owner_images::set_owner_upload_archive(
+        Box::new(move |key, body, content_type| {
+            let source = Arc::clone(&source);
+            Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
+        }),
+        Some(index),
+    );
 }
 
 /// #888 — the ask agent cannot delete what it fetched (`rm` is off its Bash allowlist, `/tmp`
@@ -18678,6 +18781,18 @@ fn sweep_imessage_attachments(env: &[(String, String)]) {
 mod imessage_fetch_attachment_tests {
     use super::*;
     use augmentagent_channel_journal::s3;
+
+    /// Parse on a thread with the binary's own stack size: clap builds the whole command
+    /// tree, which no longer fits beside this async test on a 2 MiB test thread.
+    fn parse(args: &[&str]) -> Cli {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || Cli::try_parse_from(args).expect("verb parses"))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
 
     /// Codex reviews — the clap verb must dispatch, with env-configured bucket + credentials, to a file
     /// in this session's dir; the call-site sweep (not the fetch) then removes that dir AND a day-old stranded sibling.
@@ -18701,7 +18816,7 @@ mod imessage_fetch_attachment_tests {
         std::env::set_var(s3::SESSION_DIR_ENV, &session);
         let object_path = "conversations/Alice B/attachments/9-IMG_001.jpeg";
         let uri = format!("s3://imsg-bundle/{object_path}");
-        let cli = Cli::try_parse_from(["augmentagent", "imessage", "fetch-attachment", &uri]).expect("verb parses");
+        let cli = parse(&["augmentagent", "imessage", "fetch-attachment", &uri]);
         assert!(matches!(cli.cmd, Cmd::Imessage { op: ImessageOp::FetchAttachment { ref s3_uri } } if *s3_uri == uri));
 
         run_imessage_fetch_attachment(&uri).await.expect("fetch");
@@ -18724,8 +18839,7 @@ mod imessage_fetch_attachment_tests {
             .with_body(b"scanbytes")
             .create_async()
             .await;
-        let cli = Cli::try_parse_from(["augmentagent", "apple-notes", "fetch-attachment", &notes_uri])
-            .expect("verb parses");
+        let cli = parse(&["augmentagent", "apple-notes", "fetch-attachment", &notes_uri]);
         assert!(matches!(cli.cmd,
             Cmd::AppleNotes { op: apple_notes::Op::FetchAttachment { ref s3_uri } } if *s3_uri == notes_uri));
         run_apple_notes_fetch_attachment(&notes_uri).await.expect("fetch");
@@ -18823,11 +18937,12 @@ async fn imessage_poll_loop(
                 continue;
             }
         };
-        if stats.emails_inserted > 0 {
+        if stats.emails_inserted > 0 || stats.messages_reclassified > 0 {
             info!(
                 conversations = stats.conversations_with_new,
                 emails = stats.emails_inserted,
-                "imessage poll ingested new messages"
+                messages_reclassified = stats.messages_reclassified,
+                "imessage poll updated the message archive"
             );
         }
         let replies = replier.handle_deltas(&deltas).await;
@@ -18945,7 +19060,9 @@ async fn run_backfill_signatures(
     min_confidence: f64,
     apply: bool,
 ) -> Result<()> {
-    use augmentagent_wiki::{merge_person_page, slug_from_email, WikiLayout};
+    use augmentagent_wiki::{
+        get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, WikiLayout,
+    };
 
     let wiki_root = cli
         .wiki_dir
@@ -18953,6 +19070,7 @@ async fn run_backfill_signatures(
         .context("--wiki-dir is required for signature backfill")?;
     let layout = WikiLayout::new(wiki_root);
     layout.bootstrap().context("wiki bootstrap")?;
+    let mut index = IdentityIndex::build(&layout).context("wiki identity index")?;
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
     // Resolve --since (default 180d ago) to an epoch-ms lower bound.
@@ -19017,8 +19135,10 @@ async fn run_backfill_signatures(
             noop += 1;
             continue;
         }
-
-        let path = layout.people_dir().join(format!("{slug}.md"));
+        // #3183: resolve before create. The sender's address (or a signature
+        // phone) already on a page under another slug selects that page.
+        let patch = patch.identity("email", &from);
+        let path = get_or_create_person(&layout, &mut index, &patch, &slug).path;
         let existing = std::fs::read_to_string(&path).ok();
 
         // #120 — gate new-page creation: if there's no existing page AND
@@ -24662,6 +24782,41 @@ mod linkedin_composed_card_dispatch_tests {
         .await
         .expect("a draft-only run needs no credentials");
         assert_eq!(row_counts(&store), (0, 0));
+    }
+}
+
+/// #3183 — `person duplicates` reports, never merges.
+#[cfg(test)]
+mod person_duplicates_tests {
+    use super::*;
+
+    #[test]
+    fn report_lists_strong_and_suggested_groups_and_writes_nothing() {
+        let wiki = tempfile::TempDir::new().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, name: &str, ids: &str| {
+            let body = format!("---\nkind: person\nidentities:\n{ids}\n---\n\n# {name}\n");
+            std::fs::write(people.join(format!("{slug}.md")), body).unwrap();
+        };
+        page("14155550123", "14155550123", "  phone: ['14155550123']");
+        page("pat-doe", "Pat Doe", "  phone: ['+1 415-555-0123']");
+        page("matt-elder", "Matt Elder", "  email: [matt@example.org]");
+        page("matthew-elder", "Matthew Elder", "  email: [matthew@example.com]");
+        let before: Vec<_> = std::fs::read_dir(&people).unwrap().map(|e| e.unwrap().path()).collect();
+
+        let text = person_duplicates_report(wiki.path(), false).unwrap();
+        assert!(text.contains("strong\t14155550123, pat-doe\tphone:+14155550123"), "{text}");
+        assert!(text.contains("suggestion\tmatt-elder, matthew-elder\tname: Matt Elder ~ Matthew Elder"), "{text}");
+        assert!(text.ends_with("2 group(s); merge with `augmentagent person merge`\n"), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&person_duplicates_report(wiki.path(), true).unwrap()).unwrap();
+        assert_eq!(json[0]["evidence"], "strong");
+        assert_eq!(json[1]["evidence"], "suggestion");
+
+        let after: Vec<_> = std::fs::read_dir(&people).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(before.len(), after.len());
     }
 }
 

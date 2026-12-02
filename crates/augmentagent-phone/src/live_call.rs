@@ -137,6 +137,24 @@ impl LiveCall {
                 }
             }
             LiveInput::Delegation { id, offset_ms } => {
+                // One native task per delegation event. A re-delivered event
+                // must not consume transcript context a second time, be
+                // acknowledged again, or expire into a request to repeat work
+                // that is already queued or running.
+                if self
+                    .pending_delegations
+                    .iter()
+                    .any(|(pending, ..)| pending == id)
+                    || self
+                        .service
+                        .store
+                        .phone_live_dispatch_task(&self.call_id, id)
+                        .map_err(|_| LiveError::Unavailable)?
+                        .is_some()
+                {
+                    tracing::info!(call_id=%self.call_id,"phone live delegation replay ignored; one task is already bound");
+                    return self.poll_delegations();
+                }
                 if self.pending_delegations.len() >= 128 {
                     return Err(LiveError::Capacity);
                 }
