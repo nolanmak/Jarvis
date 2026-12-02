@@ -12,12 +12,12 @@ name: gVisor sandbox conformance
 # and by hand (`gh workflow run gvisor-conformance.yml --ref <branch>`).
 #
 # No kernel.apparmor_restrict_unprivileged_userns change: runsc is rootful
-# through the launcher, so the userns sysctl is not needed (Stage 8), and this
-# job passes with Ubuntu's default restriction left on.
+# through the launcher, so the userns sysctl is not needed (Stage 8). This job
+# passes with Ubuntu's default restriction (=1) left on.
 
 on:
   push:
-    branches: [main, gvisor/3012-conformance-ci]  # TEMP: registers the workflow for dispatch
+    branches: [main]
   schedule:
     - cron: '41 6 * * *'
   workflow_dispatch:
@@ -54,13 +54,6 @@ jobs:
           /usr/bin/python3 --version
           sysctl kernel.apparmor_restrict_unprivileged_userns || true
           df -h / "$RUNNER_TEMP"
-
-      # Compute scratch admission wants 12 GiB of cache plus 20 GiB of headroom
-      # free on the scratch volume; the hosted image starts with less.
-      - name: Free disk for compute scratch
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
 
       - name: Install the pinned gVisor release root-owned
         run: |
