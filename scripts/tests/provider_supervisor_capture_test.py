@@ -95,6 +95,41 @@ class CaptureTests(unittest.TestCase):
                 process.kill()
                 process.communicate(timeout=5)
 
+    def test_cancellation_during_probe_is_not_overwritten(self):
+        touched = self.root / 'child-ran-after-cancellation'
+        # Deliver SIGTERM while the cancellation-file probe is in progress.
+        # Its false result must never overwrite the handler's sticky stop bit.
+        driver = """
+import importlib.util, os, signal, sys
+from pathlib import Path
+script, receipt = sys.argv[1:3]
+spec = importlib.util.spec_from_file_location('supervisor_fixture', script)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+original_exists = Path.exists
+cancel = Path(receipt).with_name('cancel-requested')
+fired = False
+def probe(path):
+    global fired
+    if path == cancel and not fired:
+        fired = True
+        os.kill(os.getpid(), signal.SIGTERM)
+        return False
+    return original_exists(path)
+Path.exists = probe
+sys.exit(module.supervise(receipt, sys.argv[3:]))
+"""
+        result = subprocess.run([sys.executable, '-I', '-c', driver, str(SUPERVISOR),
+                                 str(self.session / 'cleanup-complete'), sys.executable, '-I', '-c',
+                                 f"from pathlib import Path; Path({str(touched)!r}).touch()"],
+                                env=self.environment, capture_output=True, timeout=10)
+        self.assertFalse(touched.exists(), 'SIGTERM was lost and the refused command ran')
+        self.assertEqual(result.returncode, 125, result.stderr.decode())
+        self.assertEqual((self.session / 'cleanup-complete').read_bytes(), b'all-descendants-reaped\n')
+        record = self.manifest()
+        self.assertTrue(record['interrupted'])
+        self.assertEqual(record['terminal_cause'], 'cancelled_before_dispatch')
+
     def test_owner_death_retains_an_interrupted_result_and_reaps_child(self):
         started = self.root / 'started'
         child_code = f"import os,time; from pathlib import Path; print('before owner exit',flush=True); Path({str(started)!r}).write_text(str(os.getpid())); time.sleep(60)"
@@ -134,6 +169,72 @@ class CaptureTests(unittest.TestCase):
             except (FileNotFoundError, ProcessLookupError):
                 pass
 
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the supervisor needs a Linux subreaper')
+class UnsignallableDescendantTests(unittest.TestCase):
+    """gVisor: a root-owned descendant (sudo, runsc) can't be signalled by the service user."""
+
+    # Every SIGKILL the supervisor sends is refused, as for a root-owned process.
+    DRIVER = ("import os,runpy,signal,sys\n"
+              "real_kill,real_killpg=os.kill,os.killpg\n"
+              "def refuse(real):\n"
+              "    def call(pid,sig):\n"
+              "        if sig==signal.SIGKILL: raise PermissionError(1,'Operation not permitted')\n"
+              "        return real(pid,sig)\n"
+              "    return call\n"
+              "os.kill,os.killpg=refuse(real_kill),refuse(real_killpg)\n"
+              "sys.argv=sys.argv[1:]\n"
+              "runpy.run_path(sys.argv[0],run_name='__main__')\n")
+    DEADLINE = 2  # the supervisor's own post-kill reap deadline
+
+    def supervise(self, root, release_after_start):
+        """Run the supervisor over a child whose detached descendant lives until `release` exists."""
+        receipt, marker, release = root / 'cleanup-complete', root / 'descendant', root / 'release'
+        # The descendant holds no inherited pipe, so the caller's capture never waits on it.
+        descendant = (f"import os,time; open({str(marker)!r},'w').write(str(os.getpid()))\n"
+                      f"while not os.path.exists({str(release)!r}): time.sleep(0.01)")
+        child = ("import os,subprocess,sys,time\n"
+                 f"subprocess.Popen([sys.executable,'-c',{descendant!r}],start_new_session=True,"
+                 "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                 f"while not os.path.exists({str(marker)!r}): time.sleep(0.01)")
+        process = subprocess.Popen([sys.executable, '-I', '-c', self.DRIVER, str(SUPERVISOR), str(receipt),
+                                    sys.executable, '-I', '-c', child],
+                                   env={'PATH': '/usr/bin:/bin'}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        deadline = time.monotonic() + 20
+        while not marker.exists() or not marker.read_text():
+            self.assertLess(time.monotonic(), deadline, 'the descendant never started')
+            time.sleep(0.01)
+        pid = int(marker.read_text())
+        def stop_descendant():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(stop_descendant)
+        if release_after_start:
+            release.touch()
+        started = time.monotonic()
+        _, stderr = process.communicate(timeout=20)
+        return process.returncode, time.monotonic() - started, receipt, pid, stderr.decode()
+
+    def test_released_descendant_is_awaited_then_receipted(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            code, elapsed, receipt, _pid, stderr = self.supervise(Path(temporary), release_after_start=True)
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(receipt.read_bytes(), b'all-descendants-reaped\n')
+            self.assertLess(elapsed, self.DEADLINE + 3)
+
+    def test_live_descendant_gets_no_receipt_and_no_extra_wait(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            code, elapsed, receipt, pid, stderr = self.supervise(Path(temporary), release_after_start=False)
+            # Still alive when the supervisor gave up: it was never released.
+            self.assertTrue(Path(f'/proc/{pid}').exists(), 'the unreleased descendant ended on its own')
+            self.assertEqual(code, 125, stderr)
+            self.assertFalse(receipt.exists(), 'a receipt was written while a descendant lived')
+            # EPERM never extends the reap deadline: the supervisor gives up on time.
+            self.assertGreaterEqual(elapsed, self.DEADLINE - 0.5)
+            self.assertLess(elapsed, self.DEADLINE + 3, f'the supervisor waited {elapsed:.1f}s past its deadline')
 
 if __name__ == '__main__':
     unittest.main()

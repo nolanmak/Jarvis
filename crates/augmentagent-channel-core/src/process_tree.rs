@@ -22,12 +22,53 @@ pub(crate) struct ProcessGroup {
     resource_audit: std::sync::Mutex<Option<(String,Arc<crate::tool_audit::AuditLogger>)>>,
     owned_run: std::sync::Mutex<Option<crate::tool_audit::cancellation::Registration>>,
     resource_admission: std::sync::Mutex<Option<serde_json::Value>>,
+    gvisor_sandbox: Option<GvisorSandbox>,
     _directory: Option<tempfile::TempDir>,
+}
+
+/// A gVisor (runtime.json v2) launch under this group: the wrapper's private dir
+/// and the root launcher it deletes through (spec D7, v7 B3).
+pub(crate) struct GvisorSandbox {
+    directory: PathBuf,
+    launcher: Vec<std::ffi::OsString>,
+}
+
+impl GvisorSandbox {
+    #[allow(dead_code)] // Wired by the native and compute gVisor stages.
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self::with_launcher(directory, ["sudo", "-n", "/usr/local/libexec/jarvis-runsc"].into_iter().map(Into::into).collect())
+    }
+    fn with_launcher(directory: PathBuf, launcher: Vec<std::ffi::OsString>) -> Self {
+        Self { directory, launcher }
+    }
+    /// The wrapper's own proof that `delete` succeeded and the launcher state is gone.
+    fn proven(&self) -> bool {
+        private_read(&self.directory.join("sandbox-proof")).is_ok_and(|bytes| bytes == b"sandbox-deleted\n")
+    }
+    /// Kill paths: the wrapper never wrote its proof, and the root-owned state holds a
+    /// namespace mount the caller can't remove, so delete the sandbox by its recorded id.
+    fn delete(&self) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(bytes) = private_read(&self.directory.join("sandbox-id")) else { return false };
+        let Some(id) = bytes.strip_suffix(b"\n")
+            .filter(|id| id.len() == 16 && id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            else { return false };
+        let Some((program, prefix)) = self.launcher.split_first() else { return false };
+        std::process::Command::new(program).args(prefix).arg("delete").arg(std::ffi::OsStr::from_bytes(id))
+            .env_clear().env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().is_ok_and(|status| status.success())
+    }
 }
 
 impl ProcessGroup {
     pub(crate) fn with_fresh_native_session(mut self,fresh:Option<crate::native_vm::FreshUnreleasedRuntime>)->Self {
         self.fresh_native_session=fresh;self
+    }
+    /// A v2 (gVisor) launch also needs the wrapper's `sandbox-proof` before cleanup counts.
+    #[allow(dead_code)] // Wired by the native and compute gVisor stages.
+    pub(crate) fn with_gvisor_sandbox(mut self,sandbox:GvisorSandbox)->Self {
+        self.gvisor_sandbox=Some(sandbox);self
     }
     pub(crate) fn bind_resource_audit(&self, provider:&str, logger:Option<&Arc<crate::tool_audit::AuditLogger>>) -> anyhow::Result<()> {
         if let Some(logger)=logger {
@@ -105,6 +146,12 @@ impl ProcessGroup {
             observer(resource_identity.as_ref().ok_or_else(||anyhow::anyhow!("observed command requires a correlated resource scope"))?)?;
         }
         if let Some(logger)=logger {logger.dispatch_allowed()?;}
+        // The accounting authority commits the model call before this
+        // controller can accept its acknowledgement, so from the first
+        // admission attempt cancellation or any error may hide a released
+        // model. Never clear this flag or infer nonrelease from a
+        // missing/partial acknowledgement afterwards.
+        self.release_attempted.store(true,Ordering::SeqCst);
         if model { if let Some(logger)=logger {
             match &resource_identity {
                 Some(identity)=>logger.model_call_admitted_in_scope(provider,identity)?,
@@ -113,10 +160,6 @@ impl ProcessGroup {
         } }
         // Publish only complete, synced admission bytes. Both the supervisor
         // and native VM can observe this path immediately after creation.
-        // From the first publication attempt, cancellation or any error may
-        // hide a released model. Never clear this flag or infer nonrelease
-        // from a missing/partial acknowledgement afterwards.
-        self.release_attempted.store(true,Ordering::SeqCst);
         let mut proceed=tempfile::NamedTempFile::new_in(self.receipt.parent().ok_or_else(||std::io::Error::other("admission directory missing"))?)?;
         proceed.write_all(b"admitted\n")?;
         proceed.as_file().sync_all()?;
@@ -193,6 +236,14 @@ impl Drop for ProcessGroup {
             }
         }
         let mut clean=processes_settled;
+        if let Some(sandbox)=&self.gvisor_sandbox {
+            if !sandbox.proven() {
+                // SUP's receipt covers host processes only. Without the wrapper's proof the
+                // sandbox state may remain: delete it by id, and the cleanup stays unverified.
+                clean=false;
+                if !sandbox.delete() {tracing::error!("gVisor sandbox delete through the launcher failed");}
+            }
+        }
         if clean { if let Some(marker)=&self.active_request { clean=retire_request(marker,&self.receipt).is_ok(); } }
         self.clean.store(clean,Ordering::SeqCst);
         if let Ok(mut registration)=self.owned_run.lock() {
@@ -397,16 +448,6 @@ fn read_trimmed(path: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
-/// A field of `/proc/<pid>/stat`, counting from the one after the last `)` so a comm
-/// holding spaces or parentheses cannot shift the offset. `None`: no such process.
-fn stat_field<T: std::str::FromStr>(pid: libc::pid_t, field: usize) -> Option<T> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(field - 3)?.parse().ok()
-}
-
-/// Field 22: when the process started, to tell a reused pid from the one recorded.
-fn process_start(pid: libc::pid_t) -> Option<u64> { stat_field(pid, 22) }
-
 /// The cgroup a call ran in, as it stands now. `Gone` covers a vanished directory and
 /// one re-created at another inode: either way the recorded one was destroyed. `Ours`
 /// holds nobody but this process and its own descendants — empty, or the restart case.
@@ -428,21 +469,21 @@ fn own_cgroup() -> Option<(String, u64)> {
 /// that every process of that call is gone. A surviving one needs its members read: an
 /// in-place restart can leave the successor in the *same* unit cgroup at the same inode, and
 /// reading any occupant as possibly-a-descendant would keep every orphan forever — #1071.
+/// Cgroups are a Linux facility: elsewhere there is no hierarchy to read and nothing it
+/// could prove, which is `Unknown` and keeps the marker.
 fn cgroup_state(path: &str, inode: u64) -> Cgroup {
+    if !cfg!(target_os = "linux") { return Cgroup::Unknown; }
     let directory = format!("{CGROUP_ROOT}{path}");
     match std::fs::metadata(&directory).map(|found| found.ino() == inode) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Cgroup::Gone,
         Err(_) => Cgroup::Unknown,
         Ok(false) => Cgroup::Gone,
         Ok(true) => match std::fs::read_to_string(format!("{directory}/cgroup.procs")) {
-            Ok(procs) => cgroup_members(&procs, process_parent, unsafe { libc::getpid() }),
+            Ok(procs) => cgroup_members(&procs, crate::process_identity::parent, unsafe { libc::getpid() }),
             Err(_) => Cgroup::Unknown,
         },
     }
 }
-
-/// Field 4 of `/proc/<pid>/stat`: the parent, for the ancestry walk below.
-fn process_parent(pid: libc::pid_t) -> Option<libc::pid_t> { stat_field(pid, 4) }
 
 /// Classify a `cgroup.procs` body by ancestry: only if every member's `/proc` parent chain
 /// reaches this process does nothing of the dead call survive there. Anything we cannot walk
@@ -482,10 +523,10 @@ pub type CgroupProbe = Box<dyn Fn(&str, u64) -> Cgroup + Send + Sync>;
 pub struct LivenessEnv { boot_id: Option<String>, start_of: StartProbe, cgroup_of: CgroupProbe, contained: bool }
 
 impl LivenessEnv {
-    /// Production: `/proc` and the cgroup v2 hierarchy, read-only.
+    /// Production: the host's own process identity and the cgroup v2 hierarchy, read-only.
     pub fn probe() -> Self {
-        LivenessEnv { boot_id: read_trimmed("/proc/sys/kernel/random/boot_id"),
-            start_of: Box::new(process_start), cgroup_of: Box::new(cgroup_state),
+        LivenessEnv { boot_id: crate::process_identity::boot_id(),
+            start_of: Box::new(crate::process_identity::start_time), cgroup_of: Box::new(cgroup_state),
             contained: daemon_kill_mode(DAEMON_UNIT).as_deref() == Some("control-group") }
     }
 
@@ -495,8 +536,10 @@ impl LivenessEnv {
     }
 }
 
-/// Who wrote a marker, as recorded by [`begin_request`].
-struct Writer { boot_id: String, pid: libc::pid_t, start: u64, cgroup: String, cgroup_inode: u64 }
+/// Who wrote a marker, as recorded by [`begin_request`]. `cgroup` is `None` where the host
+/// keeps no hierarchy to record (#2993): the writer is still identity enough to read as
+/// running, but its departure then has no membership evidence behind it.
+struct Writer { boot_id: String, pid: libc::pid_t, start: u64, cgroup: Option<(String, u64)> }
 
 /// Can any descendant of the call that wrote `marker` still be running? Two independent
 /// proofs of "no": a different `boot_id` (nothing the marker names survived the reboot),
@@ -518,7 +561,8 @@ fn call_provably_dead(marker: &std::path::Path, env: &LivenessEnv) -> Liveness {
     // Never pid alone: a reused pid is a different process.
     if (env.start_of)(writer.pid) == Some(writer.start) { return Liveness::Live; }
     if !env.contained { return Liveness::Unproven; }
-    match (env.cgroup_of)(&writer.cgroup, writer.cgroup_inode) {
+    // No recorded cgroup is no evidence, and reads as the unreadable one does.
+    match writer.cgroup.map_or(Cgroup::Unknown, |(path, inode)| (env.cgroup_of)(&path, inode)) {
         // Destroyed, emptied, or — after an in-place restart into the same unit cgroup —
         // holding none but this process and its own descendants.
         Cgroup::Gone | Cgroup::Ours => Liveness::Dead,
@@ -535,14 +579,19 @@ fn marker_identity(marker: &std::path::Path) -> Identity {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Identity::Unknown };
     if value["version"] == 1 { return Identity::Legacy; }
     if value["version"] != MARKER_VERSION { return Identity::Unknown; }
+    // Both cgroup fields absent is a writer the host had no hierarchy to place; either one
+    // malformed is not, and keeps the marker. Zero is no inode, so it would match no
+    // directory and read as `Gone` — a clearing verdict out of a malformed field.
+    let cgroup = || -> Option<Option<(String, u64)>> {
+        if value["writer_cgroup"].is_null() && value["writer_cgroup_inode"].is_null() { return Some(None); }
+        let path = value["writer_cgroup"].as_str().filter(|cgroup| cgroup.starts_with('/'))?.to_owned();
+        Some(Some((path, value["writer_cgroup_inode"].as_u64().filter(|inode| *inode > 0)?)))
+    };
     let writer = || Some(Writer {
         boot_id: value["boot_id"].as_str().filter(|boot| !boot.is_empty())?.to_owned(),
         pid: value["writer_pid"].as_i64().and_then(|pid| libc::pid_t::try_from(pid).ok()).filter(|pid| *pid > 0)?,
         start: value["writer_start"].as_u64()?,
-        cgroup: value["writer_cgroup"].as_str().filter(|cgroup| cgroup.starts_with('/'))?.to_owned(),
-        // Zero is no inode, so it would match no directory and read as `Gone` — a clearing
-        // verdict out of a malformed field. Keep the marker instead.
-        cgroup_inode: value["writer_cgroup_inode"].as_u64().filter(|inode| *inode > 0)? });
+        cgroup: cgroup()? });
     writer().map_or(Identity::Unknown, Identity::Writer)
 }
 
@@ -587,7 +636,7 @@ fn begin_request(journal: Option<&std::path::Path>, receipt: &std::path::Path) -
     let (cgroup, cgroup_inode) = own_cgroup().unzip();
     file.write_all(serde_json::json!({
         "version": MARKER_VERSION, "receipt": receipt, "writer_pid": writer,
-        "boot_id": read_trimmed("/proc/sys/kernel/random/boot_id"), "writer_start": process_start(writer),
+        "boot_id": crate::process_identity::boot_id(), "writer_start": crate::process_identity::start_time(writer),
         "writer_cgroup": cgroup, "writer_cgroup_inode": cgroup_inode,
     }).to_string().as_bytes())?;
     file.sync_all()?;
@@ -729,7 +778,7 @@ fn spawn_supervised_inner(command: &Command, clear_env: bool, clean: Arc<AtomicB
     };
     let id = child.id().expect("newly spawned child has a pid") as libc::pid_t;
     clean.store(false, Ordering::SeqCst);
-    Ok((child, ProcessGroup { id, receipt, clean, active_request, vm_preflight, resource_required:resource_policy.is_some(), resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(!admission),fresh_native_session:None, owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None), resource_admission:std::sync::Mutex::new(None), _directory: owned_directory }))
+    Ok((child, ProcessGroup { id, receipt, clean, active_request, vm_preflight, resource_required:resource_policy.is_some(), resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(!admission),fresh_native_session:None, owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None), resource_admission:std::sync::Mutex::new(None), gvisor_sandbox:None, _directory: owned_directory }))
 }
 
 #[cfg(test)]
@@ -759,7 +808,7 @@ mod tests {
             let clean=Arc::new(AtomicBool::new(false));
             let group=ProcessGroup{id,receipt,clean:clean.clone(),active_request:None,
                 resource_required:false,vm_preflight:false,resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(false),fresh_native_session:None,
-                owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),_directory:Some(directory)};
+                owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),gvisor_sandbox:None,_directory:Some(directory)};
             drop(group);writer.join().unwrap();
             assert!(clean.load(Ordering::SeqCst),"receipt existence was mistaken for completed publication");
         }
@@ -777,7 +826,7 @@ mod tests {
         let resource=directory.path().join("resource-accounting.json");
         let identity=serde_json::json!({
             "host_sha256":format!("{:x}",Sha256::digest(std::fs::read("/etc/machine-id").unwrap())),
-            "boot_id":std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
+            "boot_id":crate::process_identity::boot_id().unwrap(),
             "path":format!("/sys/fs/cgroup/run-{}",uuid::Uuid::new_v4().simple()),
             "inode":1,"limits":{"memory.max":67108864}});
         let write=|value:&serde_json::Value| {
@@ -789,7 +838,7 @@ mod tests {
         let group=ProcessGroup {id:i32::MAX,receipt,clean:Arc::new(AtomicBool::new(false)),
             active_request:None,resource_required:true,vm_preflight:false,
             resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(false),fresh_native_session:None,owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),
-            resource_admission:std::sync::Mutex::new(None),_directory:Some(directory)};
+            resource_admission:std::sync::Mutex::new(None),gvisor_sandbox:None,_directory:Some(directory)};
         assert!(group.verified_quiescence().is_err(),"a file without admission is not authority");
         group.admit_command("verification",None).await.unwrap();
         assert!(group.verified_quiescence().is_err(),"admitted is not completed");
@@ -842,6 +891,82 @@ mod tests {
         assert!(matches!(proof["verified_state"].as_str(),Some("removed_empty_subtree"|"kernel_empty_subtree_removed")));
         drop(group);
         assert!(directory.join("resource-accounting.json").exists(),"caller-owned recovery receipts were deleted");
+    }
+
+    /// A group whose supervisor already published its complete receipt, under a gVisor launch.
+    fn reaped_gvisor_group(sandbox:&std::path::Path,launcher:Vec<std::ffi::OsString>)->(ProcessGroup,Arc<AtomicBool>) {
+        let directory=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let receipt=directory.path().join("cleanup-complete");
+        std::fs::write(&receipt,b"all-descendants-reaped\n").unwrap();
+        std::fs::set_permissions(&receipt,std::fs::Permissions::from_mode(0o600)).unwrap();
+        let clean=Arc::new(AtomicBool::new(false));
+        let group=ProcessGroup{id:i32::MAX,receipt,clean:clean.clone(),active_request:None,
+            resource_required:false,vm_preflight:false,resource_observed:AtomicBool::new(false),release_attempted:AtomicBool::new(true),fresh_native_session:None,
+            owned_run:std::sync::Mutex::new(None),resource_audit:std::sync::Mutex::new(None),resource_admission:std::sync::Mutex::new(None),
+            gvisor_sandbox:None,_directory:Some(directory)}
+            .with_gvisor_sandbox(GvisorSandbox::with_launcher(sandbox.to_path_buf(),launcher));
+        (group,clean)
+    }
+    fn private_file(path:&std::path::Path,bytes:&[u8]) {
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap();
+        file.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn gvisor_launch_without_sandbox_proof_is_unverified() {
+        let sandbox=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(sandbox.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launcher=vec!["/usr/bin/true".into()];
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(!clean.load(Ordering::SeqCst),"SUP's receipt alone verified a gVisor launch");
+        for wrong in [b"sandbox-deleted".as_slice(),b"sandbox-deleted\r\n",b"all-descendants-reaped\n"] {
+            let proof=sandbox.path().join("sandbox-proof");let _=std::fs::remove_file(&proof);
+            private_file(&proof,wrong);
+            let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+            drop(group);
+            assert!(!clean.load(Ordering::SeqCst),"inexact proof accepted: {wrong:?}");
+        }
+        let proof=sandbox.path().join("sandbox-proof");std::fs::remove_file(&proof).unwrap();
+        private_file(&proof,b"sandbox-deleted\n");
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(clean.load(Ordering::SeqCst),"both proofs present but cleanup not verified");
+        std::fs::set_permissions(&proof,std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher);
+        drop(group);
+        assert!(!clean.load(Ordering::SeqCst),"a public proof file was trusted");
+    }
+
+    #[test]
+    fn gvisor_kill_path_deletes_sandbox_id_through_launcher() {
+        let sandbox=tempfile::tempdir().unwrap();
+        std::fs::set_permissions(sandbox.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log=sandbox.path().join("launcher.log");
+        let fake=sandbox.path().join("jarvis-runsc");
+        std::fs::write(&fake,format!("#!/bin/sh\necho \"$*\" >> '{}'\n",log.display())).unwrap();
+        std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let launcher=vec![fake.clone().into_os_string()];
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+        drop(group);
+        assert!(!log.exists(),"deleted without a recorded sandbox id");
+        assert!(!clean.load(Ordering::SeqCst));
+        for bad in [b"0123456789ABCDEF\n".as_slice(),b"0123456789abcdef",b"../../etc/passwd\n",b"0123456789abcdef0\n"] {
+            let id=sandbox.path().join("sandbox-id");let _=std::fs::remove_file(&id);
+            private_file(&id,bad);
+            let (group,_)=reaped_gvisor_group(sandbox.path(),launcher.clone());
+            drop(group);
+            assert!(!log.exists(),"launcher called with an invalid id {bad:?}");
+        }
+        let id=sandbox.path().join("sandbox-id");std::fs::remove_file(&id).unwrap();
+        private_file(&id,b"0123456789abcdef\n");
+        let (group,clean)=reaped_gvisor_group(sandbox.path(),launcher);
+        drop(group);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(),"delete 0123456789abcdef\n");
+        assert!(!clean.load(Ordering::SeqCst),"a kill-path delete is not a cleanup proof");
+        let default=GvisorSandbox::new(sandbox.path().to_path_buf());
+        assert_eq!(default.launcher,["sudo","-n","/usr/local/libexec/jarvis-runsc"].map(std::ffi::OsString::from).to_vec());
     }
 
     #[test]
@@ -964,6 +1089,7 @@ mod tests {
         let daemon = || env(Some("this-boot"), false, Cgroup::Gone);
         let same_boot = |cgroup| env(Some("this-boot"), false, cgroup);
         let elsewhere = json!({"boot_id": "other"});
+        let no_cgroup = json!({"writer_cgroup": Value::Null, "writer_cgroup_inode": Value::Null});
         // A stop without KillMode=control-group can move a survivor out of the recorded
         // cgroup, so its membership proves nothing — only the reboot proof still holds.
         let unconfined = || LivenessEnv { contained: false, ..daemon() };
@@ -979,7 +1105,12 @@ mod tests {
             ("a v2 marker missing a writer field", json!({"writer_start": Value::Null}), daemon(), Liveness::Unproven),
             ("a v2 marker whose cgroup inode is zero", json!({"writer_cgroup_inode": 0}), daemon(), Liveness::Unproven),
             ("the unit does not contain its calls", json!({}), unconfined(), Liveness::Unproven),
-            ("a reboot needs no containment", elsewhere, unconfined(), Liveness::Dead)];
+            ("a reboot needs no containment", elsewhere, unconfined(), Liveness::Dead),
+            // No cgroup hierarchy to record (macOS): the writer is still identity enough to
+            // read as running, but nothing can stand in for membership once it is gone.
+            ("no cgroup was recorded, and the writer still runs", no_cgroup.clone(),
+                env(Some("this-boot"), true, Cgroup::Gone), Liveness::Live),
+            ("no cgroup was recorded, and the writer is gone", no_cgroup, daemon(), Liveness::Unproven)];
         for (case, overrides, env, wanted) in cases {
             let (directory, journal) = request();
             let marker = journal.with_extension("active");
@@ -1026,7 +1157,8 @@ mod tests {
     /// the successor must retire it. The writer is this process with only its *liveness* probes
     /// injected — it must report gone, which a test cannot make of itself, nor can it make
     /// systemd restart the unit, so the cgroup gives the restart reading `Ours` and the unit's
-    /// containment is asserted. `boot_id` and the cgroup path come from `/proc` as in production.
+    /// containment is asserted. `boot_id` and the cgroup path come from the host as in
+    /// production — and where it keeps no cgroup hierarchy, the marker must be kept (#2993).
     #[test]
     fn a_restart_during_a_call_retires_the_marker_it_orphaned() {
         let (directory, journal) = request();
@@ -1037,8 +1169,15 @@ mod tests {
         assert!(!request_idle(&journal).unwrap(), "the orphan blocks the request");
         let Identity::Writer(recorded) = marker_identity(&marker) else { panic!("marker has no writer") };
         assert_eq!(recorded.pid, unsafe { libc::getpid() }, "the marker names its real writer");
-        assert_eq!(process_start(recorded.pid), Some(recorded.start), "a real start time");
-        let recorded_cgroup = recorded.cgroup.clone();
+        assert_eq!(crate::process_identity::start_time(recorded.pid), Some(recorded.start), "a real start time");
+        let Some((recorded_cgroup, _)) = recorded.cgroup.clone() else {
+            // Nothing to read membership from, so the departed writer proves nothing: the
+            // sweep must leave the marker for the receipt or a reboot to retire.
+            let env = LivenessEnv { start_of: Box::new(|_| None), contained: true, ..LivenessEnv::probe() };
+            assert_eq!(clear_if_dead(&journal, &env, false).unwrap(), Liveness::Unproven);
+            assert!(marker.exists(), "a marker with no membership evidence must be kept");
+            return;
+        };
         let env = LivenessEnv { start_of: Box::new(|_| None), contained: true,
             cgroup_of: Box::new(move |path, _| {
                 assert_eq!(path, recorded_cgroup, "the writer's cgroup must be the one probed");

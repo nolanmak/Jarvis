@@ -1,0 +1,13 @@
+# Nightly trigger for augmentagent-crm-tags.service.
+#
+# 04:15 local: after the tone refresh (03:30) and well before the morning
+# digest (07:00). Persistent=true so a missed run fires on next boot.
+[Unit]
+Description=Nightly CRM contact tags
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

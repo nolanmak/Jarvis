@@ -51,6 +51,51 @@ def source_staleness(db_path, now=None, threshold=SOURCE_STALE_AFTER_S):
 # storing: uploading them cost more than half of every queue drain.
 SKIP_ATTACHMENT_SUFFIXES = (".pluginpayloadattachment",)
 
+# iPhone photos arrive as HEIC, which the drafting models cannot open. With a
+# converter configured they are uploaded as JPEG instead (#2332).
+CONVERT_SUFFIXES = (".heic", ".heif")
+
+
+def heic_to_jpeg(src, dest):
+    """Convert with macOS `sips`. True when `dest` was written."""
+    import subprocess
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".part")
+    try:
+        done = subprocess.run(
+            ["sips", "-s", "format", "jpeg", str(src), "--out", str(partial)],
+            capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        done = None
+    if done is None or done.returncode != 0 or not partial.exists() or partial.stat().st_size == 0:
+        partial.unlink(missing_ok=True)
+        return False
+    partial.replace(dest)
+    return True
+
+
+def export_convert_dir(convert_dir, state_path):
+    """Converted copies of one export live in a subdirectory of their own,
+    named after its state file. Sweeping copies after a drain must not delete
+    a copy that another bundle sharing the cache still has queued."""
+    digest = hashlib.sha256(str(Path(state_path).resolve()).encode()).hexdigest()
+    return Path(convert_dir) / digest[:16]
+
+
+def converted_attachment(local, att_id, name, converter, convert_dir):
+    """(path, name) of a JPEG copy of a HEIC attachment, or None when it is
+    not one, no converter is configured, or the conversion failed (the
+    original is then uploaded as before)."""
+    if not converter or not convert_dir or local.suffix.lower() not in CONVERT_SUFFIXES:
+        return None
+    new_name = Path(name or local.name).stem + ".jpg"
+    dest = Path(convert_dir) / f"{att_id}-{slugify(new_name)}"
+    if (dest.exists() and dest.stat().st_size > 0) or converter(local, dest):
+        return dest, new_name
+    return None
+
+
 UPLOAD_WORKERS = 8      # one `aws s3 cp` per file; the cold start dominates
 UPLOAD_BUDGET_S = 90.0  # leave the queue for the next run rather than overrun it
 
@@ -60,13 +105,33 @@ def is_uploadable(path):
     return not str(path).lower().endswith(SKIP_ATTACHMENT_SUFFIXES)
 
 
-def _takes_deadline(uploader):
-    """True when the uploader accepts a `deadline` keyword, so a slow file can
-    be cut off by the run's budget rather than its own per-file timeout."""
+def _accepts(uploader, keyword):
+    """True when the uploader accepts `keyword`: `deadline` lets a slow file be
+    cut off by the run's budget rather than its own per-file timeout, `report`
+    routes its failure text through the drain's collapsing."""
     try:
-        return "deadline" in inspect.signature(uploader).parameters
+        return keyword in inspect.signature(uploader).parameters
     except (TypeError, ValueError):
         return False
+
+
+def collapse_failures(failures):
+    """One line per distinct cause, in first-seen order, counting the files
+    that hit it.
+
+    A hot error loop — every attachment denied the same way on every run —
+    once wrote 426k identical lines into a 112 MB sync log (#1431). Counting
+    them bounds the volume while keeping a second, different cause visible.
+    """
+    grouped = {}
+    for key, cause in failures:
+        first, count = grouped.get(cause, (key, 0))
+        grouped[cause] = (first, count + 1)
+    lines = []
+    for cause, (key, count) in grouped.items():
+        repeats = f" ({count} files, same cause)" if count > 1 else ""
+        lines.append(f"upload failed, will retry{repeats}: {key}: {cause}")
+    return lines
 
 
 def drain_uploads(items, bucket, uploader, exists=None, workers=UPLOAD_WORKERS,
@@ -84,23 +149,32 @@ def drain_uploads(items, bucket, uploader, exists=None, workers=UPLOAD_WORKERS,
         return []
 
     def attempt(item):
+        """(uploaded, cause) — `cause` is None when there is nothing to say."""
         if deadline is not None and time.monotonic() >= deadline:
-            return False
+            return False, None
+        reported = []
+        kwargs = {}
+        if _accepts(uploader, "deadline"):
+            kwargs["deadline"] = deadline
+        if _accepts(uploader, "report"):
+            kwargs["report"] = reported.append
         try:
-            if _takes_deadline(uploader):
-                return bool(uploader(item["path"], bucket, item["key"],
-                                     deadline=deadline))
-            return bool(uploader(item["path"], bucket, item["key"]))
+            ok = bool(uploader(item["path"], bucket, item["key"], **kwargs))
         except Exception as error:
             # Never propagate: the caller saves the ROWID cursor after this
             # returns, and losing it would re-append messages already written.
-            print(f"upload error, will retry: {item['key']}: {error}",
-                  file=sys.stderr)
-            return False
+            return False, str(error)
+        return ok, (reported[0] if reported and not ok else None)
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         done = list(pool.map(attempt, live))
-    return [item for item, ok in zip(live, done) if not ok]
+    failures = [(item["key"], cause)
+                for item, (_, cause) in zip(live, done) if cause is not None]
+    # Grouped after the drain, in queue order, so the lines read the same
+    # however the pool interleaved the attempts.
+    for line in collapse_failures(failures):
+        print(line, file=sys.stderr)
+    return [item for item, (ok, _) in zip(live, done) if not ok]
 
 
 def apple_time_to_iso(raw):
@@ -359,6 +433,56 @@ def _migrate(out_dir, index, contacts):
             _rewrite_frontmatter(md_path, entry)
 
 
+def _effective_service(message_service, chat_service):
+    """#2283: the service of a conversation is the one its latest message
+    used. macOS keeps `chat.service_name` as the service the thread started
+    on, so it is only a fallback."""
+    return message_service or chat_service or "iMessage"
+
+
+def _set_service(out_dir, entry, service):
+    """Record `service` on an index entry, keeping the description and the
+    messages.md frontmatter in step. Returns True when anything changed."""
+    old = entry.get("service")
+    if old == service:
+        return False
+    entry["service"] = service
+    desc = entry.get("description")
+    if desc and old and desc.endswith(f" over {old}"):
+        entry["description"] = desc[: -len(old)] + service
+    md_path = out_dir / "conversations" / entry.get("dir", "") / "messages.md"
+    if (entry.get("dir") and md_path.exists()
+            and all(k in entry for k in ("title", "identifier", "participants"))):
+        _rewrite_frontmatter(md_path, entry)
+    return True
+
+
+def _latest_services(cur):
+    """Map each conversation identifier to the service of its latest normal
+    message, across every chat row sharing that identifier."""
+    normal = " OR ".join(
+        "m.associated_message_type IS NULL" if t is None
+        else f"m.associated_message_type = {int(t)}"
+        for t in _NORMAL_ASSOC_TYPES
+    )
+    latest = {}
+    for identifier, message_service, chat_service in cur.execute(
+        "SELECT chat_identifier, service, service_name FROM ("
+        " SELECT c.chat_identifier, m.service, c.service_name,"
+        "  ROW_NUMBER() OVER (PARTITION BY c.chat_identifier"
+        "   ORDER BY m.date DESC, m.ROWID DESC) AS rn"
+        " FROM message m"
+        " JOIN chat_message_join cmj ON cmj.message_id = m.ROWID"
+        " JOIN chat c ON c.ROWID = cmj.chat_id"
+        f" WHERE {normal}"
+        ") WHERE rn = 1"
+    ):
+        if identifier:
+            latest[slugify(identifier)] = _effective_service(
+                message_service, chat_service)
+    return latest
+
+
 def _frontmatter(info):
     lines = ["---", "type: iMessage Conversation"]
     lines.append(f"title: {_yq(info['title'])}")
@@ -458,6 +582,8 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
 
     pending = [item for item in state.get("pending_uploads", [])
                if is_uploadable(item["path"])]
+    convert_dir = (export_convert_dir(s3["convert_dir"], state_path)
+                   if s3 and s3.get("convert_dir") else None)
 
     for ident, entry in index.items():
         entry.setdefault("dir", ident)
@@ -488,10 +614,17 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
         if not entry.get("chat_guid") and guids.get(ident):
             entry["chat_guid"] = guids[ident]
             renamed = True  # the index must be rewritten
+    # #2283: refresh every known conversation's service on every run, so a
+    # thread that moved between iMessage and SMS/RCS is corrected even
+    # when no new message arrives.
+    latest = _latest_services(cur)
+    for ident, entry in index.items():
+        if ident in latest and _set_service(out_dir, entry, latest[ident]):
+            renamed = True
     rows = cur.execute(
         "SELECT m.ROWID, m.text, m.attributedBody, m.date, m.is_from_me,"
         " h.id, c.ROWID, c.chat_identifier, c.display_name, c.service_name,"
-        " m.cache_has_attachments, m.associated_message_type"
+        " m.cache_has_attachments, m.associated_message_type, m.service"
         " FROM message m"
         " JOIN chat_message_join cmj ON cmj.message_id = m.ROWID"
         " JOIN chat c ON c.ROWID = cmj.chat_id"
@@ -506,7 +639,8 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
     last_rowid = state["last_rowid"]
 
     for (rowid, text, blob, date, is_from_me, handle, chat_rowid,
-         identifier, display_name, service, has_attach, assoc_type) in rows:
+         identifier, display_name, chat_service, has_attach, assoc_type,
+         message_service) in rows:
         last_rowid = max(last_rowid, rowid)
         if assoc_type not in _NORMAL_ASSOC_TYPES:
             continue
@@ -517,12 +651,13 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
             continue
 
         ident = slugify(identifier)
+        service = _effective_service(message_service, chat_service)
         if ident not in index:
             participants = _participants(cur, chat_rowid)
             entry = {
                 "identifier": ident,
                 "display_name": display_name or None,
-                "service": service or "iMessage",
+                "service": service,
                 "participants": participants,
             }
             if guids.get(ident):
@@ -532,6 +667,9 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
             ))
             entry["path"] = f"conversations/{entry['dir']}/messages.md"
             index[ident] = entry
+        else:
+            # Rows arrive oldest first, so the last appended message wins.
+            _set_service(out_dir, index[ident], service)
 
         conv_dir = out_dir / "conversations" / index[ident]["dir"]
         md_path = conv_dir / "messages.md"
@@ -541,8 +679,14 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
 
         attach_lines = []
         for att_id, mime, name, filename in attachments:
-            line = f"[attachment: {mime or 'unknown'} {name or 'unnamed'}"
             local = Path(filename).expanduser() if filename else None
+            if s3 and local and local.exists() and is_uploadable(local):
+                converted = converted_attachment(
+                    local, att_id, name, s3.get("converter"), convert_dir)
+                if converted:
+                    local, name = converted
+                    mime = "image/jpeg"
+            line = f"[attachment: {mime or 'unknown'} {name or 'unnamed'}"
             if s3 and local and local.exists() and is_uploadable(local):
                 key = attachment_key(index[ident]["dir"], att_id, name)
                 line += f" s3://{s3['bucket']}/{key}"
@@ -581,6 +725,15 @@ def sync(db_path, out_dir, state_path, contacts=None, s3=None):
         pending = drain_uploads(
             pending, s3["bucket"], s3["uploader"],
             deadline=time.monotonic() + UPLOAD_BUDGET_S)
+
+    # Converted copies are only needed until they are uploaded. Sweeping this
+    # export's own subdirectory runs even without a converter configured, so a
+    # copy queued by an earlier run is cleaned up once it uploads.
+    if convert_dir and convert_dir.is_dir():
+        waiting = {item["path"] for item in pending}
+        for copy in convert_dir.iterdir():
+            if str(copy) not in waiting:
+                copy.unlink(missing_ok=True)
 
     state["pending_uploads"] = pending
     state["synced_at"] = datetime.now().astimezone().isoformat(timespec="seconds")

@@ -125,4 +125,10 @@ if [[ "$ABS" == "$WIKI_ROOT_ABS/journal" || "$ABS" == "$WIKI_ROOT_ABS/journal/"*
     '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
   exit 0
 fi
+if [[ "${AUGMENTAGENT_INGEST_BULK_MAIL:-}" == "1" ]] \
+   && [[ "$ABS" == "$WIKI_ROOT_ABS/people" || "$ABS" == "$WIKI_ROOT_ABS/people/"* ]]; then
+  REASON="Bulk email cannot write person pages. Record substantive organization facts in orgs/."
+  jq -n --arg r "$REASON" \
+    '{decision:"block", reason:$r, hookSpecificOutput:{hookEventName:"PreToolUse", permissionDecision:"deny", permissionDecisionReason:$r}}'
+fi
 exit 0

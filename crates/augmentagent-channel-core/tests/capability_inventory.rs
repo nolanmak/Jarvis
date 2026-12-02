@@ -370,8 +370,23 @@ fn scan_workspace() -> (BTreeMap<String, Site>, serde_json::Value) {
     (collect_files(&files, &root), manifest)
 }
 
+/// The preset callsites the `capability_manifest_embed` binary target reports
+/// out of its own `include_str!` of the manifest. It has its own name because
+/// several crates ship an `autoship_case` scratch binary: they share one
+/// `target/debug/autoship_case` path, so whichever built last answered here.
+/// Cargo builds the package's binaries before an integration test that names
+/// one, so reading this forces a focused `--test capability_inventory` run to compile that embed too: `src/bin/`
+/// resolves one directory level deeper than this `tests/` file, and an embed
+/// copied across without that level names no file and fails the build.
+fn manifest_embed_callsites() -> BTreeSet<String> {
+    let observed = std::process::Command::new(env!("CARGO_BIN_EXE_capability_manifest_embed")).output().unwrap();
+    assert!(observed.status.success(), "capability manifest embed failed: {}", String::from_utf8_lossy(&observed.stderr));
+    serde_json::from_slice(&observed.stdout).unwrap()
+}
+
 #[test]
 fn inventory_accounts_for_every_production_preset_and_wrapper() {
+    let embedded_callsites = manifest_embed_callsites();
     let (found, manifest) = scan_workspace();
     let found: BTreeSet<String> = found.into_keys().collect();
     let entries = manifest["presets"].as_array().unwrap();
@@ -389,6 +404,7 @@ fn inventory_accounts_for_every_production_preset_and_wrapper() {
         assert!(manifest["profiles"][profile].is_object(), "unknown permission profile: {profile}");
     }
     assert_eq!(found, declared, "production presets changed; update the capability contract and conformance coverage");
+    assert_eq!(embedded_callsites, declared, "the capability_manifest_embed target embedded a different capability manifest");
 }
 
 /// #448/#1046: `model: None` emits no `--model`, so the spawned CLI inherits
@@ -981,13 +997,17 @@ fn imessage_compose_matches_social_card_scope_and_forbids_send_controls() {
         let has=|s:&str|opts.allowed_tools.iter().any(|t|t==s);
         assert_eq!(has("Bash(augmentagent imessage compose *)"),has("Bash(augmentagent socialapi dm *)"));
         assert_eq!(has("Bash(augmentagent imessage allowlist)"),has("Bash(augmentagent socialapi dm *)"));
+        assert_eq!(has("Bash(augmentagent whatsapp compose *)"),has("Bash(augmentagent socialapi dm *)"));
+        assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(" whatsapp *)")||t.contains("whatsapp allow-")||t.contains("whatsapp login")));
         for forbidden in ["imessage *","imessage approve *","imessage allow-outbound *","imessage alerts *","imessage outbox *","imessage contact-defaults *"] {
             assert!(!opts.allowed_tools.iter().any(|t|t.ends_with(&format!(" {forbidden})"))));
         }
     }
     let opts=ask_opts(wiki.clone(),wiki);
     assert!(opts.system_prompt.contains("imessage compose"));
+    assert!(opts.system_prompt.contains("whatsapp compose"));
     assert!(opts.system_prompt.contains("--post"));
     let manifest:serde_json::Value=serde_json::from_str(include_str!("../../../docs/reasoner-capabilities.json")).unwrap();
     assert!(manifest.to_string().contains("imessage compose"));
+    assert!(manifest.to_string().contains("whatsapp compose"));
 }

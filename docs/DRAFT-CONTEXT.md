@@ -75,10 +75,46 @@ history. A disabled context CLI result says `enabled: false` and has no receipt.
 Set the same policy for the daemon and child context commands; ask forwards it.
 
 Receipts retain source IDs, wiki hashes, bounded selection reasons, freshness
-metadata and unresolved gaps, rather than duplicate message bodies. Normal
+metadata, unresolved gaps and stage timings, rather than message bodies. Normal
 receipt retention is thirty days, while receipts attached to unresolved
 approvals remain available. Revision receipts retain their own evidence and
 previous owner instructions are read from the existing revision history.
+
+## Stage timings and the latency benchmark (#1730)
+
+A slow owner ask has several possible causes, so each receipt reports the
+stages of one shared-workflow preparation separately instead of one total:
+
+| Field | Meaning |
+| --- | --- |
+| `baseline_size` | Message and wiki page counts and character totals — how much baseline this ask had to build. No bodies. |
+| `baseline_elapsed_ms` | Deterministic baseline construction (conversation window plus initial wiki pages). |
+| `model_decision_elapsed_ms` | Measured model-call time inside the evidence loop. |
+| `retrieval_elapsed_ms` | Measured search/read time inside the evidence loop. |
+| `gate_wait_elapsed_ms` | Time queued for a CLI permit, when measured (#2012). |
+| `source_operations` | Retrieval operations executed; `0` for an acknowledgment that needs no lookup. |
+| `workflow_elapsed_ms` | The whole preparation, as the sum of its measured stages. |
+
+Every stage rounds up to the next millisecond, so a stage that ran is never
+reported as zero. Work outside the shared step (drafting, cards, delivery) is
+not in these fields; measure an owner ask's remaining time from its own
+records. These are timings and counts: no body, contact identifier, prompt or
+draft text enters a receipt.
+
+The benchmark is matched synthetic cases, never real conversation content. The
+live one (`channel-core/tests/draft_context_live.rs`) is opted into with
+`cargo test -p augmentagent-channel-core --test draft_context_live -- --ignored --nocapture`
+and prints one `SYNTHETIC_BENCHMARK_OBSERVATION` line per provider and case —
+evidence present, evidence missing, acknowledgment — carrying the stage
+timings above plus `case_elapsed_ms` (the shared step and that case's drafting
+call, so the remainder is work outside the shared step). A provider that
+cannot be built is reported as `"result":"unavailable"` rather than skipped.
+
+Each line is one observation of one run: latency and reliability population
+rates cannot be read out of a handful of them, and a fallback-chain line
+states the chain's result, not the head provider's. Collect these observations
+before changing retrieval strategy, since a recovery change measured against
+an unknown baseline cannot be shown to have helped.
 
 ## Revisions: edit first (#2012)
 
@@ -168,8 +204,39 @@ estimates of recall or faithfulness, and do not establish live behavior for
 other providers. There is no measured before/after owner-edit rate yet; collect
 that through existing revision records rather than inventing a success metric.
 
+Two review-only production asks later reached the 90-second evidence deadline
+and returned a supported draft carrying the incomplete-review warning, inside
+an owner ask dominated by work outside the shared step. Two observations are
+not a failure rate. The stage timings above are the "before" side of that
+comparison; #1730 selects no recovery change and leaves retrieval strategy,
+source scope, read-only retrieval and send approvals as they were.
+
 Receipts cover the shared context step. Existing channel-specific draft tools
 (such as additional wiki or image reads) retain their existing tracing; this
 receipt is not a complete audit of every subsequent model tool call. Public
 feed/comment drafting and new transport support remain outside this DM
 migration, tracked explicitly under #1693/#1695 rather than claimed as parity.
+
+## Linked pages (#2332)
+
+Off by default. With `AUGMENTAGENT_DRAFT_LINKS=1`, the shared draft step also
+reads the pages the message links to and adds a short excerpt of each to the
+draft prompt, marked as untrusted third-party content. It runs for every
+channel that uses this workflow, at the draft stage only.
+
+Opening a link is not free of consequences: the sender can learn the message
+was processed and from which address, and a link can be an action. So:
+
+- at most three links per message, `https` only, text pages only, 512 KB and
+  8 seconds per page, 1,500 characters of text kept;
+- hosts must resolve only to public addresses, and the connection is pinned to
+  that resolution, with no proxy and no cookies;
+- a link whose path, host or query looks like an action or carries a
+  credential (unsubscribe, confirm, accept, sign-in, pay, a `token=` or
+  `code=` parameter, a long opaque value) is never opened, and a redirect to
+  one is abandoned before it is requested;
+- files (PDF, images, archives) are not opened.
+
+A page that cannot be read adds nothing; a link never stops a draft. The
+excerpt is not stored in the evidence receipt.
+

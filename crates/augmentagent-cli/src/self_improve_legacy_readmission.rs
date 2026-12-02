@@ -4,7 +4,7 @@ use super::*;
 use serde_json::Value;
 
 fn automatic_reason(body: &str) -> Option<&'static str> {
-    for reason in [GIVE_UP_SCOPER_NOT_FIXABLE, GIVE_UP_OVERTAKEN] {
+    for reason in [GIVE_UP_SCOPER_NOT_FIXABLE, GIVE_UP_OVERTAKEN, GIVE_UP_SCOPER_PREDICTS_REFUSAL] {
         let expected=format!("{GAVE_UP_REASON_MARKER_PREFIX}{reason} -->\nAuto-PR gave up on this issue: `{reason}`. Remove the `{GAVE_UP_LABEL}` label, or run `augmentagent autopr readmit --reason <code>`, to put it back in the pool.");
         if body.trim() == expected {
             return Some(reason);
@@ -252,10 +252,7 @@ async fn sweep_inner(repo: &Path, provided: Option<&Value>, dry_run: bool) -> Re
     let inventory = if let Some(rows) = provided {
         rows.clone()
     } else {
-        fetch_issue_pages(|page|async move {
-            let (ok,raw,error)=run(&gh_bin(),&["api",&format!("repos/{{owner}}/{{repo}}/issues?state=open&per_page={ISSUES_PER_PAGE}&sort=created&direction=desc&page={page}")],repo).await?;
-            anyhow::ensure!(ok,"legacy issue inventory unavailable: {}",truncate(&error,200));Ok(serde_json::from_str(&raw)?)
-        }).await?
+        open_issue_rest_inventory(repo).await.context("legacy issue inventory unavailable")?
     };
     let allowlist = trusted_authors(repo).await;
     let rows = inventory
@@ -287,12 +284,10 @@ async fn sweep_inner(repo: &Path, provided: Option<&Value>, dry_run: bool) -> Re
     if candidates.is_empty() {
         return match unavailable_history {Some(error)=>Err(error),None=>Ok(())};
     }
-    let (ok, controller, _) = run(&gh_bin(), &["api", "user", "--jq", ".login"], repo).await?;
-    anyhow::ensure!(
-        ok && !controller.trim().is_empty(),
-        "controller identity unavailable"
-    );
-    let controller = controller.trim();
+    let controller = agent_claims::autoship_login(repo)
+        .await
+        .context("controller identity unavailable")?;
+    let controller = controller.as_str();
     let path = workflow::path();
     for number in reserve(&path, &repository, &candidates)? {
         let outcome:Result<()>=async {
@@ -403,8 +398,16 @@ mod tests {
         migration_fixture("cross-referenced","id_less_cross_references_do_not_block_obsolete_hold_readmission").await;
     }
     #[tokio::test]
-    async fn unmigratable_automatic_hold_records_owner_readoption_action() {
-        migration_fixture("readoption-required","unmigratable_automatic_hold_records_owner_readoption_action").await;
+    async fn controller_login_is_read_once_per_process() {
+        migration_fixture("login-cached", "controller_login_is_read_once_per_process").await;
+    }
+    #[tokio::test]
+    async fn failed_controller_login_is_not_cached() {
+        migration_fixture("login-retry", "failed_controller_login_is_not_cached").await;
+    }
+    #[tokio::test]
+    async fn predicted_refusal_is_readmitted_without_owner_readoption() {
+        migration_fixture("readoption-required","predicted_refusal_is_readmitted_without_owner_readoption").await;
     }
     fn cross_reference() -> Value {
         // GitHub omits `id` on cross-referenced timeline rows (#1550/#1595/#1596).
@@ -421,12 +424,8 @@ mod tests {
         const CHILD: &str = "AUTOSHIP_LEGACY_READMISSION_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new()
-                .prefix("legacy-readmission-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            // macOS /tmp is a symlink; the protected store refuses symlinked paths.
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("legacy-readmission-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(
                 &gh,
@@ -434,7 +433,11 @@ mod tests {
 import json,os,pathlib,sys
 r=pathlib.Path(os.environ['AUTOSHIP_LEGACY_READMISSION_FIXTURE']);a=sys.argv[1:]
 if a[:2]==['repo','view']: print('controller/repo')
-elif a[:2]==['api','user']: print('controller')
+elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:
+ calls=r/'api-user-calls';n=len(calls.read_text().splitlines()) if calls.exists() else 0
+ with calls.open('a') as f:f.write('x\n')
+ if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='login-retry' and n==0:sys.exit(1)
+ print(json.dumps({'data':{'viewer':{'login':'controller'}}}))
 elif a[:1]==['api'] and '/timeline?' in a[1]:print((r/'timeline.json').read_text())
 elif a[:1]==['api'] and '/issues/' in a[1]:
  if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='owner-corrupt-late-peer' and a[1].endswith('/issues/7'):
@@ -510,11 +513,9 @@ else:sys.exit(2)
             events.push(cross_reference());
             std::fs::write(root.join("timeline.json"),serde_json::to_vec(&events).unwrap()).unwrap();
             sweep(&root,Some(&inventory),false).await.unwrap();
-            assert!(!root.join("edits").exists(),"a current automatic hold was readmitted without owner authority");
-            let rows=readoption_rows(&workflow::path());
-            assert_eq!(rows.len(),1,"unmigratable automatic hold was not surfaced");
-            assert_eq!((rows[0].0,rows[0].1.as_str()),(7,GIVE_UP_SCOPER_PREDICTS_REFUSAL));
-            assert!(rows[0].2.starts_with("augmentagent autopr readopt --repo controller/repo --issue 7 --reason "),"{}",rows[0].2);
+            assert_eq!(std::fs::read_to_string(root.join("edits")).unwrap_or_default(),"7\n","predicted refusal still requires manual readoption");
+            assert!(readoption_rows(&workflow::path()).is_empty());
+            std::fs::remove_file(root.join("edits")).unwrap();
             // Security holds and manual owner holds offer no readoption action.
             for events in [history(GIVE_UP_BLAST_RADIUS_NAMED),vec![history(GIVE_UP_OVERTAKEN)[1].clone()]] {
                 std::fs::write(root.join("timeline.json"),serde_json::to_vec(&events).unwrap()).unwrap();
@@ -522,6 +523,32 @@ else:sys.exit(2)
                 assert!(!root.join("edits").exists());
                 assert!(readoption_rows(&workflow::path()).is_empty(),"protected hold advertised readoption");
             }
+            return;
+        }
+        if matches!(case, "login-cached" | "login-retry") {
+            let calls = || {
+                std::fs::read_to_string(root.join("api-user-calls"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            if case == "login-retry" {
+                let error = sweep(&root, Some(&inventory), false)
+                    .await
+                    .expect_err("failed login lookup was treated as an identity");
+                assert!(
+                    format!("{error:#}").contains("controller identity unavailable"),
+                    "{error:#}"
+                );
+                assert_eq!(calls(), 1);
+            }
+            sweep(&root, Some(&inventory), false).await.unwrap();
+            sweep(&root, Some(&inventory), false).await.unwrap();
+            assert_eq!(
+                calls(),
+                if case == "login-retry" { 2 } else { 1 },
+                "the viewer login lookup repeated after a successful lookup"
+            );
             return;
         }
         if case!="normal" {

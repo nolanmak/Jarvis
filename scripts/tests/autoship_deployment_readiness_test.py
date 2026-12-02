@@ -15,6 +15,25 @@ def write(path,value):
     path.write_text(json.dumps(value));path.chmod(0o600)
 
 class DeploymentTests(unittest.TestCase):
+    def test_daemon_only_role_reports_worker_remote_without_expected_active(self):
+        # #3037 — the worker runs on another host: nothing local to compare,
+        # and an enabled daemon must not make the absent worker "expected".
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);receipts=root/'receipts';receipts.mkdir(mode=0o700)
+            write(receipts/'daemon.json',{'version':1,'role':'daemon','pid':os.getpid(),'config':{'AUGMENTAGENT_AUTOPR':'1'}})
+            selection=root/'selection.env';selection.write_text('AUGMENTAGENT_NATIVE_VM_POLICY="/missing"\n')
+            with patch.object(m,'snapshot',side_effect=AssertionError('no snapshot on a daemon-only host')):
+                report=m.inspect(Path(sys.executable),selection,receipts,lambda role:0,host_role='daemon-only')
+            self.assertEqual((report['status'],report['matches'],report['expected_active'],report['live_verified'],report['services']),
+                             ('worker-remote',False,False,False,{}))
+            script=subprocess.run([sys.executable,'-I',str(Path(m.__file__)),'--binary',sys.executable,'--selection',str(selection),
+                '--receipts',str(receipts),'--host-role','daemon-only'],capture_output=True,text=True,timeout=30)
+            self.assertEqual(script.returncode,0,script.stderr)
+            self.assertEqual(json.loads(script.stdout)['status'],'worker-remote')
+            rejected=subprocess.run([sys.executable,'-I',str(Path(m.__file__)),'--receipts',str(receipts),'--host-role','remote'],
+                capture_output=True,text=True,timeout=30)
+            self.assertNotEqual(rejected.returncode,0)
+
     @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
     def test_workflow_store_uses_effective_worker_receipt_and_rejects_stale_or_changed_process(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -96,7 +115,7 @@ class DeploymentTests(unittest.TestCase):
                 'boot_id':Path('/proc/sys/kernel/random/boot_id').read_text().strip(),'policy_sha256':m.digest(policy.read_bytes()),'dry_run':False,'external':True,
                 'config':{'AUGMENTAGENT_AUTOPR':'1','HOME':str(root),'PATH':'/usr/bin:/bin','AUGMENTAGENT_NATIVE_VM_POLICY':str(policy),
                           'CLAUDE_CLI':'/usr/bin/true','CODEX_CLI':'/usr/bin/true','AUGMENTAGENT_RUN_RESOURCES':'1'}} for role,child in children.items()}
-            for case in ('matched','provider-update','provider-drift','worker-missing-policy','drift','stale','missing-receipt','public','wrong-binary','dry-run','secret-field','changed-policy','worker-stopped','state-drift','route-drift'):
+            for case in ('matched','provider-update','provider-drift','worker-missing-policy','drift','stale','missing-receipt','public','wrong-binary','dry-run','secret-field','changed-policy','worker-stopped','state-drift','route-drift','pinned-worker','pinned-wrong-binary','pinned-daemon'):
                 with self.subTest(case=case):
                     current=json.loads(json.dumps(values))
                     if case=='worker-missing-policy':current['worker']['config'].pop('AUGMENTAGENT_NATIVE_VM_POLICY')
@@ -106,6 +125,10 @@ class DeploymentTests(unittest.TestCase):
                     if case=='route-drift':
                         route=root/'router.json';write(route,{'mode':'direct','api_key':'do-not-output-this-value'})
                         current['worker']['config']['AUGMENTAGENT_MODEL_ROUTER_CONFIG']=str(route)
+                    # #2468 — a pinned worker is checked against its own build.
+                    if case=='pinned-worker':current['worker']['config']['AUGMENTAGENT_AUTOSHIP_PINNED_BINARY']=str(binary)
+                    if case=='pinned-wrong-binary':current['worker']['config']['AUGMENTAGENT_AUTOSHIP_PINNED_BINARY']='/usr/bin/true'
+                    if case=='pinned-daemon':current['daemon']['config']['AUGMENTAGENT_AUTOSHIP_PINNED_BINARY']=str(binary)
                     if case=='stale':current['worker']['birth']='0'
                     if case=='dry-run':current['worker']['dry_run']=True
                     if case=='secret-field':current['worker']['config']['API_KEY']='do-not-output-this-value'
@@ -134,7 +157,9 @@ class DeploymentTests(unittest.TestCase):
                         return result
                     with patch.object(m,'snapshot',side_effect=snapshot_during_update):
                         report=m.inspect(expected,selection,receipts,pid_for)
-                    self.assertEqual(report['matches'],case in ('matched','provider-update'),report)
+                    self.assertEqual(report['matches'],case in ('matched','provider-update','pinned-worker'),report)
+                    if case=='pinned-wrong-binary':self.assertEqual(report['services']['worker']['status'],'executable-mismatch')
+                    if case=='pinned-daemon':self.assertEqual(report['services']['daemon']['status'],'executable-mismatch')
                     self.assertFalse(report['live_verified'])
                     if case=='matched':self.assertEqual(report['status'],'configuration-matched')
                     if case=='worker-missing-policy':self.assertEqual(report['services']['worker']['status'],'policy-not-selected')
@@ -147,5 +172,72 @@ class DeploymentTests(unittest.TestCase):
                     self.assertNotIn('do-not-output-this-value',json.dumps(report))
                     self.assertEqual(before,{str(p):p.read_bytes() for p in receipts.iterdir()})
                     write(policy,{'version':1,'providers':{'claude':{},'codex':{}}})
+
+    def worker_only_fixture(self,root,**changes):
+        receipts=root/'receipts';receipts.mkdir(mode=0o700)
+        policy=root/'policy.json';write(policy,{'version':1,'providers':{'claude':{}}})
+        selection=root/'selection.env';selection.write_text('AUGMENTAGENT_NATIVE_VM_POLICY="'+str(policy)+'"\n');selection.chmod(0o600)
+        child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],env={'PATH':'/usr/bin:/bin'})
+        self.addCleanup(lambda:child.poll() is None and (child.terminate(),child.wait()))
+        pinned=Path(f'/proc/{child.pid}/exe').resolve()
+        value={'version':1,'role':'worker','pid':child.pid,'birth':birth(child.pid),'boot_id':m.boot(),
+               'policy_sha256':m.digest(policy.read_bytes()),'dry_run':False,'external':True,
+               'config':{'AUGMENTAGENT_AUTOPR':'1','HOME':str(root),'PATH':'/usr/bin:/bin','AUGMENTAGENT_NATIVE_VM_POLICY':str(policy),
+                         'CLAUDE_CLI':'/usr/bin/true','AUGMENTAGENT_AUTOSHIP_PINNED_BINARY':str(pinned)}}
+        value.update(changes.get('receipt',{}))
+        for key,item in changes.get('config',{}).items():
+            if item is None:value['config'].pop(key,None)
+            else:value['config'][key]=item
+        write(receipts/'worker.json',value)
+        return child,selection,receipts
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_matches_on_live_worker_receipt_without_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root)
+            before={str(p):p.read_bytes() for p in receipts.iterdir()}
+            pid_for=lambda role:child.pid if role=='worker' else 0
+            # The repository build is irrelevant: the worker runs its pin.
+            report=m.inspect(root/'missing/target/release/augmentagent',selection,receipts,pid_for,host_role='worker-only')
+            self.assertEqual(report['status'],'configuration-matched',report)
+            self.assertTrue(report['matches']);self.assertTrue(report['expected_active']);self.assertTrue(report['worker_running'])
+            self.assertFalse(report['live_verified'])
+            self.assertEqual(report['host_role'],'worker-only')
+            self.assertEqual(report['services']['daemon'],{'status':'remote'})
+            self.assertEqual(report['services']['worker']['status'],'configuration-observed')
+            self.assertEqual(m.inspect(None,selection,receipts,pid_for,host_role='worker-only')['status'],'configuration-matched')
+            self.assertEqual(before,{str(p):p.read_bytes() for p in receipts.iterdir()})
+            # The same fixture fails the combined gate, which needs a local daemon.
+            combined=m.inspect(Path(f'/proc/{child.pid}/exe').resolve(),selection,receipts,pid_for)
+            self.assertNotIn('host_role',combined)
+            self.assertEqual(combined['services']['daemon']['status'],'service-not-running')
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_refuses_unpinned_worker_and_local_daemon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root,config={'AUGMENTAGENT_AUTOSHIP_PINNED_BINARY':None})
+            report=m.inspect(None,selection,receipts,lambda role:child.pid if role=='worker' else 0,host_role='worker-only')
+            self.assertEqual(report['status'],'worker-only-requires-pin',report)
+            self.assertFalse(report['matches']);self.assertEqual(report['host_role'],'worker-only')
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root)
+            report=m.inspect(None,selection,receipts,lambda role:child.pid if role=='worker' else os.getpid(),host_role='worker-only')
+            self.assertEqual(report['status'],'daemon-present-on-worker-host',report)
+            self.assertFalse(report['matches']);self.assertTrue(report['expected_active'])
+
+    @unittest.skipUnless(Path('/proc/self/stat').exists(),'Linux process-bound evidence')
+    def test_worker_only_refuses_stale_worker_receipt(self):
+        for case,changes,expected in (('stale',{'receipt':{'birth':'0'}},'process-receipt-stale'),
+                                      ('dry-run',{'receipt':{'dry_run':True}},'service-dry-run'),
+                                      ('disabled',{'config':{'AUGMENTAGENT_AUTOPR':'0'}},'autoship-disabled'),
+                                      ('stopped',{},'service-not-running')):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);child,selection,receipts=self.worker_only_fixture(root,**changes)
+                pid=0 if case=='stopped' else child.pid
+                report=m.inspect(None,selection,receipts,lambda role:pid if role=='worker' else 0,host_role='worker-only')
+                self.assertFalse(report['matches'],report)
+                self.assertEqual(report['status'],expected,report)
+                self.assertEqual(report['services']['worker']['status'],expected)
+                self.assertEqual(report['services']['daemon'],{'status':'remote'})
 
 if __name__=='__main__':unittest.main()

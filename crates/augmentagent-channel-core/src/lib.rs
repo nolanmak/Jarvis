@@ -20,24 +20,32 @@ pub mod codex;
 pub mod codex_tools;
 mod native_tool_readiness;
 pub mod cooldown;
+pub mod conversation_view;
+pub mod crm_tags;
 pub mod decision;
+// #2422 — default-off, per-platform "a new DM arrived" owner-alert policy.
+pub mod dm_alert;
 pub mod draft_context;
 pub mod draft_evidence;
 pub mod draft_workflow;
 pub mod engagement;
 pub mod fallback;
+pub mod gateway_breaker;
 pub mod gemini;
 pub mod governor;
 pub mod handoff;
 mod handoff_outcome;
 mod review_history;
+mod process_identity;
 mod process_tree;
 pub mod images;
+pub mod link_context;
 pub mod ingest;
 pub mod mcp;
 pub mod memory_nudge;
 pub mod outbound_scrub;
 pub mod prompt;
+pub mod public_net;
 pub mod providers;
 pub mod public_report;
 pub mod reasoner;
@@ -113,6 +121,8 @@ pub use trigger::{
 
 pub mod model_router;
 pub mod model_selection;
+pub mod yolo;
+pub mod yolo_preset;
 pub mod native_session;
 pub mod native_vm;
 // #1288 — the transport-neutral conversation turn (native sessions, turn

@@ -61,7 +61,10 @@ async fn real_cli_queries_and_exports_imported_records_without_bank_secrets() {
     );
     assert!(std::fs::read_to_string(wiki.join("index.md"))
         .unwrap()
-        .contains("finance/plaid-sandbox-2026-09.md"));
+        .contains("finance/index.md"));
+    assert!(std::fs::read_to_string(wiki.join("finance/index.md"))
+        .unwrap()
+        .contains("plaid-sandbox-2026-09.md"));
     let out = cli(root.path(), &["--wiki-dir", "wiki", "wiki", "index"]);
     assert!(
         out.status.success(),
@@ -83,4 +86,42 @@ fn cli_rejects_overlapping_sync() {
     let out = cli(root.path(), &["finance", "sync"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("another finance operation"));
+}
+#[test]
+fn worker_tick_skips_when_finance_lock_held() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("data.db");
+    let store = FinanceStore::open(&db).unwrap();
+    store
+        .add_session(
+            "sandbox",
+            "fixture-session",
+            "Household",
+            None,
+            chrono::Utc::now() + chrono::Duration::hours(6),
+            Some("fixture-request"),
+        )
+        .unwrap();
+    let lock = std::fs::File::create(root.path().join("data.finance.lock")).unwrap();
+    lock.lock().unwrap();
+    let out = cli(root.path(), &["finance", "worker-tick"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["status"], "skipped");
+    // Nothing was polled, imported or mutated while the lock was held.
+    assert!(store
+        .session("sandbox", "fixture-session")
+        .unwrap()
+        .last_polled_at
+        .is_none());
+    // Released, the same tick does reach the bank API — which is why the
+    // skip above is the lock's doing and not an empty queue.
+    lock.unlock().unwrap();
+    let out = cli(root.path(), &["finance", "worker-tick"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("PLAID_CLIENT_ID missing"));
 }

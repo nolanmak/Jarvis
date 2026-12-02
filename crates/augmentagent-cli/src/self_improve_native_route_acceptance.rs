@@ -104,12 +104,8 @@ fn fixture_start<'a>(root: &'a Path, repository: &'a str) -> workflow::Start<'a>
 
 #[tokio::test]
 async fn routed_fixture_supports_real_workflow_git_binding_before_dispatch() -> Result<()> {
-    let root = tempfile::Builder::new()
-        .prefix("autoship-route-fixture-")
-        .tempdir_in("/tmp")?;
-    let control = tempfile::Builder::new()
-        .prefix("autoship-route-control-")
-        .tempdir_in("/tmp")?;
+    let root = augmentagent_test_support::canonical_tempdir("autoship-route-fixture-")?;
+    let control = augmentagent_test_support::canonical_tempdir("autoship-route-control-")?;
     initialize_fixture(root.path()).await?;
     let database = control.path().join("workflow.db");
     let guard = workflow::WorkflowGuard::acquire_fixture(
@@ -210,12 +206,11 @@ async fn live_native_operator_routed_transport() -> Result<()> {
         PathBuf::from(std::env::var_os("XDG_STATE_HOME").context("isolated state required")?)
             .canonicalize()?;
     anyhow::ensure!(
-        state.starts_with("/tmp") && workflow::path().starts_with(&state),
+        state.starts_with(Path::new("/tmp").canonicalize()?)
+            && workflow::path().starts_with(&state),
         "probe workflow state must be isolated"
     );
-    let fixture = tempfile::Builder::new()
-        .prefix("autoship-routed-transport-")
-        .tempdir_in("/tmp")?;
+    let fixture = augmentagent_test_support::canonical_tempdir("autoship-routed-transport-")?;
     initialize_fixture(fixture.path()).await?;
     let repository = format!("autoship-canary/routed-{}", uuid::Uuid::new_v4());
     let guard = workflow::WorkflowGuard::acquire(fixture_start(fixture.path(), &repository))
@@ -392,7 +387,8 @@ async fn guarded_file_edit(provider: ProviderKind) -> Result<()> {
         PathBuf::from(std::env::var_os("XDG_STATE_HOME").context("isolated state required")?)
             .canonicalize()?;
     anyhow::ensure!(
-        state.starts_with("/tmp") && workflow::path().starts_with(&state),
+        state.starts_with(Path::new("/tmp").canonicalize()?)
+            && workflow::path().starts_with(&state),
         "isolated probe state required"
     );
     let fixture = tempfile::Builder::new()

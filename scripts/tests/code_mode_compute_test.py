@@ -1,5 +1,6 @@
 """Compute requests must be validated before any VM or package transport exists."""
 import importlib.util
+import sys
 from pathlib import Path
 import unittest
 
@@ -532,6 +533,7 @@ print('60')
         self.assertEqual(executed['downloads']['requests'], 0)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'compute lifecycle is Linux-only; refused off Linux (#1253)')
 class TaskLifecycleContractTests(unittest.TestCase):
     class Backend:
         fingerprint = 'trusted-runtime-fixture'
@@ -824,6 +826,7 @@ class TaskLifecycleContractTests(unittest.TestCase):
 
 
 class HostProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'compute host protocol is Linux-only; refused off Linux (#1253)')
     def test_disabled_helper_rejects_compute_without_reading_runtime(self):
         import json
         import subprocess
@@ -842,6 +845,184 @@ class HostProtocolTests(unittest.TestCase):
             self.assertTrue(frames[0]['ready'])
             self.assertEqual(frames[1]['result']['error']['code'], 'compute_disabled')
             self.assertTrue(frames[2]['cleanupVerified'])
+
+import json
+import subprocess
+from types import SimpleNamespace
+
+
+# Stands in for gvisor-wrapper.py -> jarvis-runsc -> runsc: it checks the compute bundle
+# it was handed, then speaks the guest's unchanged result wire format on its own stdout.
+FAKE_COMPUTE_GVISOR = r'''
+import base64, json, os, sys
+from pathlib import Path
+behaviour = Path(__file__).with_name('behaviour').read_text()
+private, bundle = Path(sys.argv[1]), Path(sys.argv[2])
+(private / 'sandbox-id').write_text('0123456789abcdef\n')
+config = json.loads((bundle / 'config.json').read_text())
+rootfs = bundle / 'rootfs'
+job = json.loads((rootfs / 'job.json').read_text())
+Path(__file__).with_name('observed.json').write_text(json.dumps({
+    'argv': sys.argv[1:], 'job': job, 'process': config['process']['args'],
+    'mounts': [[m['destination'], m.get('source'), m['type'], m.get('options')] for m in config['mounts']],
+    'rootfs': sorted(str(p.relative_to(rootfs)) for p in rootfs.rglob('*')),
+    'program': (rootfs / 'program.py').read_text(), 'stdin_is_pipe': not os.isatty(0)}))
+logs = {'stdout': b'computed\n', 'stderr': b''}
+out = os.fdopen(1, 'wb', buffering=0)
+frame = {'stream': 'stdout', 'offset': 0, 'data': base64.b64encode(logs['stdout']).decode()}
+out.write(b'JARVIS_COMPUTE_LOG:' + json.dumps(frame, separators=(',', ':')).encode() + b'\n')
+data = b'{"total":60}'
+import hashlib
+result = {'ok': True, 'exitCode': 0, 'error': None,
+          'privateLogs': {name: base64.b64encode(value).decode() for name, value in logs.items()},
+          'files': {'result.json': {'data': base64.b64encode(data).decode(), 'bytes': len(data),
+                                    'sha256': hashlib.sha256(data).hexdigest()}},
+          'dependencyLock': []}
+out.write(('\nJARVIS_COMPUTE_RESULT:' + json.dumps(result, separators=(',', ':')) + '\n').encode())
+if behaviour != 'no-proof':
+    descriptor = os.open(private / 'sandbox-proof', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.write(descriptor, b'sandbox-deleted\n'); os.close(descriptor)
+sys.exit(0)
+'''
+# provider-supervisor.py is Linux-only (prctl); this keeps its contract: run the
+# child with inherited stdio, then publish the exact receipt and pass its status.
+FAKE_SUPERVISOR = r'''
+import subprocess, sys
+status = subprocess.call(sys.argv[2:])
+with open(sys.argv[1], 'w') as receipt:
+    receipt.write('all-descendants-reaped\n')
+sys.exit(status)
+'''
+
+
+class ComputeGvisorTests(unittest.TestCase):
+    """D12: a v2 config runs compute through sandbox.prepare(mode='compute'), start and channel."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.sandboxes = self.root / 'sandbox'; self.sandboxes.mkdir(mode=0o700)
+        (self.root / 'fake-gvisor.py').write_text(FAKE_COMPUTE_GVISOR)
+        (self.root / 'fake-supervisor.py').write_text(FAKE_SUPERVISOR)
+        self.private = self.root / 'scratch'; self.private.mkdir(mode=0o700)
+        self.vm = compute.vm_module()
+
+    def run_v2(self, behaviour='complete', call=None, **kwargs):
+        from unittest import mock
+        (self.root / 'behaviour').write_text(behaviour)
+        sandbox = self.vm.sandbox
+        started = []
+        original_start = sandbox.start
+        def recording_start(launch):
+            started.append(launch)
+            return original_start(launch)
+        with mock.patch.object(compute, 'vm_module', return_value=self.vm), \
+                mock.patch.object(self.vm.Runtime, 'load', return_value=SimpleNamespace(config={'version': 2, 'memory_mb': 1024})), \
+                mock.patch.object(sandbox, 'sandbox_root', return_value=self.sandboxes), \
+                mock.patch.object(sandbox, 'WRAPPER', self.root / 'fake-gvisor.py'), \
+                mock.patch.object(sandbox, 'start', side_effect=recording_start), \
+                mock.patch.object(compute, 'SUPERVISOR', self.root / 'fake-supervisor.py'):
+            try:
+                if call is not None:
+                    return call(), started
+                return compute.run_execution('fixture', self.private, request(
+                    code="print('computed')", outputs=['result.json']), timeout=30, **kwargs), started
+            finally:
+                observed = self.root / 'observed.json'
+                self.observed = json.loads(observed.read_text()) if observed.exists() else None
+
+    def test_request_round_trips_over_fake_runsc_stdio(self):
+        result, started = self.run_v2()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['runner'], 'vm')
+        self.assertTrue(result['cleanupVerified'])
+        self.assertEqual(result['stdout'], 'computed\n')
+        self.assertEqual(result['files'], {'result.json': b'{"total":60}'})
+        [launch] = started
+        self.assertEqual(launch.spec.mode, 'compute')
+        self.assertEqual(launch.sandbox_dir.parent, self.sandboxes)
+        # D12: stdio is the channel, stderr goes to DEVNULL; no virtio port, no QEMU.
+        self.assertEqual((launch.spec.stdio['stdin'], launch.spec.stdio['stdout'], launch.spec.stdio['stderr']),
+                         (subprocess.PIPE, subprocess.PIPE, subprocess.DEVNULL))
+        self.assertIsNone(launch.spec.channel_endpoint)
+        # compute -> SUP -> wrapper: the supervisor is the prefix, the wrapper the argv.
+        self.assertEqual(launch.spec.prefix[-2:][0], str(self.root / 'fake-supervisor.py'))
+        self.assertEqual(launch.argv[2], str(self.root / 'fake-gvisor.py'))
+        observed = self.observed
+        self.assertEqual(observed['argv'], [str(launch.sandbox_dir), str(launch.sandbox_dir / 'bundle')])
+        self.assertEqual(observed['process'], ['/usr/bin/python3', '-I', '-S', '/guest.py'])
+        self.assertEqual(observed['job']['transport'], 'stdio')
+        self.assertEqual(observed['program'], "print('computed')")
+        for dropped in ('init', 'dev/console', 'bootstrap', 'modules'):
+            self.assertNotIn(dropped, observed['rootfs'])
+        self.assertNotIn('/ort-cache', [m[0] for m in observed['mounts']])
+        # A proven sandbox leaves nothing behind.
+        self.assertFalse(launch.sandbox_dir.exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+
+    def test_cache_is_read_only_ort_cache_mount(self):
+        cache = self.root / 'cache'; cache.mkdir(mode=0o700)
+        (cache / 'envs').mkdir()
+        environment = 'a' * 32
+        result, _ = self.run_v2(cache=cache, environment_id=environment)
+        self.assertTrue(result['ok'], result)
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/ort-cache', '/usr'])
+        self.assertEqual(binds['/ort-cache'][1], str(cache))
+        self.assertIn('ro', binds['/ort-cache'][3])
+        self.assertEqual(self.observed['job']['cacheRoot'], '/ort-cache')
+        self.assertNotIn('cache', self.observed['rootfs'])
+        # Dependency preparation has no gVisor shape yet (#3135): refused, never run.
+        with self.assertRaises(compute.ComputeError) as refused:
+            self.run_v2(call=lambda: compute.run_preparation(
+                'fixture', self.private, cache, {'path': '/unused', 'sha256': '0' * 64}, ['numpy==2.0.0'], environment))
+        self.assertEqual(refused.exception.code, 'sandbox_unavailable')
+        self.assertEqual([path.name for path in self.sandboxes.iterdir()], [], 'preparation reached the sandbox')
+        # The v1 ext4 image is not a gVisor cache.
+        image = self.root / 'cache.img'; image.write_bytes(b''); image.chmod(0o600)
+        with self.assertRaises(compute.ComputeError) as untrusted:
+            self.run_v2(cache=image, environment_id=environment)
+        self.assertEqual(untrusted.exception.code, 'sandbox_unavailable')
+
+    def test_v2_policy_fingerprint_hashes_runsc_not_qemu(self):
+        from unittest import mock
+        gvisor = self.root / 'gvisor'; gvisor.mkdir()
+        (gvisor / 'runsc').write_bytes(b'runsc-a')
+        config = {'version': 2, 'memory_mb': 1024, 'gvisor_dir': str(gvisor), 'gvisor_manifest': {}}
+        backend = SimpleNamespace(runtime_path='fixture', pip_runtime=None)
+        with mock.patch.object(compute, 'vm_module', return_value=self.vm), \
+                mock.patch.object(self.vm.Runtime, 'load', return_value=SimpleNamespace(config=config)):
+            first = compute.VMBackend.fingerprint.fget(backend)
+            (gvisor / 'runsc').write_bytes(b'runsc-b')
+            self.assertNotEqual(compute.VMBackend.fingerprint.fget(backend), first)
+
+    def test_guest_exits_zero_after_result_frame(self):
+        # The real guest program on stdio: its result frame is the last thing on
+        # its own stdout, and it exits 0. Stray prints never reach the channel.
+        guest = Path(__file__).parents[1] / 'code-mode-compute-guest.py'
+        script = f"""
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('guest', {str(guest)!r})
+guest = importlib.util.module_from_spec(spec); spec.loader.exec_module(guest)
+channel = guest.result_channel({{'transport': 'stdio'}})
+print('stray diagnostic', flush=True)
+with channel:
+    channel.write(b'\\nJARVIS_COMPUTE_RESULT:{{"ok":true}}\\n')
+"""
+        completed = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, b'\nJARVIS_COMPUTE_RESULT:{"ok":true}\n')
+        # Without its proof the sandbox may remain: compute tries the B3 delete by id,
+        # and if that can't prove deletion either, cleanup is unverified and kept.
+        from unittest import mock
+        recovered = []
+        with mock.patch.object(self.vm.sandbox, 'recover', side_effect=recovered.append):
+            with self.assertRaises(compute.ComputeError) as unverified:
+                self.run_v2('no-proof')
+        self.assertEqual(unverified.exception.code, 'cleanup_unverified')
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual([path.name.split('-')[0] for path in self.sandboxes.iterdir()], ['compute'])
 
 
 if __name__ == '__main__':

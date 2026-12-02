@@ -474,6 +474,7 @@ class ToolPolicyTests(unittest.TestCase):
         with self.assertRaises(bridge.Denied):
             self.policy.read('plain.txt')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'command sandbox is Linux-only; refused off Linux (#2750)')
     def test_bridge_and_command_sandbox_share_one_file_verification_helper(self):
         import os
         verifier = bridge.file_verification()
@@ -692,14 +693,14 @@ else:
         self.assertIn('1 passed',outcome['stdout'])
         self.assertFalse((self.root/'target').exists())
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public crate GET probe')
+                         'requires a private sandbox runtime and explicit public crate GET probe')
     def test_vm_builds_uncached_public_crate_and_reuses_it_offline(self):
         import os
         private = Path(self.temp.name)
         registry = private / 'empty-registry'; registry.mkdir()
-        config = json.loads(Path(os.environ['JARVIS_TEST_VM_CONFIG']).read_text())
+        config = json.loads(Path(os.environ['JARVIS_TEST_SANDBOX_CONFIG']).read_text())
         config['registry'] = str(registry)
         config_file = private / 'runtime.json'; config_file.write_text(json.dumps(config)); config_file.chmod(0o600)
         (self.root / 'src').mkdir()
@@ -720,9 +721,9 @@ else:
         self.assertFalse((self.root / 'target').exists())
         self.assertFalse((self.root / '.cargo-home').exists(), 'private caches must not be reconciled into source')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG') and
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG') and
                          __import__('os').environ.get('JARVIS_TEST_PACKAGE_NETWORK'),
-                         'requires private KVM runtime and explicit public package GET probe')
+                         'requires a private sandbox runtime and explicit public package GET probe')
     def test_vm_installs_uncached_public_npm_package_without_general_network(self):
         import os
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-registry-probe',
@@ -745,7 +746,7 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
  .then(()=>console.log('SYNTHETIC_PUBLIC_PACKAGE_OK_NETWORK_BLOCKED')).catch(error=>{console.error(error);process.exitCode=1;});""")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(policy.close)
         installed = policy.run_command('npm install is-number@7.0.0 --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
@@ -758,13 +759,13 @@ Promise.all([direct,denied({method:'POST'},405),denied({servername:'registry.npm
         self.assertFalse((self.root / 'node_modules').exists())
         fresh = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         self.addCleanup(fresh.close)
         restored = fresh.run_command('npm ci --no-audit --no-fund --fetch-retries=0 --fetch-timeout=10000', timeout=60)
         self.assertEqual(restored['exit_code'], 0, restored)
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_ci_installs_local_locked_dependency_and_next_build_uses_it(self):
         import io
         import os
@@ -798,7 +799,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         (old / 'index.js').write_text("module.exports='SYNTHETIC_OLD';")
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Edit', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         installed = policy.run_command('npm ci --offline --no-audit --no-fund', timeout=60)
         self.assertEqual(installed['exit_code'], 0, installed)
         built = policy.run_command('npm test --offline', timeout=60)
@@ -817,14 +818,14 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse(owned_cache.exists(), 'closing the bridge must remove its private dependency copy')
 
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_install_rejects_concurrent_manifest_edit_before_sync(self):
         import os
         from unittest.mock import patch
         (self.root / 'package.json').write_text(json.dumps({'name': 'synthetic-race', 'version': '1.0.0'}))
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         original_copy = bridge.BuildSnapshot.__init__
         def concurrent_owner_edit(snapshot, *args, **kwargs):
             original_copy(snapshot, *args, **kwargs)
@@ -836,7 +837,7 @@ console.log('SYNTHETIC_INSTALL_BUILD_OK');""")
         self.assertFalse((self.root / 'package-lock.json').exists(), 'stale lock must not reach the checkout before rejection')
         self.assertIsNone(policy._node_install_cache)
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires a private VM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private VM runtime')
     def test_vm_build_dispatch_supports_loopback_dependencies_and_guarded_reconciliation(self):
         import os
         (self.root / 'node_modules/fixture').mkdir(parents=True)
@@ -855,7 +856,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
         config = {'cwd': str(self.root), 'read_roots': [str(self.root)], 'write_roots': [str(self.root)],
             'allowed_tools': ['Read', 'Write', 'Bash(npm *)'],
             'environment': {'PATH': '/nonexistent-synthetic-host-bin'},
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'], 'build_scratch_dir': os.environ.get('JARVIS_TEST_BUILD_SCRATCH')}
         outcome = bridge.Policy(config).run_command(f'npm --prefix={self.root} test --offline', timeout=30)
         self.assertEqual(outcome['exit_code'], 0, outcome)
         self.assertIn('SYNTHETIC_DEPENDENCY', outcome['stdout'])
@@ -871,7 +872,7 @@ const server=net.createServer(); server.listen(0,'127.0.0.1',()=>{
             bridge.Policy(config).run_command('npm test --offline', timeout=30)
         self.assertEqual(self.policy.read('source.txt'), 'before')
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_npm_workspace_dependencies_are_available_and_readonly(self):
         import os
         package=self.root/'packages/worker space'
@@ -889,7 +890,7 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
 """)
         policy=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
             'write_roots':[str(self.root)],'allowed_tools':['Read','Write','Bash(npm *)'],
-            'build_vm_config':os.environ['JARVIS_TEST_VM_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
+            'build_vm_config':os.environ['JARVIS_TEST_SANDBOX_CONFIG'],'build_scratch_dir':os.environ.get('JARVIS_TEST_BUILD_SCRATCH')})
         outcome=policy.run_command("npm --prefix 'packages/worker space' test --offline",timeout=30)
         self.assertEqual(outcome['exit_code'],0,outcome)
         self.assertIn('SYNTHETIC_NESTED_DEPENDENCY',outcome['stdout'])
@@ -930,11 +931,11 @@ fs.writeFileSync('result.txt','SYNTHETIC_WORKSPACE_OK');
         with self.assertRaisesRegex(bridge.Denied,'dependency'):
             policy.node_dependency_roots()
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG'), 'requires private KVM runtime')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG'), 'requires a private sandbox runtime')
     def test_vm_build_in_fresh_worktree_uses_readonly_checkout_dependencies(self):
         import os
         main,linked,policy=self.linked_dependency_fixture()
-        policy.build_vm_config=os.environ['JARVIS_TEST_VM_CONFIG'];policy.build_runner='vm'
+        policy.build_vm_config=os.environ['JARVIS_TEST_SANDBOX_CONFIG'];policy.build_runner='vm'
         policy._scratch=bridge.BuildScratch(os.environ.get('JARVIS_TEST_BUILD_SCRATCH'))
         (linked/'job.js').write_text("""const fs=require('node:fs');
 if(require('fixture')!=='SYNTHETIC_DEPENDENCY') throw new Error('missing dependency');
@@ -1228,6 +1229,243 @@ class HandoffTests(unittest.TestCase):
                 journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
                 journal.observe_hook({**event, 'hook_event_name': 'PostToolUse', 'tool_response': 'running'})
             self.assertEqual(journal.inspect(), [])
+
+    # #2519: TabAgent browser tools. Pure page reads must stay live (a re-read
+    # after the page changes is a new observation, not a replayed effect), and
+    # UI actions legitimately repeat with identical arguments.
+    TABAGENT_READS = {
+        'page_snapshot': {'mode': 'interactive', 'maxTokens': 3000},
+        'page_markdown': {'maxChars': 2500},
+        'page_text': {},
+        'page_find': {'by': 'role', 'value': 'textbox'},
+        'extract_table': {'index': 0, 'format': 'json'},
+        'extract_links': {'filter': '/in/', 'limit': 20},
+        'nav_wait': {'for': 'text', 'value': 'Add a comment'},
+    }
+
+    @staticmethod
+    def primary_call(journal, name, arguments, identifier, response='synthetic-ok'):
+        event = {'tool_name': name, 'tool_input': arguments, 'tool_use_id': identifier}
+        journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+        journal.observe_hook({**event, 'hook_event_name': 'PostToolUse', 'tool_response': response})
+
+    def test_tabagent_reads_remain_live_and_unjournaled(self):
+        for leaf, arguments in self.TABAGENT_READS.items():
+            with self.subTest(tool=leaf):
+                self.assertTrue(bridge.read_only_operation('mcp__tabagent__' + leaf, arguments))
+        # nav_wait for=fn runs page JavaScript; it is never a read.
+        self.assertFalse(bridge.read_only_operation('mcp__tabagent__nav_wait', {'for': 'fn', 'value': 'x'}))
+        self.assertFalse(bridge.read_only_operation('mcp__tabagent__nav_wait', {'value': 'x'}))
+        for leaf in ('nav_goto', 'act_click', 'act_type', 'act_press', 'act_select', 'act_check',
+                     'act_hover', 'act_scroll', 'act_fill', 'form_fill', 'form_submit', 'dialog_handle',
+                     'unknown_tool'):
+            with self.subTest(tool=leaf):
+                self.assertFalse(bridge.read_only_operation('mcp__tabagent__' + leaf, {'ref': 'e1'}))
+        # Names are exact, not a prefix or another server's tool.
+        self.assertFalse(bridge.read_only_operation('mcp__tabagent__page_find_and_click', {}))
+        self.assertFalse(bridge.read_only_operation('mcp__other__page_find', {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            for leaf, arguments in self.TABAGENT_READS.items():
+                for identifier in ('read-1', 'read-2'):
+                    self.primary_call(journal, 'mcp__tabagent__' + leaf, arguments, leaf + identifier)
+            self.assertEqual(journal.inspect(), [])
+
+    def test_tabagent_tab_list_is_live_while_tab_changes_are_journaled(self):
+        name = 'mcp__tabagent__tabs'
+        self.assertTrue(bridge.read_only_operation(name, {'action': 'list'}))
+        for action in ('new', 'select', 'close', 'unknown'):
+            self.assertFalse(bridge.read_only_operation(name, {'action': action}))
+        self.assertFalse(bridge.read_only_operation(name, {'action': 'list', 'url': 'https://example.test/'}))
+        self.assertFalse(bridge.read_only_operation(name, {}))
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            self.primary_call(journal, name, {'action': 'list'}, 'list-1')
+            self.primary_call(journal, name, {'action': 'new', 'url': 'https://example.test/'}, 'new-1')
+            self.primary_call(journal, name, {'action': 'list'}, 'list-2')
+            self.primary_call(journal, name, {'action': 'close', 'tabId': 7}, 'close-1')
+            self.assertEqual([(row['tool'], row['status']) for row in journal.inspect()],
+                             [(name, 'completed'), (name, 'completed')])
+
+    def test_tabagent_repeated_identical_click_is_allowed_and_journaled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            for identifier in ('click-1', 'click-2', 'click-3'):
+                self.primary_call(journal, 'mcp__tabagent__act_click', {'ref': 'e45'}, identifier)
+            for leaf, arguments in (('act_scroll', {'dy': 1600}), ('act_press', {'key': 'Enter'}),
+                                    ('nav_goto', {'url': 'https://example.test/'}),
+                                    ('tabs', {'action': 'select', 'tabId': 7}),
+                                    ('dialog_handle', {'action': 'accept'}),
+                                    ('form_fill', {'fields': [{'ref': 'e3', 'value': 'synthetic'}]})):
+                for identifier in ('first', 'again'):
+                    self.primary_call(journal, 'mcp__tabagent__' + leaf, arguments, leaf + identifier)
+            rows = journal.load()['operations']
+            self.assertEqual(len(rows), 15)
+            self.assertTrue(all(row['status'] == 'completed' for row in rows))
+            # A UI action that returned an error was seen by the primary; it
+            # may retry the same element (for example after a re-snapshot).
+            failed = {'tool_name': 'mcp__tabagent__act_click', 'tool_input': {'ref': 'e9'},
+                      'tool_use_id': 'failed-click'}
+            journal.observe_hook({**failed, 'hook_event_name': 'PreToolUse'})
+            journal.observe_hook({**failed, 'hook_event_name': 'PostToolUseFailure', 'error': 'stale ref'})
+            self.primary_call(journal, 'mcp__tabagent__act_click', {'ref': 'e9'}, 'retry-click')
+            self.assertEqual([row['status'] for row in journal.load()['operations']][-2:], ['failed', 'completed'])
+
+    def test_tabagent_click_still_needs_reconciliation_after_an_uncertain_crash(self):
+        # Exempting UI actions from repeat dedupe must not exempt them from
+        # crash reconciliation: an unanswered click still blocks mutations.
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            journal.observe_hook({'tool_name': 'mcp__tabagent__act_click', 'tool_input': {'ref': 'e45'},
+                'tool_use_id': 'crashed-click', 'hook_event_name': 'PreToolUse'})
+            with self.assertRaises(bridge.ReconciliationRequired):
+                journal.observe_hook({'tool_name': 'mcp__tabagent__act_click', 'tool_input': {'ref': 'e45'},
+                    'tool_use_id': 'after-crash', 'hook_event_name': 'PreToolUse'})
+            with self.assertRaises(bridge.ReconciliationRequired):
+                journal.execute('mcp__tabagent__act_click', {'ref': 'e45'}, lambda: 'blind-replay')
+            # Reads stay available so the model can inspect the page.
+            self.primary_call(journal, 'mcp__tabagent__page_snapshot', {'mode': 'interactive'}, 'inspect')
+            self.assertEqual([row['status'] for row in journal.load()['operations']], ['started'])
+
+    def test_tabagent_repeated_click_runs_again_through_the_bridge(self):
+        # The Codex path executes through HandoffJournal.execute: a completed
+        # click must run again instead of returning the stale first receipt.
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            clicks = []
+            for _ in range(2):
+                journal.execute('mcp__tabagent__act_click', {'ref': 'e45'},
+                                lambda: clicks.append(1) or {'content': [{'type': 'text', 'text': 'ok'}]})
+            self.assertEqual(len(clicks), 2)
+            self.assertEqual([row['status'] for row in journal.load()['operations']], ['completed', 'completed'])
+            submits = []
+            for _ in range(2):
+                journal.execute('mcp__tabagent__form_submit', {'ref': 'e3'},
+                                lambda: submits.append(1) or {'content': [{'type': 'text', 'text': 'ok'}]})
+            self.assertEqual(len(submits), 1)
+
+    def test_tabagent_captcha_and_handoff_repeat_and_stay_journaled(self):
+        # nolanmak/tabagent#61: "retry once" after CAPTCHA_UNSOLVED and a new
+        # handoff after the owner cancelled are new, intended actions.
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            for leaf, arguments in (('captcha_solve', {'tabId': 7}),
+                                    ('auth_handoff', {'tabId': 7, 'reason': 'Scan your ID'})):
+                self.assertFalse(bridge.read_only_operation('mcp__tabagent__' + leaf, arguments))
+                self.assertTrue(bridge.repeatable_operation('mcp__tabagent__' + leaf))
+                for identifier in ('first', 'again'):
+                    self.primary_call(journal, 'mcp__tabagent__' + leaf, arguments, leaf + identifier)
+            self.assertEqual([row['status'] for row in journal.load()['operations']], ['completed'] * 4)
+
+    def test_tabagent_repeated_identical_form_submit_is_still_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            self.primary_call(journal, 'mcp__tabagent__form_submit', {'ref': 'e3'}, 'submit-1')
+            before = journal.path.read_bytes()
+            with self.assertRaises(bridge.CompletedOperation):
+                journal.observe_hook({'tool_name': 'mcp__tabagent__form_submit', 'tool_input': {'ref': 'e3'},
+                    'tool_use_id': 'submit-2', 'hook_event_name': 'PreToolUse'})
+            self.assertEqual(journal.path.read_bytes(), before)
+            # A different form is a different operation.
+            self.primary_call(journal, 'mcp__tabagent__form_submit', {'ref': 'e8'}, 'submit-3')
+
+    def test_issue_2519_browser_sequence_completes_without_stranding(self):
+        # The recorded #2519 turn: snapshot, click the Comment button, read the
+        # page, scroll to the same ref, click it again, then repeat an earlier
+        # identical page_find. The second click and the repeated read were
+        # refused as "already completed"; every call below must now run.
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            sequence = [
+                ('tabs', {'action': 'new', 'url': 'https://example.test/search'}),
+                ('extract_links', {'filter': '/in/', 'limit': 20}),
+                ('nav_goto', {'url': 'https://example.test/activity', 'waitUntil': 'load'}),
+                ('page_markdown', {'maxChars': 2500}),
+                ('act_scroll', {'dy': 1600}),
+                ('page_snapshot', {'mode': 'interactive', 'maxTokens': 3000}),
+                ('act_click', {'ref': 'e45'}),
+                ('page_find', {'by': 'text', 'value': 'Add a comment'}),
+                ('page_find', {'by': 'role', 'value': 'textbox'}),
+                ('page_snapshot', {'mode': 'interactive', 'diff': True, 'maxTokens': 1500}),
+                ('page_find', {'by': 'role', 'value': 'button', 'name': 'Comment'}),
+                ('act_scroll', {'ref': 'e45'}),
+                ('act_click', {'ref': 'e45'}),
+                ('page_find', {'by': 'role', 'value': 'textbox'}),
+                ('act_type', {'ref': 'e9', 'text': 'synthetic comment'}),
+                ('page_snapshot', {'mode': 'interactive', 'maxTokens': 3000}),
+                ('act_click', {'ref': 'e50'}),
+                ('tabs', {'action': 'list'}),
+                ('tabs', {'action': 'close', 'tabId': 7}),
+            ]
+            for index, (leaf, arguments) in enumerate(sequence):
+                with self.subTest(step=index, tool=leaf):
+                    self.primary_call(journal, 'mcp__tabagent__' + leaf, arguments, 'step-%d' % index)
+            rows = journal.load()['operations']
+            self.assertTrue(all(row['status'] == 'completed' for row in rows))
+            self.assertEqual([row['tool'].split('__')[-1] for row in rows],
+                             ['tabs', 'nav_goto', 'act_scroll', 'act_click', 'act_scroll',
+                              'act_click', 'act_type', 'act_click', 'tabs'])
+            # Ordinary mutations after the browser work still go through.
+            self.primary_call(journal, 'Bash', {'command': 'synthetic-cli create'}, 'after-browser')
+
+    def test_denied_pre_tool_use_never_leaves_a_row_that_blocks_later_calls(self):
+        submit = {'tool_name': 'mcp__tabagent__form_submit', 'tool_input': {'ref': 'e3'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = bridge.HandoffJournal(Path(tmp) / 'operations.json')
+            self.primary_call(journal, submit['tool_name'], submit['tool_input'], 'submit-1')
+            failed = {'tool_name': 'Bash', 'tool_input': {'command': 'synthetic-cli submit'},
+                      'tool_use_id': 'failed'}
+            journal.observe_hook({**failed, 'hook_event_name': 'PreToolUse'})
+            journal.observe_hook({**failed, 'hook_event_name': 'PostToolUseFailure', 'error': 'exit 1'})
+            before = journal.path.read_bytes()
+            denials = [
+                (bridge.CompletedOperation, {**submit, 'tool_use_id': 'dup-submit'}),
+                (bridge.ReconciliationRequired, {**failed, 'tool_use_id': 'blind-retry'}),
+                (bridge.Denied, {**submit, 'tool_use_id': ''}),
+            ]
+            for error, event in denials:
+                with self.subTest(event=event['tool_use_id']):
+                    with self.assertRaises(error):
+                        journal.observe_hook({**event, 'hook_event_name': 'PreToolUse'})
+                    self.assertEqual(journal.path.read_bytes(), before)
+                    # Should a Post event ever follow the denied call, it
+                    # cannot create or resolve a row either.
+                    for phase in ('PostToolUse', 'PostToolUseFailure'):
+                        with self.assertRaises(bridge.Denied):
+                            journal.observe_hook({**event, 'hook_event_name': phase,
+                                                  'tool_response': 'late', 'error': 'denied'})
+                        self.assertEqual(journal.path.read_bytes(), before)
+            # Later reads and mutations, including UI repeats, all proceed.
+            self.primary_call(journal, 'mcp__tabagent__page_find', {'by': 'role', 'value': 'textbox'}, 'read')
+            self.primary_call(journal, 'mcp__tabagent__act_click', {'ref': 'e45'}, 'click-1')
+            self.primary_call(journal, 'mcp__tabagent__act_click', {'ref': 'e45'}, 'click-2')
+            self.primary_call(journal, 'Bash', {'command': 'synthetic-cli other'}, 'other')
+            self.assertFalse(any(row['status'] == 'started' for row in journal.load()['operations']))
+
+    def test_denied_hook_cli_call_leaves_journal_usable(self):
+        # The same contract through the installed --handoff-hook entry point:
+        # a duplicate submit exits 2 (deny) and the next calls still pass.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'operations.json'
+            def hook(event):
+                return subprocess.run([sys.executable, '-I', str(SPEC.origin), '--handoff-hook', str(path)],
+                                      input=json.dumps(event), capture_output=True, text=True)
+            submit = {'tool_name': 'mcp__tabagent__form_submit', 'tool_input': {'ref': 'e3'}}
+            for event in ({**submit, 'tool_use_id': 's1', 'hook_event_name': 'PreToolUse'},
+                          {**submit, 'tool_use_id': 's1', 'hook_event_name': 'PostToolUse', 'tool_response': 'ok'}):
+                self.assertEqual(hook(event).returncode, 0)
+            denied = hook({**submit, 'tool_use_id': 's2', 'hook_event_name': 'PreToolUse'})
+            self.assertEqual(denied.returncode, 2)
+            self.assertIn('already completed', denied.stderr)
+            for identifier in ('c1', 'c2'):
+                click = {'tool_name': 'mcp__tabagent__act_click', 'tool_input': {'ref': 'e45'},
+                         'tool_use_id': identifier}
+                self.assertEqual(hook({**click, 'hook_event_name': 'PreToolUse'}).returncode, 0)
+                self.assertEqual(hook({**click, 'hook_event_name': 'PostToolUse',
+                                       'tool_response': 'ok'}).returncode, 0)
+            read = {'tool_name': 'mcp__tabagent__page_find', 'tool_input': {'by': 'role', 'value': 'textbox'},
+                    'tool_use_id': 'r1', 'hook_event_name': 'PreToolUse'}
+            self.assertEqual(hook(read).returncode, 0)
 
     def test_operator_reconciliation_records_observed_completion_without_replay(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1818,6 +2056,59 @@ for line in sys.stdin:
             with self.assertRaisesRegex(bridge.Readiness, 'JARVIS_READINESS:mcp_timeout'): server.tools()
             self.assertLess(time.monotonic()-start,3)
 
+    def slow_fixture(self, root):
+        fake = root / 'slow.py'
+        fake.write_text("""import json,sys,time
+for line in sys.stdin:
+ v=json.loads(line)
+ if 'id' not in v: continue
+ m=v['method']
+ if m=='initialize': r={'protocolVersion':'2024-11-05','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
+ elif m=='tools/list': r={'tools':[{'name':name,'inputSchema':{'type':'object','properties':{}}} for name in ['wait_human','search']]}
+ elif m=='tools/call':
+  time.sleep(0.6); r={'content':[{'type':'text','text':'SLOW_OK'}]}
+ else: r={}
+ print(json.dumps({'jsonrpc':'2.0','id':v['id'],'result':r}),flush=True)
+""")
+        return fake
+
+    def test_declared_tool_timeout_outlasts_the_server_default_for_that_tool_only(self):
+        # nolanmak/tabagent#61: auth_handoff waits for a person; only the
+        # tools a server names get a longer wait than its 120 s-capped default.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = self.slow_fixture(Path(tmp))
+            def server_with(tool_timeouts):
+                policy = bridge.Policy({'cwd': tmp, 'allowed_tools': ['mcp__fixture__wait_human', 'mcp__fixture__search'],
+                    'settings': {'mcpServers': {'fixture': {'command': sys.executable, 'args': ['-I', str(fake)],
+                        'timeout': 0.3, 'toolTimeouts': tool_timeouts}}}})
+                server = bridge.Server(policy)
+                self.addCleanup(server.close)
+                return server
+            server = server_with({'wait_human': 5})
+            result = server.dispatch({'method': 'tools/call', 'params': {'name': 'mcp__fixture__wait_human', 'arguments': {}}})
+            self.assertEqual(result['content'][0]['text'], 'SLOW_OK')
+            other = server_with({'wait_human': 5})
+            timed_out = other.dispatch({'method': 'tools/call', 'params': {'name': 'mcp__fixture__search', 'arguments': {}}})
+            self.assertTrue(timed_out['isError'])
+            self.assertIn('JARVIS_READINESS:mcp_timeout', timed_out['content'][0]['text'])
+
+    def test_declared_tool_timeouts_are_validated_and_capped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = self.slow_fixture(Path(tmp))
+            def remote(tool_timeouts):
+                policy = bridge.Policy({'cwd': tmp, 'allowed_tools': ['mcp__fixture__wait_human'],
+                    'settings': {'mcpServers': {'fixture': {'command': sys.executable, 'args': ['-I', str(fake)],
+                        'toolTimeouts': tool_timeouts}}}})
+                client = bridge.Remote(policy.settings['mcpServers']['fixture'], policy)
+                self.addCleanup(client.close)
+                return client
+            self.assertEqual(remote({'wait_human': 10 ** 6}).tool_timeout('wait_human'), bridge.MCP_TOOL_TIMEOUT_MAX)
+            self.assertEqual(remote({'wait_human': 1995}).tool_timeout('wait_human'), 1995)
+            self.assertEqual(remote({}).tool_timeout('wait_human'), 30)
+            for bad in ({'wait_human': 0}, {'wait_human': 'long'}, {'wait_human': True}, ['wait_human']):
+                with self.assertRaises(bridge.Denied):
+                    remote(bad)
+
     def test_missing_declared_remote_tool_fails_readiness(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
@@ -1959,20 +2250,208 @@ def make_deep_tree(parent, depth, leaf='deep.txt'):
 
 
 def remove_tree_iteratively(path):
-    # shutil.rmtree recurses per directory level on Python 3.12.
+    # shutil.rmtree recurses per directory level on Python 3.12, and a joined
+    # 1500-level path exceeds PATH_MAX on BSD hosts (1024). Lift every nested
+    # directory next to the tree and empty it through its own descriptor: no
+    # call sees more than one path component, and two descriptors are enough
+    # whatever the depth.
     import os
     if not os.path.lexists(path):
         return
-    for base, directories, files in os.walk(path, topdown=False):
-        for name in files:
-            os.unlink(os.path.join(base, name))
-        for name in directories:
-            target = os.path.join(base, name)
-            if os.path.islink(target):
-                os.unlink(target)
-            else:
-                os.rmdir(target)
-    os.rmdir(path)
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+    parent, name = os.path.split(os.path.abspath(path))
+    holder = tempfile.mkdtemp(prefix='.remove-', dir=parent)
+    os.rename(os.path.join(parent, name), os.path.join(holder, '0'))
+    hold = os.open(holder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        pending, lifted = ['0'], 0
+        while pending:
+            current = pending.pop()
+            descriptor = os.open(current, os.O_RDONLY | os.O_DIRECTORY, dir_fd=hold)
+            try:
+                with os.scandir(descriptor) as entries:
+                    children = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+                for child, directory in children:
+                    if not directory:
+                        os.unlink(child, dir_fd=descriptor)
+                        continue
+                    lifted += 1
+                    os.rename(child, str(lifted), src_dir_fd=descriptor, dst_dir_fd=hold)
+                    pending.append(str(lifted))
+            finally:
+                os.close(descriptor)
+            os.rmdir(current, dir_fd=hold)
+    finally:
+        os.close(hold)
+    os.rmdir(holder)
+
+
+PROC = Path('/proc')  # replaced in tests to exercise the hosts that have none
+
+
+def process_is_zombie(pid):
+    """A pidfd calls a dead but unreaped process exited, and ps shows that portably.
+
+    An orphan is normally reaped at once, but a host whose init does not reap
+    leaves the zombie behind, where signalling still succeeds.
+    """
+    import shutil
+    if not shutil.which('ps'):
+        return False
+    state = subprocess.run(['ps', '-o', 'state=', '-p', str(pid)],
+                           capture_output=True, text=True, timeout=10).stdout.split()
+    return not state or state[0].startswith('Z')
+
+
+def wait_for_process_exit(pid, timeout):
+    """Wait out timeout for pid to exit: a pidfd where there is one, polling elsewhere."""
+    import os
+    import select
+    import time
+    deadline = time.monotonic() + timeout
+    opener = getattr(os, 'pidfd_open', None)
+    if opener is not None:
+        try:
+            pidfd = opener(pid)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pidfd = None  # pidfds compiled out or refused for this pid
+        if pidfd is not None:
+            try:
+                watcher = select.poll()
+                watcher.register(pidfd, select.POLLIN)
+                return bool(watcher.poll(max(0.0, deadline - time.monotonic()) * 1000))
+            finally:
+                os.close(pidfd)
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
+            return process_is_zombie(pid)
+        time.sleep(0.02)
+
+
+def kill_process(pid):
+    """SIGKILL a process that may already have gone, and may never have been ours."""
+    import os
+    import signal
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def child_process_ids(pid):
+    """The children of pid, or None where the host cannot report them.
+
+    /proc answers on Linux kernels built with CONFIG_PROC_CHILDREN; pgrep
+    answers everywhere else, including hosts without /proc at all.
+    """
+    import shutil
+    try:
+        return [int(value) for value in
+                (PROC / str(pid) / 'task' / str(pid) / 'children').read_text().split()]
+    except OSError:
+        pass
+    if not shutil.which('pgrep'):
+        return None
+    run = subprocess.run(['pgrep', '-P', str(pid)], capture_output=True, text=True, timeout=10)
+    if run.returncode not in (0, 1):
+        return None
+    return [int(value) for value in run.stdout.split()]
+
+
+class HelperPortabilityTests(unittest.TestCase):
+    """#2988: the helpers above must hold where PATH_MAX is 1024 and /proc and pidfds are absent."""
+
+    SPAWN = ("child=subprocess.Popen([sys.executable,'-I','-c',sys.argv[1]],stdin=subprocess.PIPE,"
+             'stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);print(child.pid,flush=True)')
+
+    def test_deep_tree_removal_stays_inside_bsd_path_and_descriptor_limits(self):
+        import os
+        from unittest.mock import patch
+        lengths, live, peak = [], [0], [0]
+        def measured(call):
+            def wrapper(*arguments, **keywords):
+                lengths.extend(len(value) for value in (*arguments, *keywords.values())
+                               if isinstance(value, (str, bytes)))
+                return call(*arguments, **keywords)
+            return wrapper
+        def opened(call):
+            def wrapper(*arguments, **keywords):
+                descriptor = call(*arguments, **keywords)
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+                return descriptor
+            return wrapper
+        def closed(call):
+            def wrapper(descriptor):
+                live[0] -= 1
+                return call(descriptor)
+            return wrapper
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'workspace'
+            root.mkdir()
+            (root / 'shallow.txt').write_text('SYNTHETIC_SHALLOW\n')
+            make_deep_tree(root, 1500)
+            (root / 'd' / 'link').symlink_to(root / 'shallow.txt')
+            patches = [patch.object(os, name, measured(getattr(os, name))) for name in
+                       ('scandir', 'unlink', 'rmdir', 'rename', 'mkdir', 'stat', 'lstat')]
+            patches.append(patch.object(os, 'open', opened(measured(os.open))))
+            patches.append(patch.object(os, 'close', closed(os.close)))
+            for patcher in patches:
+                patcher.start()
+            try:
+                remove_tree_iteratively(str(root / 'd'))
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(os.listdir(root), ['shallow.txt'])
+            self.assertEqual((root / 'shallow.txt').read_text(), 'SYNTHETIC_SHALLOW\n')
+        self.assertLessEqual(max(lengths), 1024, 'a cleanup call exceeded the BSD path limit')
+        self.assertLessEqual(peak[0], 8, 'cleanup held a descriptor per tree level')
+
+    def orphan(self, seconds):
+        """A process this test does not own, so nothing of ours reaps it."""
+        run = subprocess.run([sys.executable, '-I', '-c', 'import subprocess,sys;' + self.SPAWN,
+                              f'import time;time.sleep({seconds})'],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        pid = int(run.stdout)
+        self.addCleanup(kill_process, pid)
+        return pid
+
+    def test_process_exit_is_detected_with_and_without_pidfd_support(self):
+        import os
+        from unittest.mock import patch
+        for supported in (True, False):
+            replacement = getattr(os, 'pidfd_open', None) if supported else None
+            with self.subTest(pidfd=supported), patch.object(os, 'pidfd_open', replacement, create=True):
+                pid = self.orphan(1)
+                self.assertFalse(wait_for_process_exit(pid, 0.1), 'a running process reported as exited')
+                self.assertTrue(wait_for_process_exit(pid, 10), 'exit of a finished process not observed')
+
+    def test_children_are_listed_with_and_without_proc(self):
+        from unittest.mock import patch
+        parent = subprocess.Popen([sys.executable, '-I', '-c',
+                                   'import subprocess,sys;' + self.SPAWN + ';sys.stdin.readline()',
+                                   'import sys;sys.stdin.readline()'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(kill_process, parent.pid)
+        try:
+            child = int(parent.stdout.readline())
+            self.addCleanup(kill_process, child)
+            self.assertEqual(child_process_ids(parent.pid), [child])
+            with patch.dict(globals(), PROC=Path('/no-proc.invalid')):
+                self.assertEqual(child_process_ids(parent.pid), [child])
+        finally:
+            parent.kill()
+            parent.communicate(timeout=10)
 
 
 class BridgeResilienceTests(unittest.TestCase):
@@ -2461,8 +2940,6 @@ class BoundedGrepTests(unittest.TestCase):
                                         killed=True, reaped=True, returncode=-9)])
 
     def test_parent_death_during_a_long_match_ends_the_bridge_and_its_matcher(self):
-        import os
-        import select
         import time
         program = """import json,subprocess,sys
 child=subprocess.Popen([sys.executable,'-I',sys.argv[1],sys.argv[2]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
@@ -2477,44 +2954,23 @@ sys.stdin.readline()
 """
         parent = subprocess.Popen([sys.executable, '-c', program, str(SPEC.origin), str(self.config), self.PATHOLOGICAL],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        pidfd = None
         pid = None
         try:
             pid = int(parent.stdout.readline())
-            pidfd = os.pidfd_open(pid)
             time.sleep(0.2)
-            children = None
-            try:
-                children = [int(value) for value in
-                            Path(f'/proc/{pid}/task/{pid}/children').read_text().split()]
-            except FileNotFoundError:
-                pass  # kernel without CONFIG_PROC_CHILDREN
+            children = child_process_ids(pid)
             parent.communicate('exit\n', timeout=5)
-            watcher = select.poll()
-            watcher.register(pidfd, select.POLLIN)
-            self.assertTrue(watcher.poll(1000), 'bridge kept running a match after its parent died')
+            self.assertTrue(wait_for_process_exit(pid, 1),
+                            'bridge kept running a match after its parent died')
             if children is not None:
                 self.assertTrue(children, 'no matcher process was observed during the search')
             deadline = time.monotonic() + 2
             for child in children or []:
-                while time.monotonic() < deadline:
-                    try:
-                        state = Path(f'/proc/{child}/stat').read_text().rsplit(') ', 1)[1].split()[0]
-                    except (FileNotFoundError, ProcessLookupError):
-                        break
-                    if state == 'Z':
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail('matcher process outlived the bridge')
+                self.assertTrue(wait_for_process_exit(child, max(0.0, deadline - time.monotonic())),
+                                'matcher process outlived the bridge')
         finally:
-            if pidfd is not None:
-                import signal
-                try:
-                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.close(pidfd)
+            if pid is not None:
+                kill_process(pid)
             if parent.poll() is None:
                 parent.kill()
                 parent.communicate(timeout=5)
@@ -2882,6 +3338,260 @@ class BuildRunnerReadinessTests(unittest.TestCase):
         response = self.call_bash(self.policy(build_runner='host'), 'cargo test', timeout=1)
         self.assertTrue(response['isError'])
         self.assertTrue(response['content'][0]['text'].startswith('[runner=host] '), response)
+
+
+class AbandonedCleanupHoldTests(unittest.TestCase):
+    """#2799: a hold left by a bridge that died mid-command must not wedge builds.
+
+    The reasoner watchdog kills the whole provider tree, so the VM supervisor can
+    die before writing its receipt. The session keeps an `inflight` marker for a
+    dead owner, and every later readiness check failed with CleanupUnverified.
+    These scenarios fake the /proc observations so they run on any host.
+    """
+
+    def setUp(self):
+        import os
+        from unittest.mock import patch
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.scratch_root = Path(self.temp.name) / 'scratch'
+        self.scratch_root.mkdir(mode=0o700)
+        self.gone = True
+        self.in_use = False
+        self.own_namespace = True
+        self.live_start = None
+        for name, value in [('process_gone', lambda pid, start: self.gone),
+                            ('session_in_use', lambda path: self.in_use),
+                            ('proc_is_own_namespace', lambda: self.own_namespace),
+                            ('process_start_time', lambda pid: self.live_start)]:
+            patcher = patch.object(bridge, name, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def abandoned_session(self, phase='inflight', receipt=None):
+        import os
+        session = self.scratch_root / 'jarvis-vm-session-abandoned'
+        session.mkdir(mode=0o700)
+        owner = session / 'owner.json'
+        owner.write_text(json.dumps({'pid': 954113, 'start_time': '803869757'})); owner.chmod(0o600)
+        image = session / 'build-cache.img'; image.write_bytes(b''); image.chmod(0o600)
+        build = session / 'tmp' / 'jarvis-vm-build-gtvi3nz4'
+        build.mkdir(parents=True, mode=0o700); (session / 'tmp').chmod(0o700)
+        (build / 'workspace').mkdir()
+        if receipt is not None:
+            (build / 'cleanup-complete').write_bytes(receipt); (build / 'cleanup-complete').chmod(0o600)
+        marker = session / 'cleanup-pending'
+        marker.write_text(json.dumps({'version': 1, 'phase': phase,
+                                      'receipt': 'tmp/jarvis-vm-build-gtvi3nz4/cleanup-complete'}))
+        marker.chmod(0o600)
+        return session
+
+    def scratch(self):
+        scratch = bridge.BuildScratch(str(self.scratch_root))
+        scratch.cache_bytes = 64 * 1024**2
+        scratch.statvfs = BuildScratchTests.fake_statvfs(free_bytes=500 * 1024**3)
+        return scratch
+
+    def test_dead_owner_without_receipt_is_reclaimed_before_readiness(self):
+        for phase in ('inflight', 'unverified'):
+            with self.subTest(phase=phase):
+                session = self.abandoned_session(phase)
+                report = self.scratch().preflight()
+                self.assertTrue(report['ready'])
+                self.assertFalse(session.exists(), 'abandoned hold still blocks every later build')
+
+    def test_admission_reclaims_an_abandoned_hold(self):
+        session = self.abandoned_session()
+        self.scratch().check_cleanup()
+        self.assertFalse(session.exists())
+
+    def test_surviving_vm_process_keeps_the_hold(self):
+        session = self.abandoned_session()
+        self.in_use = True
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().preflight()
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue((session / 'cleanup-pending').exists(), 'a live VM\'s storage was released')
+        self.assertTrue((session / 'tmp/jarvis-vm-build-gtvi3nz4/workspace').is_dir())
+
+    def test_owner_not_proven_gone_keeps_the_hold(self):
+        session = self.abandoned_session('unverified')
+        self.gone = False
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue((session / 'cleanup-pending').exists())
+
+    def test_live_inflight_owner_is_still_busy(self):
+        session = self.abandoned_session()
+        self.gone = False
+        self.live_start = '803869757'
+        with self.assertRaises(bridge.Readiness) as raised:
+            self.scratch().preflight()
+        self.assertEqual(raised.exception.category, 'build_storage_busy')
+        self.assertTrue((session / 'cleanup-pending').exists())
+
+    def test_foreign_proc_namespace_never_reclaims(self):
+        session = self.abandoned_session()
+        self.own_namespace = False
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue(session.exists())
+
+    def test_unreadable_owner_record_keeps_the_hold(self):
+        session = self.abandoned_session()
+        (session / 'owner.json').write_text('{"pid": "954113"}')
+        with self.assertRaises(bridge.CleanupUnverified):
+            self.scratch().check_cleanup()
+        self.assertTrue(session.exists())
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'reads /proc')
+class AbandonedCleanupProcTests(unittest.TestCase):
+    """#2799: the /proc observations behind reclamation, against real processes."""
+
+    def test_reaped_process_is_gone_and_reused_identity_is_gone(self):
+        import os
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        start = bridge.process_start_time(child.pid)
+        self.assertFalse(bridge.process_gone(child.pid, start))
+        self.assertTrue(bridge.process_gone(child.pid, str(int(start) + 1)), 'a reused pid is a different process')
+        child.kill(); child.wait()
+        self.assertTrue(bridge.process_gone(child.pid, start))
+        self.assertTrue(bridge.proc_is_own_namespace())
+
+    def test_process_with_cwd_args_or_fd_in_session_is_in_use(self):
+        import os
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            image = session / 'build-cache.img'; image.write_bytes(b'')
+            self.assertFalse(bridge.session_in_use(session))
+            for kwargs in [{'args': [sys.executable, '-c', 'import time; time.sleep(30)'], 'cwd': session},
+                           {'args': [sys.executable, '-c', 'import time,sys; time.sleep(30)', f'file={image}']},
+                           {'args': [sys.executable, '-c', f'import time; f=open({str(image)!r}); time.sleep(30)']}]:
+                with self.subTest(kwargs=kwargs):
+                    child = subprocess.Popen(**kwargs)
+                    try:
+                        deadline = __import__('time').monotonic() + 5
+                        while not bridge.session_in_use(session):
+                            self.assertLess(__import__('time').monotonic(), deadline, 'process holding the session not seen')
+                            __import__('time').sleep(0.02)
+                    finally:
+                        child.kill(); child.wait()
+            sibling = Path(temporary) / 'jarvis-vm-session-xy'; sibling.mkdir()
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], cwd=sibling)
+            try:
+                __import__('time').sleep(0.2)
+                self.assertFalse(bridge.session_in_use(session), 'a sibling session prefix is not this session')
+            finally:
+                child.kill(); child.wait()
+
+    def test_only_an_argument_at_or_beneath_the_session_holds_it(self):
+        """#2803: a qemu option naming a lookalike path elsewhere is not this session."""
+        import time
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir()
+            lookalike = Path(temporary) / 'mirror' / str(session).lstrip('/')
+            lookalike.mkdir(parents=True)
+            for holder, expected in [(lookalike, False), (session, True)]:
+                option = f'if=none,format=raw,file={holder}/build-cache.img'
+                with self.subTest(holder=str(holder)):
+                    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', option])
+                    try:
+                        deadline = time.monotonic() + 5
+                        while option not in Path(f'/proc/{child.pid}/cmdline').read_bytes().decode():
+                            self.assertLess(time.monotonic(), deadline, 'the child never reached its arguments')
+                            time.sleep(0.02)
+                        self.assertEqual(bridge.session_in_use(session), expected, option)
+                    finally:
+                        child.kill(); child.wait()
+
+    def test_a_process_whose_entry_denies_inspection_holds_no_session(self):
+        """#2803: /proc denies the descriptors of a process this bridge never started."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temporary:
+            session = Path(temporary) / 'jarvis-vm-session-x'; session.mkdir(mode=0o700)
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            listdir = bridge.os.listdir
+            def denied(path):
+                if path == '/proc':
+                    return [str(child.pid)]
+                if path.endswith('/fd'):
+                    raise PermissionError(13, 'Permission denied')
+                return listdir(path)
+            try:
+                with patch.object(bridge.os, 'listdir', side_effect=denied):
+                    self.assertFalse(bridge.session_in_use(session),
+                                     'an unrelated process no one can inspect wedged every later build')
+            finally:
+                child.kill(); child.wait()
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'build VM is Linux-only; refused off Linux (#2753)')
+class BuildCacheDirectoryTests(unittest.TestCase):
+    """gVisor (spec D10): a per-session cache directory with the same budgets as the image."""
+
+    def setUp(self):
+        import os
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name)) / 'scratch'; self.root.mkdir(mode=0o700)
+
+    def session(self):
+        import os
+        from unittest.mock import patch
+        scratch = bridge.BuildScratch(str(self.root))
+        scratch.directory_mode = True
+        scratch.cache_bytes = 1024**2
+        scratch.statvfs = lambda target: os.statvfs_result((4096, 4096, 0, 0, 500 * 1024**3 // 4096, 0, 0, 0, 0, 255))
+        with patch.object(bridge.subprocess, 'run', side_effect=AssertionError('mke2fs ran for a directory cache')):
+            scratch.open()
+        self.addCleanup(scratch.close)
+        self.assertTrue(scratch.cache.is_dir() and not (scratch.session / scratch.IMAGE_NAME).exists())
+        return scratch
+
+    def assertOverBudget(self, scratch):
+        with self.assertRaises(bridge.Readiness) as raised:
+            scratch.check_cache_budget()
+        self.assertEqual(raised.exception.category, 'build_cache_full')
+
+    def test_walk_bounds_count_as_over_budget(self):
+        import os
+        scratch = self.session()
+        outside = self.root.parent / 'outside.bin'; outside.write_bytes(b'x' * (4 * 1024**2))
+        (scratch.cache / 'link').symlink_to(outside)
+        (scratch.cache / 'target').mkdir(); (scratch.cache / 'target/small').write_bytes(b'x' * 4096)
+        scratch.check_cache_budget()  # a symlink to a big file is not followed
+        scratch.WALK_ENTRIES = 2
+        self.assertOverBudget(scratch)  # the entry bound alone
+        scratch.WALK_ENTRIES = bridge.BuildScratch.WALK_ENTRIES
+        scratch.WALK_SECONDS = -1
+        self.assertOverBudget(scratch)  # the time bound alone
+        scratch.WALK_SECONDS = bridge.BuildScratch.WALK_SECONDS
+        (scratch.cache / 'target/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertOverBudget(scratch)  # real bytes over the cap
+
+    def test_over_budget_resets_only_own_session(self):
+        import os, stat as stat_module
+        mine, other = self.session(), self.session()
+        (other.cache / 'kept').write_bytes(b'x' * 4096); (other.cache / 'kept').chmod(0o640)
+        (mine.cache / 'small').write_bytes(b'x' * 4096); (mine.cache / 'small').chmod(0o640)
+        self.assertFalse(mine.reset_cache_if_over_budget())
+        self.assertEqual(stat_module.S_IMODE((mine.cache / 'small').stat().st_mode), 0o640, 'the cache was chmodded')
+        (mine.cache / 'deep').mkdir(); (mine.cache / 'deep/big').write_bytes(os.urandom(2 * 1024**2))
+        self.assertTrue(mine.reset_cache_if_over_budget())
+        self.assertEqual(list(mine.cache.iterdir()), [])
+        self.assertEqual(stat_module.S_IMODE(mine.cache.stat().st_mode), 0o700)
+        self.assertEqual((other.cache / 'kept').read_bytes(), b'x' * 4096)
+        self.assertEqual(stat_module.S_IMODE((other.cache / 'kept').stat().st_mode), 0o640)
+        # Admission counts each directory cache's last walked usage, like an image's allocated blocks.
+        third = bridge.BuildScratch(str(self.root)); third.directory_mode = True
+        third.cache_bytes, third.budget_bytes, third.statvfs = mine.cache_bytes, mine.cache_bytes + 2048, mine.statvfs
+        other.check_cache_budget()
+        self.assertGreaterEqual(int((other.session / other.USAGE_NAME).read_text()), 4096)
+        with self.assertRaises(bridge.Readiness) as raised:
+            third.open()
+        self.assertEqual(raised.exception.category, 'build_scratch_space')
 
 
 class BuildScratchTests(unittest.TestCase):
@@ -3497,9 +4207,9 @@ class BuildScratchTests(unittest.TestCase):
             'name': 'Bash', 'arguments': {'command': 'cargo build'}}})
         self.assertNotIn('[runner=', response['content'][0]['text'])
 
-    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_VM_CONFIG')
+    @unittest.skipUnless(__import__('os').environ.get('JARVIS_TEST_SANDBOX_CONFIG')
                          and __import__('os').environ.get('JARVIS_TEST_BUILD_SCRATCH'),
-                         'requires a provisioned private KVM runtime and a scratch root')
+                         'requires a provisioned private sandbox runtime and a scratch root')
     def test_real_vm_second_cargo_build_in_a_session_is_incremental(self):
         import os, time
         # A cached registry dependency makes a cold build visibly longer.
@@ -3511,7 +4221,7 @@ class BuildScratchTests(unittest.TestCase):
                                               '#[test] fn adds() { assert_eq!(add(&Pair { a: 2, b: 2 }), 4); }\n')
         policy = bridge.Policy({'cwd': str(self.root), 'read_roots': [str(self.root)],
             'write_roots': [str(self.root)], 'allowed_tools': ['Read', 'Write', 'Bash(cargo *)'],
-            'build_vm_config': os.environ['JARVIS_TEST_VM_CONFIG'],
+            'build_vm_config': os.environ['JARVIS_TEST_SANDBOX_CONFIG'],
             'build_scratch_dir': os.environ['JARVIS_TEST_BUILD_SCRATCH'], 'build_timeout_secs': 600})
         self.addCleanup(policy.close)
         timings, outcomes = [], []
@@ -3791,7 +4501,16 @@ class ReadAllowanceTests(unittest.TestCase):
 
     def test_daemon_umask_attachment_is_readable(self):
         # umask 0002: the daemon's own attachments are 0664 in its primary group.
+        import os
+        # A BSD host gives a new file the group of its parent directory, not the
+        # daemon's primary group: reproduce that where a second group exists, and
+        # state the group the policy accepts rather than inheriting one.
+        foreign = next((group for group in os.getgroups() if group != os.getgid()), None)
+        if foreign is not None:
+            os.chown(self.attachment, -1, foreign)
+        os.chown(self.attachment, -1, os.getgid())
         self.attachment.chmod(0o664)
+        self.assertEqual(os.stat(self.attachment).st_gid, os.getgid())
         self.assertEqual(bridge.Server(self.policy).call('Read', {'file_path': str(self.attachment)}),
                          'SYNTHETIC_ATTACHMENT')
 
@@ -3860,6 +4579,35 @@ class ReadAllowanceTests(unittest.TestCase):
     def test_handoff_state_cannot_match_a_read_allowance(self):
         with self.assertRaisesRegex(bridge.Denied, 'outside model tool scopes'):
             self.make_policy(handoff_path=str(self.inbox / 'aa-txt-99-0.md'))
+
+
+class InspectBuildReadinessTests(unittest.TestCase):
+    """#2532: a policy the bridge refuses must name why, not only `mcp_start`."""
+
+    def inspect(self, policy):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'policy.json'
+            path.write_text(json.dumps(policy(Path(temp))))
+            result = subprocess.run([sys.executable, '-I', str(Path(__file__).parents[1] / 'codex-tool-bridge.py'),
+                                     '--inspect-build-readiness', str(path)],
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_refused_write_grant_reports_the_denial(self):
+        def policy(temp):
+            work = temp / 'work'
+            work.mkdir()
+            (work / 'AGENTS.md').write_text('x')
+            return {'cwd': str(work), 'write_roots': [], 'write_files': [str(work / 'AGENTS.md')],
+                    'autoship_in_place_writes': True, 'allowed_tools': ['Bash(cargo *)']}
+        report = self.inspect(policy)
+        self.assertEqual(report, {'ready': False, 'category': 'mcp_start',
+                                  'detail': 'Denied: credential and control files cannot be admitted'})
+
+    def test_unexpected_error_reports_only_its_type(self):
+        report = self.inspect(lambda temp: {'cwd': str(temp / 'PRIVATE-missing-cwd')})
+        self.assertEqual(report, {'ready': False, 'category': 'mcp_start', 'detail': 'FileNotFoundError'})
 
 
 if __name__ == '__main__':
