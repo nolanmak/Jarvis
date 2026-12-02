@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use augmentagent_store::Email;
-use augmentagent_wiki::with_page_lock;
+use augmentagent_wiki::{with_page_lock, IdentityIndex, WikiLayout};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
@@ -124,6 +124,29 @@ pub fn ingest_user_message(
         trigger = trigger.label(),
         platform = sanitize_untrusted(&email.platform),
     )
+}
+
+/// #3183 — resolve before create for LLM ingest. When the sender's identity
+/// (normalized: any phone format, a WhatsApp number JID, address case) is
+/// already on a person page, tell the ingest model which page it is, so it
+/// updates that page instead of starting `people/<another-slug>.md`.
+/// `None` when the sender is unknown; the schema's own rules then apply.
+pub fn known_person_note(index: &IdentityIndex, platform: &str, from: &str) -> Option<String> {
+    let from = from.trim();
+    let handle = match (from.rfind('<'), from.strip_suffix('>')) {
+        (Some(open), Some(inner)) => &inner[open + 1..],
+        _ => from,
+    };
+    let kind = match platform {
+        "whatsapp" | "imessage" | "telegram" | "twitter" | "instagram" | "discord" | "slack"
+        | "linkedin" => platform,
+        _ => "email",
+    };
+    let page = index.resolve_person(&[(kind.to_string(), handle.to_string())], None)?;
+    Some(format!(
+        "\n<known_person>\nThe sender already has a person page: people/{}.md. Put new facts about the sender there and add any new identity to its `identities:`; do not create another person page for them.\n</known_person>\n",
+        page.slug
+    ))
 }
 
 /// Process-wide messageId → `emails.firstSeenAt` (epoch ms) resolver used
@@ -490,13 +513,23 @@ pub fn spawn_ingest_on<R>(
         if matches!(trigger, IngestTrigger::GmailBulk) {
             opts.env.push(("AUGMENTAGENT_INGEST_BULK_MAIL".into(), "1".into()));
         }
-        let user_msg = ingest_user_message(
+        let mut user_msg = ingest_user_message(
             &email,
             decision,
             reason.as_deref(),
             draft.as_deref(),
             &trigger,
         );
+        let (root, platform, from) =
+            (wiki_root.clone(), email.platform.clone(), email.from.clone());
+        let note = tokio::task::spawn_blocking(move || {
+            let index = IdentityIndex::build(&WikiLayout::new(root)).ok()?;
+            known_person_note(&index, &platform, &from)
+        })
+        .await
+        .ok()
+        .flatten();
+        user_msg.push_str(note.as_deref().unwrap_or(""));
         let started = SystemTime::now();
         match reasoner.call(&opts, &user_msg).await {
             Ok(reply) => {
@@ -532,6 +565,30 @@ pub fn spawn_ingest_on<R>(
 mod tests {
     use super::*;
     use crate::reasoner::ReasonerOpts;
+
+    #[test]
+    fn known_person_note_names_the_page_for_any_sender_format() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(root.path().join("people")).unwrap();
+        std::fs::write(
+            root.path().join("people/pat-doe.md"),
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n  email: [pat@example.com]\n---\n# Pat Doe\n",
+        )
+        .unwrap();
+        let index = IdentityIndex::build(&WikiLayout::new(root.path().to_path_buf())).unwrap();
+        for (platform, from) in [
+            ("whatsapp", "Pat <+14155550123>"),
+            ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
+            ("imessage", "+14155550123"),
+            ("gmail", "Pat Doe <Pat@Example.com>"),
+        ] {
+            let note = known_person_note(&index, platform, from).unwrap_or_default();
+            assert!(note.contains("people/pat-doe.md"), "{platform} {from}: {note:?}");
+        }
+        assert_eq!(known_person_note(&index, "whatsapp", "123456789012345@lid"), None);
+        assert_eq!(known_person_note(&index, "gmail", "Stranger <s@example.org>"), None);
+        assert_eq!(known_person_note(&index, "imessage", "me"), None);
+    }
 
     #[test]
     fn ingest_reports_pages_written_during_the_pass() {

@@ -15,7 +15,10 @@ use serde::Serialize;
 use tracing::warn;
 
 use augmentagent_store::{PhoneIdentity, Store};
-use augmentagent_wiki::{merge_person_page, slug_from_email, PersonPatch, WikiLayout};
+use augmentagent_wiki::{
+    get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
+    WikiLayout,
+};
 
 use crate::phone;
 use crate::vcard::VCard;
@@ -183,6 +186,7 @@ impl<'a> ContactsSyncer<'a> {
             ..Default::default()
         };
 
+        let mut index = IdentityIndex::build(self.layout)?;
         for card in &pull.cards {
             report.contacts_seen += 1;
             let e164: Vec<String> = card
@@ -195,13 +199,13 @@ impl<'a> ContactsSyncer<'a> {
             let e164: Vec<String> =
                 e164.into_iter().filter(|p| seen.insert(p.clone())).collect();
 
-            let slug = contact_slug(card);
-            let path = self
-                .layout
-                .people_dir()
-                .join(format!("{slug}.md"));
-            let existing = std::fs::read_to_string(&path).ok();
+            // Resolve before create (#3183): a card whose phone or email is
+            // already on a page fills that page instead of forking one.
             let patch = contact_patch(card, &e164, &self.today);
+            let target =
+                get_or_create_person(self.layout, &mut index, &patch, &contact_slug(card));
+            let (slug, path) = (target.slug, target.path);
+            let existing = std::fs::read_to_string(&path).ok();
             let merged = merge_person_page(existing.as_deref(), &patch);
 
             let action = if !merged.changed {
@@ -384,6 +388,46 @@ mod tests {
         assert_eq!(r2.created, 0);
         assert_eq!(r2.noop, 1);
         assert_eq!(std::fs::read_to_string(&page).unwrap(), body);
+    }
+
+    /// #3183: a card whose number is already on a page, written in another
+    /// format, fills that page; two cards for one number make one page.
+    #[tokio::test]
+    async fn known_identity_fills_the_existing_page_instead_of_a_duplicate() {
+        let (_d, l, s) = env();
+        let existing = l.people_dir().join("14155552671.md");
+        std::fs::write(
+            &existing,
+            "---\nkind: person\nidentities:\n  phone: ['14155552671']\n---\n\n# 14155552671\n",
+        )
+        .unwrap();
+        let src = FakeSource {
+            cards: vec![
+                card("Jane Doe", "(415) 555-2671", "jane@x.example.com"),
+                card("Jane D", "+1 415 555 2671", ""),
+            ],
+            token: None,
+        };
+        let syncer = ContactsSyncer {
+            source: &src,
+            layout: &l,
+            store: &s,
+            today: "2026-05-18".into(),
+            apply: true,
+        };
+        let r = syncer.run("acc1").await.unwrap();
+        assert_eq!(r.created, 0, "{:?}", r.diffs);
+        assert!(r.diffs.iter().all(|d| d.slug == "14155552671"), "{:?}", r.diffs);
+        let pages: Vec<_> = std::fs::read_dir(l.people_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".md") && n != "index.md")
+            .collect();
+        assert_eq!(pages, vec!["14155552671.md".to_string()]);
+        let body = std::fs::read_to_string(&existing).unwrap();
+        assert!(body.contains("jane@x.example.com"), "{body}");
+        let pid = s.lookup_person_by_phone("+14155552671").unwrap().unwrap();
+        assert_eq!(pid.person_slug, "14155552671");
     }
 
     #[test]
