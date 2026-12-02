@@ -25,3 +25,9 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #4b5563;
 }
+
+/* Approval card states: a request in flight, and a card just revised. */
+.j-card.is-busy { opacity: .7; }
+.j-card.is-busy button { cursor: progress; }
+.j-card.is-fresh { outline: 2px solid var(--j-accent, #4f7cff); outline-offset: 2px; }
+.j-card-fresh { margin: 0 0 .25rem; font-size: .8rem; font-weight: 600; color: var(--j-accent, #4f7cff); }

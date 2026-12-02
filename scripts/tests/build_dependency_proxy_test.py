@@ -178,5 +178,53 @@ class DependencyProxyTests(unittest.TestCase):
                              for key in seen[0].headers))
 
 
+class SandboxOwnerTests(unittest.TestCase):
+    """gVisor (spec B11): sandbox root's requests land as the B2 sandbox uid, mode 0644."""
+
+    def stat(self, uid, mode, links=1, kind=0o100000):
+        from types import SimpleNamespace
+        return SimpleNamespace(st_mode=kind | mode, st_uid=uid, st_nlink=links)
+
+    def test_sandbox_uid_owner_accepted_foreign_and_writable_refused(self):
+        import os
+        owners = frozenset((os.getuid(), 99994))
+        self.assertTrue(proxy.request_trusted(self.stat(99994, 0o644), owners))
+        self.assertTrue(proxy.request_trusted(self.stat(os.getuid(), 0o600), owners))
+        for name, info in [('foreign uid', self.stat(4242, 0o644)), ('root', self.stat(0, 0o644)),
+                           ('group writable', self.stat(99994, 0o664)), ('other writable', self.stat(99994, 0o646)),
+                           ('hard link', self.stat(99994, 0o644, links=2)),
+                           ('symlink', self.stat(99994, 0o777, kind=0o120000)), ('directory', self.stat(99994, 0o755, kind=0o040000))]:
+            with self.subTest(name):
+                self.assertFalse(proxy.request_trusted(info, owners))
+
+    def test_kvm_rule_unchanged_without_owners(self):
+        import os
+        self.assertTrue(proxy.request_trusted(self.stat(os.getuid(), 0o600), None))
+        self.assertTrue(proxy.request_trusted(self.stat(os.getuid(), 0o600, links=2), None))
+        for info in (self.stat(os.getuid(), 0o644), self.stat(99994, 0o600)):
+            self.assertFalse(proxy.request_trusted(info, None))
+
+    def test_broker_reads_a_0644_request_and_passes_owners_to_the_fetch_child(self):
+        import json
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            control = Path(tmp)
+            request = control / ('c' * 32 + '.request')
+            request.write_text(json.dumps({'route': '/npm/synthetic-fixture'})); request.chmod(0o644)
+            seen = []
+            def run(argv, **kwargs):
+                seen.append(argv)
+                raise proxy.subprocess.TimeoutExpired('synthetic', 1)
+            with patch('subprocess.run', side_effect=run):
+                proxy.Broker(control).poll(1)
+            self.assertEqual(seen, [], 'the KVM broker accepted a 0644 request')
+            request.write_text(json.dumps({'route': '/npm/synthetic-fixture'})); request.chmod(0o644)
+            with patch('subprocess.run', side_effect=run):
+                proxy.Broker(control, owners={os.getuid(), 99994}).poll(1)
+            self.assertEqual(seen[0][-1], ','.join(str(uid) for uid in sorted({os.getuid(), 99994})))
+            self.assertEqual(seen[0][3:6], ['--fetch', str(request), str(control / ('c' * 32 + '.body'))])
+
+
 if __name__ == '__main__':
     unittest.main()

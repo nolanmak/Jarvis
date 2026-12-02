@@ -9,6 +9,9 @@
 //! prefix differ. [`ATTACHMENT_TMP_ROOT`] is the shared per-ask-session scratch dir for both
 //! channels on purpose — it is the one `/tmp` root the scope guard admits for `Read`, so a second
 //! root would need a second carve-out in the guard and in the Codex bridge for no benefit.
+//!
+//! #2914 — the one write: [`AttachmentSource::put`] archives an owner upload under
+//! [`OWNER_UPLOAD_PREFIX`], behind the same pre-network allowlist as reads, SSE-S3 at rest.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -37,6 +40,13 @@ pub const DEFAULT_PREFIX: &str = "conversations/";
 pub const NOTES_ENV_PREFIX: &str = "AUGMENTAGENT_APPLE_NOTES_S3";
 pub const NOTES_DEFAULT_PREFIX: &str = "notes/";
 const IMESSAGE_ENV_PREFIX: &str = "AUGMENTAGENT_IMESSAGE_S3";
+/// #2914 — owner uploads (Discord images) are archived under this fixed prefix.
+pub const OWNER_UPLOAD_PREFIX: &str = "owner-uploads/";
+const OWNER_IMAGE_ENV_PREFIX: &str = "AUGMENTAGENT_OWNER_IMAGE_S3";
+/// WhatsApp media (WhatsAppSync #5): its own env prefix, falling back to the
+/// iMessage bucket, always confined to the `whatsapp/conversations/` prefix.
+pub const WHATSAPP_ENV_PREFIX: &str = "AUGMENTAGENT_WHATSAPP_S3";
+pub const WHATSAPP_DEFAULT_PREFIX: &str = "whatsapp/conversations/";
 
 #[derive(Debug, Error)]
 pub enum S3FetchError {
@@ -179,9 +189,40 @@ impl AttachmentSource {
         Self::from_env_prefixed(IMESSAGE_ENV_PREFIX, DEFAULT_PREFIX)
     }
 
+    /// WhatsApp media uploaded by WhatsAppSync. Uses `AUGMENTAGENT_WHATSAPP_S3_*`
+    /// when set; otherwise the iMessage bucket (WhatsAppSync shares it), with
+    /// the key prefix still `whatsapp/conversations/` so an iMessage key can
+    /// never be fetched through it.
+    pub fn from_whatsapp_env() -> Result<Self, S3FetchError> {
+        match Self::from_env_prefixed(WHATSAPP_ENV_PREFIX, WHATSAPP_DEFAULT_PREFIX) {
+            Err(S3FetchError::NotConfigured(_)) => {
+                let mut src = Self::from_env_prefixed(IMESSAGE_ENV_PREFIX, WHATSAPP_DEFAULT_PREFIX)
+                    .map_err(|_| S3FetchError::NotConfigured(WHATSAPP_ENV_PREFIX.into()))?;
+                src.prefix = WHATSAPP_DEFAULT_PREFIX.into();
+                Ok(src)
+            }
+            other => other,
+        }
+    }
+
     /// The Apple Notes bundle's attachments (#1061) — same machinery, own bucket.
     pub fn from_notes_env() -> Result<Self, S3FetchError> {
         Self::from_env_prefixed(NOTES_ENV_PREFIX, NOTES_DEFAULT_PREFIX)
+    }
+
+    /// #2914 — the owner-upload archive: `AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET` (and its
+    /// `_ENDPOINT`), else the iMessage bucket (and its endpoint). The key prefix is always
+    /// [`OWNER_UPLOAD_PREFIX`]; a configured `_PREFIX` never widens the write allowlist.
+    pub fn from_owner_upload_env() -> Result<Self, S3FetchError> {
+        let mut src = Self::from_env_prefixed(OWNER_IMAGE_ENV_PREFIX, OWNER_UPLOAD_PREFIX)
+            .or_else(|_| Self::from_env_prefixed(IMESSAGE_ENV_PREFIX, OWNER_UPLOAD_PREFIX))
+            .map_err(|_| S3FetchError::NotConfigured(OWNER_IMAGE_ENV_PREFIX.into()))?;
+        src.prefix = OWNER_UPLOAD_PREFIX.into();
+        Ok(src)
+    }
+
+    pub fn bucket(&self) -> &str {
+        &self.bucket
     }
 
     /// The allowlist, pre-network: configured bucket + prefix, no `..` segment, non-empty basename.
@@ -217,6 +258,19 @@ impl AttachmentSource {
         credentials: &SharedCredentialsProvider,
         url: &str,
     ) -> Result<reqwest::Request, S3FetchError> {
+        self.signed_request(credentials, "GET", url, &[], None).await
+    }
+
+    /// SigV4-sign `method url`: `headers` are sent and signed; a `body` is signed by its
+    /// SHA-256, none goes as `UNSIGNED-PAYLOAD`.
+    async fn signed_request(
+        &self,
+        credentials: &SharedCredentialsProvider,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<reqwest::Request, S3FetchError> {
         let sign_err = |e: &dyn std::fmt::Display| S3FetchError::Sign(e.to_string());
         let creds = credentials.provide_credentials().await.map_err(|e| sign_err(&e))?;
         let identity = creds.into();
@@ -236,25 +290,64 @@ impl AttachmentSource {
             .into();
         let uri: http::Uri = url.parse().map_err(|e| sign_err(&e))?;
         let host = uri.authority().ok_or_else(|| S3FetchError::Sign("URL has no host".into()))?;
-        let headers = [("host", host.as_str())].into_iter();
-        let signable = SignableRequest::new("GET", url, headers, SignableBody::UnsignedPayload)
-            .map_err(|e| sign_err(&e))?;
+        let signed_headers = std::iter::once(("host", host.as_str())).chain(headers.iter().copied());
+        let payload = body.as_deref().map_or(SignableBody::UnsignedPayload, SignableBody::Bytes);
+        let signable = SignableRequest::new(method, url, signed_headers, payload).map_err(|e| sign_err(&e))?;
         let (instructions, _) = sign(signable, &params).map_err(|e| sign_err(&e))?.into_parts();
-        let mut request = http::Request::get(url).body(String::new()).map_err(|e| sign_err(&e))?;
+        let mut builder = http::Request::builder().method(method).uri(url);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut request = builder.body(body.unwrap_or_default()).map_err(|e| sign_err(&e))?;
         instructions.apply_to_request_http1x(&mut request);
         Ok(reqwest::Request::try_from(request)?)
+    }
+
+    /// Production upload: default SDK credential chain, loaded only after the allowlist passes.
+    pub async fn put(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<String, S3FetchError> {
+        self.resolve_key(&self.uri_for(key))?;
+        let creds = self.sdk_credentials().await?;
+        self.put_with(&creds, key, body, content_type).await
+    }
+
+    /// Upload `body` to `key` (SSE-S3, `content_type`). Returns the object's `s3://` URI.
+    pub async fn put_with(
+        &self,
+        credentials: &SharedCredentialsProvider,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<String, S3FetchError> {
+        let uri = self.uri_for(key);
+        let key = self.resolve_key(&uri)?;
+        let headers = [("content-type", content_type), ("x-amz-server-side-encryption", "AES256")];
+        let request = self.signed_request(credentials, "PUT", &self.object_url(&key), &headers, Some(body)).await?;
+        let resp = self.http.execute(request).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default().chars().take(300).collect();
+            return Err(S3FetchError::Status { status: status.as_u16(), body });
+        }
+        Ok(uri)
+    }
+
+    fn uri_for(&self, key: &str) -> String {
+        format!("s3://{}/{key}", self.bucket)
+    }
+
+    async fn sdk_credentials(&self) -> Result<SharedCredentialsProvider, S3FetchError> {
+        let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_config::Region::new(self.region.clone()))
+            .load()
+            .await;
+        sdk.credentials_provider()
+            .ok_or_else(|| S3FetchError::Sign("no AWS credentials provider".into()))
     }
 
     /// Production fetch: default SDK credential chain, loaded only after the allowlist passes.
     pub async fn fetch(&self, uri: &str, dest: &Path) -> Result<u64, S3FetchError> {
         self.resolve_key(uri)?;
-        let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .region(aws_config::Region::new(self.region.clone()))
-            .load()
-            .await;
-        let creds = sdk
-            .credentials_provider()
-            .ok_or_else(|| S3FetchError::Sign("no AWS credentials provider".into()))?;
+        let creds = self.sdk_credentials().await?;
         self.fetch_with(&creds, uri, dest).await
     }
 
@@ -370,6 +463,36 @@ mod tests {
         assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    /// WhatsAppSync #5 — WhatsApp media rides the iMessage bucket unless its own is set,
+    /// but only under `whatsapp/conversations/`; iMessage keys stay out of reach.
+    #[test]
+    fn whatsapp_source_falls_back_to_the_imessage_bucket_under_its_own_prefix() {
+        let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for k in ["AUGMENTAGENT_WHATSAPP_S3_BUCKET", "AUGMENTAGENT_WHATSAPP_S3_PREFIX",
+                  "AUGMENTAGENT_IMESSAGE_S3_BUCKET", "AUGMENTAGENT_IMESSAGE_S3_PREFIX"] {
+            std::env::remove_var(k);
+        }
+        let err = AttachmentSource::from_whatsapp_env().unwrap_err();
+        assert!(matches!(&err, S3FetchError::NotConfigured(p) if p == WHATSAPP_ENV_PREFIX), "{err}");
+
+        std::env::set_var("AUGMENTAGENT_IMESSAGE_S3_BUCKET", "shared");
+        let source = AttachmentSource::from_whatsapp_env().expect("falls back");
+        assert_eq!(source.prefix, WHATSAPP_DEFAULT_PREFIX);
+        let good = "s3://shared/whatsapp/conversations/Jane/attachments/5-IMG_1.jpg";
+        assert_eq!(source.resolve_key(good).unwrap(), "whatsapp/conversations/Jane/attachments/5-IMG_1.jpg");
+        assert!(source.resolve_key("s3://shared/conversations/Jane/attachments/5-IMG_1.jpg").is_err());
+        let imessage = AttachmentSource::from_env().unwrap();
+        assert!(imessage.resolve_key(good).is_err(), "the iMessage source must not reach WhatsApp keys");
+
+        std::env::set_var("AUGMENTAGENT_WHATSAPP_S3_BUCKET", "wa-only");
+        let own = AttachmentSource::from_whatsapp_env().unwrap();
+        assert!(own.resolve_key("s3://wa-only/whatsapp/conversations/J/attachments/1-a.jpg").is_ok());
+        assert!(own.resolve_key(good).is_err(), "its own bucket wins once set");
+        for k in ["AUGMENTAGENT_WHATSAPP_S3_BUCKET", "AUGMENTAGENT_IMESSAGE_S3_BUCKET"] {
+            std::env::remove_var(k);
+        }
+    }
+
     /// #1061 — the Apple Notes channel reads its own env prefix and defaults to `notes/`;
     /// the iMessage prefix is outside its allowlist, and no bucket means no network at all.
     #[tokio::test]
@@ -423,6 +546,92 @@ mod tests {
         let err = source.fetch_with(&creds(), uri, &dest).await.unwrap_err();
         assert!(matches!(err, S3FetchError::TooLarge), "{err}");
         assert!(!dest.exists(), "partial file must be deleted");
+    }
+
+    fn owner_source(endpoint: &str) -> AttachmentSource {
+        let mut src = AttachmentSource::new("owner-bucket", Some(OWNER_UPLOAD_PREFIX), "us-east-1");
+        src.endpoint = Some(endpoint.into());
+        src
+    }
+
+    /// #2914 — the owner-image archive PUT: SigV4-signed (content type and SSE header among
+    /// the signed headers), AES256 at rest, the given content type, the exact key.
+    #[tokio::test]
+    async fn signed_put_uploads_with_sse_and_content_type_at_exact_key() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("PUT", "/owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg")
+            .match_header(
+                "authorization",
+                mockito::Matcher::Regex(
+                    "^AWS4-HMAC-SHA256 .*/s3/aws4_request, SignedHeaders=[^,]*content-type[^,]*x-amz-server-side-encryption".into(),
+                ),
+            )
+            .match_header("x-amz-date", mockito::Matcher::Any)
+            .match_header("x-amz-server-side-encryption", "AES256")
+            .match_header("content-type", "image/jpeg")
+            .match_body("jpegbytes")
+            .with_status(200)
+            .create_async()
+            .await;
+        let key = "owner-uploads/discord/2026-11-29/42-0.jpg";
+        let uri = owner_source(&server.url())
+            .put_with(&creds(), key, b"jpegbytes".to_vec(), "image/jpeg")
+            .await
+            .unwrap();
+        mock.assert_async().await;
+        assert_eq!(uri, "s3://owner-bucket/owner-uploads/discord/2026-11-29/42-0.jpg");
+    }
+
+    /// #2914 — the write allowlist is the read allowlist: anything outside the prefix is
+    /// refused before a request (or a credential lookup) happens.
+    #[tokio::test]
+    async fn put_outside_the_prefix_is_refused_before_any_request() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("PUT", mockito::Matcher::Any).expect(0).create_async().await;
+        for key in [
+            "conversations/Alice B/attachments/9-IMG_001.jpeg",
+            "owner-uploads/../conversations/x.jpg",
+            "owner-uploads/discord/",
+            "",
+        ] {
+            let err = owner_source(&server.url())
+                .put_with(&creds(), key, b"x".to_vec(), "image/jpeg")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, S3FetchError::Refused(_)), "{key}: {err}");
+        }
+        mock.assert_async().await;
+    }
+
+    /// #2914 — `AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET`, else the iMessage bucket; the prefix is
+    /// always `owner-uploads/` (never the iMessage `_PREFIX`); nothing set is NotConfigured.
+    #[test]
+    fn owner_upload_source_falls_back_to_the_imessage_bucket_with_a_fixed_prefix() {
+        let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let vars = [
+            "AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET",
+            "AUGMENTAGENT_OWNER_IMAGE_S3_ENDPOINT",
+            "AUGMENTAGENT_IMESSAGE_S3_BUCKET",
+            "AUGMENTAGENT_IMESSAGE_S3_PREFIX",
+            "AUGMENTAGENT_IMESSAGE_S3_ENDPOINT",
+        ];
+        let clear = || vars.iter().for_each(|v| std::env::remove_var(v));
+        clear();
+        assert!(matches!(AttachmentSource::from_owner_upload_env(), Err(S3FetchError::NotConfigured(_))));
+
+        std::env::set_var("AUGMENTAGENT_IMESSAGE_S3_BUCKET", "imsg-bundle");
+        std::env::set_var("AUGMENTAGENT_IMESSAGE_S3_PREFIX", "conversations/");
+        std::env::set_var("AUGMENTAGENT_IMESSAGE_S3_ENDPOINT", "http://127.0.0.1:9/");
+        let fallback = AttachmentSource::from_owner_upload_env().unwrap();
+        assert_eq!((fallback.bucket(), fallback.prefix.as_str()), ("imsg-bundle", OWNER_UPLOAD_PREFIX));
+        assert_eq!(fallback.endpoint.as_deref(), Some("http://127.0.0.1:9"));
+
+        std::env::set_var("AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET", "owner-bucket");
+        let own = AttachmentSource::from_owner_upload_env().unwrap();
+        clear();
+        assert_eq!((own.bucket(), own.prefix.as_str()), ("owner-bucket", OWNER_UPLOAD_PREFIX));
+        assert_eq!(own.endpoint, None, "the iMessage endpoint belongs to the iMessage bucket");
     }
 
     /// Codex review — a dotted bucket must not be virtual-hosted (TLS would fail).

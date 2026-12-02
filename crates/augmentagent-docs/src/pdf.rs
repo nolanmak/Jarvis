@@ -140,7 +140,7 @@ pub async fn render_pdf(root: &Path, input: &Path, output: Option<&Path>) -> Res
     .await
     .context("PDF rendering timed out after 30 seconds")??;
     if !status.success() {
-        bail!("PDF renderer failed: {}. Repair with python3 scripts/pdf-runtime.py; fonts-liberation must be installed", String::from_utf8_lossy(&errors).trim());
+        bail!("PDF renderer failed: {}. Repair with python3 scripts/pdf-runtime.py; Liberation fonts must be installed (fonts-liberation, or point AUGMENTAGENT_PDF_FONT_DIR at the directory holding them)", String::from_utf8_lossy(&errors).trim());
     }
     if !pdf.starts_with(b"%PDF-") || !pdf.ends_with(b"%%EOF\n") {
         bail!("PDF renderer did not return a complete PDF");
@@ -158,4 +158,25 @@ pub async fn render_pdf(root: &Path, input: &Path, output: Option<&Path>) -> Res
         attach: format!("ATTACH: {relative}"),
         path: destination,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A worker that exits without a PDF has to name both repair levers: the
+    /// pinned runtime and the font directory override (#2995).
+    #[tokio::test]
+    async fn failed_render_names_the_font_directory_override() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("brief.md"), "# Brief\n").unwrap();
+        std::env::set_var("AUGMENTAGENT_PDF_PYTHON", "/bin/false");
+        let failure = render_pdf(root.path(), Path::new("brief.md"), None)
+            .await
+            .unwrap_err();
+        std::env::remove_var("AUGMENTAGENT_PDF_PYTHON");
+        assert!(
+            failure.to_string().contains("AUGMENTAGENT_PDF_FONT_DIR"),
+            "{failure}"
+        );
+    }
 }

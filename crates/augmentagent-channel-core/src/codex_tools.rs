@@ -496,6 +496,8 @@ impl BridgeLaunch {
         private_file(&server_path, include_bytes!("../../../scripts/codex-tool-bridge.py"))?;
         private_file(&directory.join("codex-command-sandbox.py"), include_bytes!("../../../scripts/codex-command-sandbox.py"))?;
         private_file(&directory.join("codex-build-vm.py"), include_bytes!("../../../scripts/codex-build-vm.py"))?;
+        private_file(&directory.join("sandbox_backend.py"), include_bytes!("../../../scripts/sandbox_backend.py"))?;
+        private_file(&directory.join("gvisor-wrapper.py"), include_bytes!("../../../scripts/gvisor-wrapper.py"))?;
         private_file(&directory.join("build-dependency-proxy.py"), include_bytes!("../../../scripts/build-dependency-proxy.py"))?;
         private_file(&directory.join("provider-supervisor.py"), include_bytes!("../../../scripts/provider-supervisor.py"))?;
         let native_cwd = directory.join("native-workspace");
@@ -796,7 +798,7 @@ mod tests {
             serde_json::json!(crate::build_scratch::BuildScratchLimits::from_env())
         );
         assert_ne!(policy["build_scratch_limits"]["headroom_bytes"], serde_json::json!(1024u64 * 1024 * 1024));
-        for helper in ["codex-build-vm.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
+        for helper in ["codex-build-vm.py", "sandbox_backend.py", "gvisor-wrapper.py", "build-dependency-proxy.py", "provider-supervisor.py"] {
             assert_eq!(std::fs::metadata(launch_dir.join(helper)).unwrap().permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(policy["write_roots"], serde_json::json!([wiki]));

@@ -234,7 +234,7 @@ fn resumed_reviews_recover_latest_findings_without_minting_approval() {
 async fn approved_ready_pr_preserves_review_but_never_replays_uncertain_merge() {
     const CHILD: &str = "AUTOSHIP_PROGRESS_FIXTURE";
     if std::env::var_os(CHILD).is_none() {
-        let dir = tempfile::Builder::new().prefix("autoship-sweep-test-").tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-sweep-test-").unwrap();
         let root = dir.path();
         let gh = root.join("gh.py");
         augmentagent_test_support::write_executable(&gh, r#"#!/usr/bin/env python3

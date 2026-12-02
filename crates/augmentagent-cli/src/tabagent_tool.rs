@@ -31,6 +31,10 @@ use std::time::Duration;
 
 pub const URL_ENV: &str = "AUGMENTAGENT_TABAGENT_URL";
 pub const TOKEN_FILE_ENV: &str = "AUGMENTAGENT_TABAGENT_TOKEN_FILE";
+/// The TabAgent run id of the turn (nolanmak/tabagent#176), set by the
+/// daemon on the MCP child and sent as `x-tabagent-run` on every request, so
+/// the dashboard can find the turn's browser recordings (#2845).
+pub const RUN_ENV: &str = "AUGMENTAGENT_TABAGENT_RUN";
 /// TabAgent's daemon binds here and accepts only a `127.0.0.1:<port>` or
 /// `localhost:<port>` Host header.
 pub const DEFAULT_URL: &str = "http://127.0.0.1:47615";
@@ -136,9 +140,25 @@ pub(crate) fn configure_with(
         return;
     };
     let mut env = json!({URL_ENV: base.as_str().trim_end_matches('/'), TOKEN_FILE_ENV: file});
-    if let (Some(channel), Some(route)) = (ctx.channel_id, crate::tabagent_handoff::route_path()) {
-        env[crate::tabagent_handoff::CHANNEL_ENV] = json!(channel.get().to_string());
-        env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+    if let Some(run) = run_id(ctx) {
+        env[RUN_ENV] = json!(run);
+    }
+    if let Some(route) = crate::tabagent_handoff::route_path() {
+        match ctx.channel_id {
+            Some(channel) => {
+                env[crate::tabagent_handoff::CHANNEL_ENV] = json!(channel.get().to_string());
+                env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+            }
+            // A web turn: the link goes to its dashboard thread (#2876).
+            None => {
+                if let Some(thread) = crate::web_turn_runner::web_thread_scope()
+                    .and_then(|scope| scope.strip_prefix("web:").map(str::to_string))
+                {
+                    env[crate::tabagent_handoff::WEB_THREAD_ENV] = json!(thread);
+                    env[crate::tabagent_handoff::ROUTE_ENV] = json!(route);
+                }
+            }
+        }
     }
     settings["mcpServers"]["tabagent"] = json!({
         "command": bin,
@@ -163,6 +183,28 @@ pub(crate) fn configure_with(
 
 fn valid_session(session: &str) -> bool {
     !session.is_empty() && session.len() <= 100 && session.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// TabAgent's run id format: `[A-Za-z0-9:_-]{1,128}`. TabAgent refuses
+/// anything else with 400, so an id that does not match is never sent.
+pub fn valid_run_id(run: &str) -> bool {
+    (1..=128).contains(&run.len())
+        && run
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
+/// The run id for a turn: the dashboard's turn ref `web:<turn_id>` for a web
+/// turn (session `web:<thread_id>:<turn_id>`, see
+/// [`crate::web_turn_runner::web_audit_ctx`]). Other surfaces have no replay
+/// view yet and send no run id.
+pub fn run_id(ctx: &AuditCtx) -> Option<String> {
+    if ctx.channel_id.is_some() {
+        return None;
+    }
+    let (_thread, turn) = ctx.session_id.strip_prefix("web:")?.rsplit_once(':')?;
+    let run = format!("web:{turn}");
+    (!turn.is_empty() && valid_run_id(&run)).then_some(run)
 }
 
 /// The explicit file, else `$XDG_CONFIG_HOME` (or `~/.config`)
@@ -494,12 +536,15 @@ pub struct Server {
     base: reqwest::Url,
     credential: String,
     session: String,
+    /// `x-tabagent-run`, when the turn has a valid run id.
+    run: Option<String>,
     tools: Vec<String>,
     deadline: Duration,
     captcha_deadline: Duration,
     handoff_deadline: Duration,
-    /// Where `auth_handoff` records this turn's channel for the webhook.
-    route: Option<(PathBuf, u64)>,
+    /// Where `auth_handoff` records this turn's channel or web thread for
+    /// the webhook.
+    route: Option<(PathBuf, crate::tabagent_handoff::Route)>,
     calls: AtomicUsize,
     killed: AtomicBool,
 }
@@ -515,6 +560,7 @@ impl Server {
             base,
             credential,
             session,
+            run: None,
             tools,
             deadline: call_deadline(""),
             captcha_deadline: call_deadline("captcha_solve"),
@@ -540,10 +586,24 @@ impl Server {
         self
     }
 
+    /// Tag every request (tool calls and `session/end`) with the turn's run
+    /// id. An id TabAgent would refuse is dropped here rather than failing
+    /// every browser call of the turn.
+    pub fn with_run(mut self, run: Option<String>) -> Self {
+        self.run = run.filter(|run| valid_run_id(run));
+        self
+    }
+
     /// Record the turn's channel for [`crate::tabagent_handoff`] on each
     /// `auth_handoff`.
-    pub fn with_route(mut self, path: PathBuf, channel: u64) -> Self {
-        self.route = Some((path, channel));
+    pub fn with_route(self, path: PathBuf, channel: u64) -> Self {
+        self.with_handoff_route(path, crate::tabagent_handoff::Route::Discord(channel))
+    }
+
+    /// Record `route` (a Discord channel or a web thread) on each
+    /// `auth_handoff`.
+    pub fn with_handoff_route(mut self, path: PathBuf, route: crate::tabagent_handoff::Route) -> Self {
+        self.route = Some((path, route));
         self
     }
 
@@ -574,12 +634,16 @@ impl Server {
         name: &str,
         body: &Value,
     ) -> reqwest::RequestBuilder {
-        client
+        let request = client
             .post(self.endpoint(name))
             .bearer_auth(&self.credential)
             .header("x-tabagent-session", &self.session)
-            .header("x-tabagent-client", "jarvis")
-            .json(body)
+            .header("x-tabagent-client", "jarvis");
+        match &self.run {
+            Some(run) => request.header("x-tabagent-run", run),
+            None => request,
+        }
+        .json(body)
     }
 
     /// One attempt, never retried: a retry could repeat a navigation or
@@ -670,9 +734,9 @@ impl Server {
             Err(text) => return fail(text),
         };
         if name == "auth_handoff" {
-            if let Some((path, channel)) = &self.route {
+            if let Some((path, route)) = &self.route {
                 // Best effort: without it the link goes to the default channel.
-                let _ = crate::tabagent_handoff::write_route(path, *channel);
+                let _ = crate::tabagent_handoff::record_route(path, route);
             }
         }
         match self.post(name, &body).await {
@@ -730,7 +794,7 @@ fn too_large(size: usize) -> String {
 /// Entry point of the hidden `tabagent-tool` subcommand. The URL and token
 /// file come from this process's environment, which the daemon set.
 pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::signal::unix::{signal, SignalKind};
     anyhow::ensure!(valid_session(session), "invalid session");
     let lookup = |name: &str| std::env::var(name).ok();
     let url = lookup(URL_ENV).filter(|value| !value.trim().is_empty());
@@ -743,29 +807,118 @@ pub async fn serve(session: &str, tools: &str) -> anyhow::Result<()> {
         read_token(&file)?,
         session.to_string(),
         served_tools(tools),
-    );
-    let channel = lookup(crate::tabagent_handoff::CHANNEL_ENV).and_then(|c| c.parse::<u64>().ok());
+    )
+    .with_run(lookup(RUN_ENV));
+    let channel = lookup(crate::tabagent_handoff::CHANNEL_ENV)
+        .and_then(|c| c.parse::<u64>().ok())
+        .map(crate::tabagent_handoff::Route::Discord);
+    let web = lookup(crate::tabagent_handoff::WEB_THREAD_ENV)
+        .filter(|thread| !thread.is_empty())
+        .map(crate::tabagent_handoff::Route::Web);
     let route = lookup(crate::tabagent_handoff::ROUTE_ENV).map(PathBuf::from).filter(|p| p.is_absolute());
-    if let (Some(channel), Some(route)) = (channel, route) {
-        server = server.with_route(route, channel);
+    if let (Some(target), Some(route)) = (channel.or(web), route) {
+        server = server.with_handoff_route(route, target);
     }
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
-    let mut used = false;
-    while let Some(line) = lines.next_line().await? {
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        used |= request["method"] == "tools/call";
-        if let Some(reply) = server.handle(&request).await {
-            out.write_all(format!("{reply}\n").as_bytes()).await?;
-            out.flush().await?;
+    // The CLI that owns this child usually terminates it at the end of the
+    // turn rather than closing stdin. The session must still end: that closes
+    // the turn's TabAgent recording, which is then uploaded (#2845).
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let stop = async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+            _ = hup.recv() => {}
         }
+    };
+    let result = serve_io(
+        &server,
+        tokio::io::BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        stop,
+    )
+    .await;
+    // Exit here: tokio reads stdin on a blocking thread, and runtime shutdown
+    // would wait on it until the parent closed the pipe. Replies are already
+    // flushed and the session is ended.
+    if let Err(error) = &result {
+        eprintln!("tabagent-tool: {error:#}");
     }
-    if used {
+    std::process::exit(i32::from(result.is_err()))
+}
+
+/// The MCP loop: one JSON-RPC request per line until input ends, a read or
+/// write fails, or `stop` resolves (a termination signal). On every one of
+/// those paths a session that made a tool call is ended, with its own 5 s
+/// deadline; errors there are ignored.
+pub(crate) async fn serve_io<R, W>(
+    server: &Server,
+    input: R,
+    mut out: W,
+    stop: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let used = AtomicBool::new(false);
+    let work = async {
+        let mut lines = input.lines();
+        while let Some(line) = lines.next_line().await? {
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if request["method"] == "tools/call" {
+                used.store(true, Ordering::SeqCst);
+            }
+            if let Some(reply) = server.handle(&request).await {
+                out.write_all(format!("{reply}\n").as_bytes()).await?;
+                out.flush().await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let result = tokio::select! {
+        result = work => result,
+        () = stop => Ok(()),
+    };
+    if used.load(Ordering::SeqCst) {
         server.end_session().await;
     }
-    Ok(())
+    result
+}
+
+/// End a turn's TabAgent REST session from the daemon once the turn is over
+/// (finished, failed or cancelled). The tabagent-tool child ends it itself on
+/// exit; this covers a child that was killed outright. Ending a session twice,
+/// or one that never made a call, is harmless. Best effort, 5 s deadline.
+pub async fn end_turn_session(ctx: &AuditCtx) {
+    let server = turn_session_server(ctx, &|name| std::env::var(name).ok());
+    if let Some(server) = server {
+        server.end_session().await;
+    }
+}
+
+pub(crate) async fn end_turn_session_with(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) {
+    // Resolved before any await, so the caller's future stays `Send`.
+    let server = turn_session_server(ctx, lookup);
+    if let Some(server) = server {
+        server.end_session().await;
+    }
+}
+
+/// A proxy bound to the turn's session and run id, when TabAgent is
+/// configured: loopback URL and a usable token file.
+fn turn_session_server(ctx: &AuditCtx, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Server> {
+    if !valid_session(&ctx.session_id) {
+        return None;
+    }
+    let url = lookup(URL_ENV).filter(|value| !value.trim().is_empty());
+    let base = validate_bridge_url(url.as_deref().unwrap_or(DEFAULT_URL)).ok()?;
+    let credential = read_token(&token_path(lookup)?).ok()?;
+    Some(Server::new(base, credential, ctx.session_id.clone(), Vec::new()).with_run(run_id(ctx)))
 }
 
 /// The TabAgent tools can be attached: the token file is usable.

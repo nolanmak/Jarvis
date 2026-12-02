@@ -57,6 +57,25 @@ fn update_stage_ok(stage: Stage, mode: crate::autoship_review::ReviewMode) -> bo
 /// approve. #2578 — nightly: the deferred verdict (or any approval) suffices;
 /// an earlier pre-merge rejection no longer withholds a green draft, and only
 /// approving rows are carried.
+/// #2971: the verdict a carried review stands on, under any chain of carries.
+/// Each carry once wrapped the previous carry's evidence as an escaped JSON
+/// string, doubling the row every main update (768 MB after 40). A carry now
+/// always wraps the original verdict, so its size never depends on the chain.
+fn original_verdict(mut evidence: String) -> String {
+    loop {
+        let Ok(serde_json::Value::Object(mut carried)) = serde_json::from_str::<serde_json::Value>(&evidence) else {
+            return evidence;
+        };
+        if carried.get("kind").and_then(serde_json::Value::as_str) != Some("main_update_carry") {
+            return evidence;
+        }
+        match carried.remove("evidence") {
+            Some(serde_json::Value::String(inner)) => evidence = inner,
+            _ => return evidence,
+        }
+    }
+}
+
 fn approving_reviews(tx: &Transaction<'_>, workflow: &str, binding: &Binding,
     mode: crate::autoship_review::ReviewMode) -> Result<Vec<(String, String)>> {
     let mut statement = tx.prepare("SELECT reviewer,approved,evidence FROM review WHERE workflow=?1 AND binding=?2 ORDER BY reviewer")?;
@@ -142,7 +161,8 @@ impl WorkflowStore {
                 "version": 1, "kind": "main_update_carry",
                 "binding": {"head": updated_head, "base": main},
                 "carried_from": {"head": reviewed.head, "base": reviewed_base},
-                "evidence": evidence,
+                "origin_head": origin,
+                "evidence": original_verdict(evidence),
             }).to_string() };
             tx.execute("INSERT INTO review(workflow,reviewer,binding,approved,evidence) VALUES(?1,?2,?3,1,?4)",
                 params![lease.workflow, review.reviewer, serde_json::to_string(&carried)?, review.evidence])?;
@@ -228,6 +248,54 @@ mod tests {
         store.record_main_update_request(&lease, &carried, M2, M, 14).unwrap();
         let chained = store.main_update("owner/repo#1").unwrap().unwrap();
         assert_eq!((chained.reviewed_head.as_str(), chained.origin_head.as_str(), chained.reviewed_base.as_str()), (U, H, M));
+    }
+
+    /// #2971: a PR awaiting checks is carried across every main update. Each
+    /// carry used to wrap the previous carry's evidence as an escaped JSON
+    /// string, doubling the row: 40 carries of one PR stored a 768 MB review
+    /// that the worker read back on every pass. The carried evidence must stay
+    /// the same size however long the chain, and keep the original verdict.
+    #[test]
+    fn chained_main_updates_keep_carried_review_evidence_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = fixture(&dir.path().join("workflow.db"));
+        let lease = store.claim_reconciliation("owner/repo#1", "sweep:finalize", 10, 60_000).unwrap().unwrap();
+        let original = approved(H, B).evidence;
+        let (mut reviewed, mut base) = (binding(H), B.to_string());
+        let mut sizes = Vec::new();
+        for step in 1..=16u64 {
+            let main = format!("{:040x}", 0xa000 + step);
+            let head = format!("{:040x}", 0xb000 + step);
+            store.record_main_update_request(&lease, &reviewed, &main, &base, 10 + step as i64 * 2).unwrap();
+            reviewed = store.carry_main_update(&lease, &reviewed, &head, &main, 11 + step as i64 * 2).unwrap();
+            base = main;
+            let reviews = store.current_reviews("owner/repo#1").unwrap();
+            assert_eq!(reviews.len(), 1);
+            let evidence: serde_json::Value = serde_json::from_str(&reviews[0].evidence).unwrap();
+            assert_eq!(evidence["evidence"].as_str(), Some(original.as_str()),
+                "step {step}: the carry holds the original verdict, not the previous carry");
+            assert_eq!(evidence["binding"]["head"].as_str(), Some(head.as_str()));
+            sizes.push(reviews[0].evidence.len());
+        }
+        assert!(sizes.iter().all(|size| *size == sizes[0]), "carried evidence grew across main updates: {sizes:?}");
+        assert!(sizes[0] < original.len() + 512, "one carry adds a fixed wrapper: {} vs {}", sizes[0], original.len());
+    }
+
+    /// #2971: rows written before the fix nest every earlier carry. The next
+    /// carry unwraps the whole chain down to the original verdict.
+    #[test]
+    fn original_verdict_unwraps_legacy_nested_carries() {
+        let original = approved(H, B).evidence;
+        let mut nested = original.clone();
+        for _ in 0..5 {
+            nested = serde_json::json!({"version": 1, "kind": "main_update_carry",
+                "binding": {"head": U, "base": M}, "carried_from": {"head": H, "base": B},
+                "evidence": nested}).to_string();
+        }
+        assert!(nested.len() > 8 * original.len(), "legacy nesting doubles per carry");
+        assert_eq!(original_verdict(nested), original);
+        assert_eq!(original_verdict(original.clone()), original, "a direct verdict is kept as is");
+        assert_eq!(original_verdict("not json".into()), "not json");
     }
 
     #[test]

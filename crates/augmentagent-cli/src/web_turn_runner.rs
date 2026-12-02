@@ -1,12 +1,15 @@
 //! Jarvis Dashboard turn runner (spec web-dashboard-v2 D1, §5.2.1).
 //!
 //! `submit` records the turn and returns at once; a background task runs it
-//! through `run_surface_turn_with_history` with the turn ref `web:<turn_id>`,
+//! through `run_surface_turn_with_fallback` with the turn ref `web:<turn_id>`,
 //! this registry's cancel token and the thread's fallback history. The
 //! per-conversation queue runs first, so at most one turn per thread is past
 //! it; inside the answer closure a global semaphore caps concurrent web
 //! turns, then `queued → running` is compared-and-swapped (a failed swap
-//! means the turn was cancelled). Exactly one terminal write follows.
+//! means the turn was cancelled). Exactly one terminal write follows. An
+//! owner command (#2874) is answered before all of this, with no model
+//! call, but only after the same `queued → running` swap, so a cancelled
+//! command never runs.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use augmentagent_approval_discord::{AuditCtx, QueryHandler};
 use augmentagent_channel_core::reasoner::ReasonerError;
 use augmentagent_channel_core::surface_turn::{
-    run_surface_turn_with_history, SurfaceTurnOutcome, SurfaceTurnRequest,
+    run_surface_turn_with_fallback, SurfaceTurnOutcome, SurfaceTurnRequest,
 };
 use augmentagent_store::web_chat::{
     web_conversation, web_turn_ref, WebChatResult, WebSubmitted, WebThread, WebTurnEnd,
@@ -72,6 +75,13 @@ pub fn web_thread_scope() -> Option<String> {
 pub trait WebCommand: Send + Sync {
     /// The reply to `text` in thread `thread_id`, or `None` for the model.
     async fn reply(&self, thread_id: &str, text: &str) -> Option<String>;
+}
+
+/// End the turn's TabAgent session once the turn is over, so its browser
+/// recording closes and uploads even when the tabagent-tool child was killed
+/// before it could end the session itself (#2845).
+async fn end_browser_session(thread_id: &str, turn_id: &str) {
+    crate::tabagent_tool::end_turn_session(&web_audit_ctx(thread_id, turn_id)).await;
 }
 
 pub struct WebTurnRunner {
@@ -155,6 +165,11 @@ impl WebTurnRunner {
     }
 
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
+        // #2874 — an owner command is answered without a model call, after
+        // the same claim, so a cancelled turn runs no command.
+        if self.handler.is_web_owner_command(text) {
+            return self.run_command(thread_id, turn_id, text).await;
+        }
         // #2817 — a registered command is answered without a model call.
         if let Some(reply) = self.command_reply(thread_id, text).await {
             return self.answer_command(turn_id, &reply);
@@ -169,7 +184,7 @@ impl WebTurnRunner {
         let store = &self.store;
         let failed_flag = AtomicBool::new(false);
         let answer_failed = &failed_flag;
-        let result = run_surface_turn_with_history(
+        let result = run_surface_turn_with_fallback(
             store,
             request,
             || {
@@ -178,6 +193,8 @@ impl WebTurnRunner {
                 )
                 .selected(Some(&format!("web:{thread_id}")))
             },
+            // #2812 — a latched native provider falls back like Discord.
+            |provider| self.handler.native_provider_ready(provider.name()),
             Some(&token),
             |prompt: String| async move {
                 let _permit = self.permits.acquire().await?;
@@ -207,10 +224,42 @@ impl WebTurnRunner {
                 tracing::warn!(turn_id, code = code.as_str(), error = %format!("{error:#}"),
                     "web turn failed");
                 let text: String = format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect();
-                return self.end(turn_id, WebTurnEnd::Failed(code, &text));
+                self.end(turn_id, WebTurnEnd::Failed(code, &text));
+                return end_browser_session(thread_id, turn_id).await;
             }
         };
         self.end(turn_id, end);
+        end_browser_session(thread_id, turn_id).await;
+    }
+
+    /// Claim the turn, then run the owner command and record its reply as
+    /// the turn's answer. A turn cancelled while queued stays cancelled and
+    /// the command never runs, so a cancelled turn changes no state and
+    /// kills no process.
+    async fn run_command(&self, thread_id: &str, turn_id: &str, text: &str) {
+        match self.store.web_start_turn(turn_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.registry().remove(turn_id);
+                return;
+            }
+            Err(error) => {
+                let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                return self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
+            }
+        }
+        match self.handler.web_owner_command(thread_id, turn_id, text).await {
+            Some(reply) => self.end(turn_id, WebTurnEnd::Done(&reply)),
+            // `is_web_owner_command` accepted the text, so this cannot
+            // happen; the claimed turn still needs its one terminal write.
+            None => {
+                tracing::error!(turn_id, "web owner command gave no reply");
+                self.end(
+                    turn_id,
+                    WebTurnEnd::Failed(WebTurnErrorCode::Internal, "owner command gave no reply"),
+                );
+            }
+        }
     }
 
     /// Record a command reply as the turn's answer. A turn cancelled while

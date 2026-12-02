@@ -314,8 +314,7 @@ pub(super) async fn pending_issue(repo:&Path,issue:u64)->Result<bool> {
 }
 
 fn response_pr(repository:&str,response:&str)->Option<u64> {
-    response.trim().strip_prefix(&format!("https://github.com/{repository}/pull/"))?
-        .parse::<u64>().ok().filter(|number|*number>0)
+    repository_identity::repository_url_number(response.trim(),repository,"pull")
 }
 async fn direct_publication(github:&mut impl Github,number:u64,branch:&str,head:&str)->Result<Published> {
     let row:serde_json::Value=serde_json::from_str(&github.call(&["pr","view",&number.to_string(),
@@ -497,9 +496,27 @@ async fn require_direct_merge_protocol(github: &mut impl Github, repository: &st
     Ok(())
 }
 
-/// A head-only CAS cannot bind main. Require GitHub to atomically reject
-/// out-of-date branches, including administrator callers, during the mutation.
-async fn require_strict_integration(github: &mut impl Github, repository: &str) -> Result<()> {
+/// How main's protection keeps a merged head current with main.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Integration {
+    /// GitHub atomically rejects an out-of-date head, admins included.
+    Strict,
+    /// #2800: required checks bind everyone (admins included), but the
+    /// up-to-date rule is off, so nothing rejects a head main has outrun.
+    /// #2802: autoship cannot stand in for that rule. Any ancestry it reads
+    /// is already stale when GitHub merges — main may advance in that window,
+    /// and GitHub would then squash onto a main the head was never tested
+    /// against. No read ordering closes it, so this classification refuses
+    /// the merge; the owner enables the strict policy
+    /// (`docs/autoship/main-protection.md`).
+    NotStrict,
+}
+
+/// A head-only CAS cannot bind main, and neither can an ancestry read taken
+/// before the mutation. Only GitHub atomically rejecting an out-of-date
+/// branch during the merge, admins included, keeps a merged head current with
+/// main, so only `Integration::Strict` may merge.
+async fn require_strict_integration(github: &mut impl Github, repository: &str) -> Result<Integration> {
     let rules = github
         .call(&["api", &format!("repos/{repository}/rules/branches/main")])
         .await;
@@ -537,7 +554,7 @@ async fn require_strict_integration(github: &mut impl Github, repository: &str) 
                         .as_array()
                         .is_some_and(|v| v.is_empty())
                 {
-                    return Ok(());
+                    return Ok(Integration::Strict);
                 }
             }
         }
@@ -569,8 +586,8 @@ async fn require_strict_integration(github: &mut impl Github, repository: &str) 
                     .and_then(|v| v.as_array())
                     .is_some_and(|v| !v.is_empty())
             });
-            if strict && admins && checks {
-                return Ok(());
+            if admins && checks {
+                return Ok(if strict { Integration::Strict } else { Integration::NotStrict });
             }
         }
     }
@@ -638,7 +655,7 @@ pub(super) fn remote_open_unmerged_proof(
         && remote["merged"].as_bool() == Some(false)
         && remote["number"].as_u64() == Some(record.pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&record.repository))
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, &record.repository))
         && matches!(observed.len(), 40 | 64) && observed.bytes().all(|b| b.is_ascii_hexdigit());
     if !identity { return None; }
     let refused = journal.filter(|raw| crate::autoship_workflow::merge_response_refused(raw));
@@ -661,7 +678,7 @@ pub(super) fn marker_merge_receipt(
     anyhow::ensure!(remote["merged"] == true && remote["number"].as_u64() == Some(record.pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
         && remote["head"]["sha"].as_str() == Some(head)
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&record.repository)),
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, &record.repository)),
         "remote PR does not prove the dispatched identity");
     let sha = remote["merge_commit_sha"].as_str().context("remote merge commit missing")?;
     anyhow::ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit())
@@ -715,7 +732,7 @@ async fn recover_dispatched_merge(
         && remote["number"].as_u64() == Some(pr)
         && remote["node_id"].as_str() == Some(record.node.as_str())
         && remote["head"]["sha"].as_str() == Some(head)
-        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(repository)),
+        && remote["base"]["repo"]["full_name"].as_str().is_some_and(|name| repository_identity::same_repository(name, repository)),
         "merge-reconciliation-required: remote PR does not prove the dispatched identity");
     let sha = remote["merge_commit_sha"].as_str().context("remote merge commit missing")?;
     anyhow::ensure!(matches!(sha.len(),40|64) && sha.bytes().all(|c|c.is_ascii_hexdigit()), "invalid remote merge commit");
@@ -846,7 +863,15 @@ async fn merge_mutation(
         .filter(|s| !s.is_empty())
         .context("missing PR node identity")?;
     require_direct_merge_protocol(github, repository).await?;
-    require_strict_integration(github, repository).await?;
+    let integration = require_strict_integration(github, repository).await?;
+    // #2802: with GitHub's up-to-date rule off, main can advance between any
+    // ancestry read and the mutation, and GitHub would merge a head it never
+    // tested against main's tip. Reading `compare/main...head` last does not
+    // close that window, so refuse here instead of merging into the race.
+    anyhow::ensure!(
+        integration == Integration::Strict,
+        "merge-dependency:strict-integration-protection: main's up-to-date required checks are off; enable the strict policy (docs/autoship/main-protection.md) because no ancestry read can replace GitHub's atomic refusal"
+    );
     // Only a new dispatch needs current routing. Existing dispatched effects
     // above remain observation/recovery, even after an owner changes labels.
     if let Err(error)=github.authorize_new_merge(repository,pr).await {
@@ -1453,6 +1478,49 @@ mod tests {
         }
     }
 
+    /// #2800: Jarvis main at 2026-11-28 ~10Z: classic protection with
+    /// enforce_admins and four required checks, but `strict: false`, and a
+    /// ruleset holding only non_fast_forward/deletion. Every green, CLEAN
+    /// draft (#2701, #2741) was refused 61 times, and nothing merged.
+    /// #2802: that protection still cannot be merged under. Checking the
+    /// head's main ancestry first only narrows the window — main may advance
+    /// before the mutation — so the refusal stands until the owner enables
+    /// the strict policy.
+    fn non_strict_admin_protection(admins: bool) -> String {
+        serde_json::json!({"required_status_checks":{"strict":false,
+            "contexts":["privacy","node-release","targeted","gitleaks"]},
+            "enforce_admins":{"enabled":admins}}).to_string()
+    }
+    fn non_strict_fake(admins: bool) -> MergeFake {
+        MergeFake {
+            replies: VecDeque::from([
+                Ok(merge_before("OPEN")),
+                Ok(r#"{"data":{"repository":{"mergeQueue":null}}}"#.into()),
+                Ok(r#"[{"type":"non_fast_forward","ruleset_id":25861241},{"type":"deletion","ruleset_id":25861241}]"#.into()),
+                Ok(non_strict_admin_protection(admins)),
+            ]),
+            calls: vec![],
+        }
+    }
+    fn mutated(github: &MergeFake) -> bool {
+        github.calls.iter().any(|call| call.iter().any(|arg| arg.contains("mutation AutoshipMerge")))
+    }
+
+    /// #2802: whether or not required checks bind admins, protection without
+    /// the up-to-date rule never merges, and no ancestry read is taken to
+    /// license one: main could advance between that read and the mutation.
+    #[tokio::test]
+    async fn non_strict_protection_never_merges_however_current_the_head_is() {
+        for admins in [true, false] {
+            let mut github = non_strict_fake(admins);
+            let error = merge_test(&mut github, "owner/repo", 12, "head", "op-1").await.unwrap_err();
+            assert!(error.to_string().starts_with("merge-dependency:strict-integration-protection"), "{error:#}");
+            assert!(!mutated(&github), "merged without GitHub's atomic up-to-date refusal");
+            assert!(!github.calls.iter().any(|call| call.iter().any(|arg| arg.contains("compare/main..."))),
+                "a stale ancestry read cannot stand in for strict protection");
+        }
+    }
+
     struct Fake {
         replies: VecDeque<Result<String>>,
         creates: usize,
@@ -1507,7 +1575,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
             for response_mode in ["known","lost"] {
-            let root=tempfile::Builder::new().prefix("autoship-publication-fixture-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publication-fixture-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PENDING_PUBLICATION_FIXTURE']);a=sys.argv[1:]
@@ -1618,7 +1686,7 @@ else:sys.exit(2)
         const CHILD:&str="AUTOSHIP_PUBLISH_RETRY_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root=tempfile::Builder::new().prefix("autoship-publish-retry-").tempdir_in("/tmp").unwrap();let gh=root.path().join("gh.py");
+            let root=augmentagent_test_support::canonical_tempdir("autoship-publish-retry-").unwrap();let gh=root.path().join("gh.py");
             augmentagent_test_support::write_executable(&gh,r#"#!/usr/bin/env python3
 import json,os,pathlib,subprocess,sys
 root=pathlib.Path(os.environ['AUTOSHIP_PUBLISH_RETRY_FIXTURE']);a=sys.argv[1:]

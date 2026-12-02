@@ -1,0 +1,22 @@
+<%# #2818: a draft's open needs-input asks, the Approve warning and the Provide-info form (action.resolve fill_ask). %>
+<% if (asks.length) { %>
+<section class="j-asks" aria-label="Needs your input">
+  <p class="j-asks-title">Needs your input</p>
+  <ul class="j-asks-list">
+  <% asks.forEach((ask) => { %>
+    <li><span class="j-asks-kind"><%= askLabel(ask.kind) %></span> <span><%= ask.text %></span></li>
+  <% }) %>
+  </ul>
+  <details class="j-asks-fill">
+    <summary class="j-btn-text">Provide info</summary>
+    <div class="j-asks-fields">
+    <% asks.forEach((ask, n) => { %>
+      <label class="j-asks-field"><span><%= askLabel(ask.kind) %>: <%= ask.text %></span>
+        <input type="text" name="answer_<%= n %>" class="j-input" autocomplete="off" maxlength="2000"></label>
+    <% }) %>
+      <button type="button" class="j-btn-text j-btn-solid" hx-post="/web/approvals/<%= id %>/fill">Send answers</button>
+    </div>
+  </details>
+  <p class="j-ask-warn" role="note"><%= asks.length === 1 ? '1 question is still open' : asks.length + ' questions are still open' %>. Approve sends the draft without these answers.</p>
+</section>
+<% } %>

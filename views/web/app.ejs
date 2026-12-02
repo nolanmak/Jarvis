@@ -17,7 +17,9 @@
   <link rel="stylesheet" href="/tailwind.css">
   <script src="/vendor/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"></script>
   <script src="/vendor/sse.min.js" integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"></script>
+  <script src="/vendor/tabagent-replay-player.js" integrity="sha384-CxMyPi3jF4SqNg8iWIleoN0Oq7Q0PxQbBygU3CDtAUBGdI/7Om/MBnfZa4/oIZf/" defer></script>
   <script src="/web.js" defer></script>
+  <script src="/web-live.js" defer></script>
 </head>
 <body class="j-body" hx-ext="sse" sse-connect="/api/web/events" data-thread="<%= thread ? thread.id : '' %>" data-pane="<%= pane %>" data-rail="<%= pane === 'approvals' ? 'open' : 'auto' %>">
   <div id="sse-bus" hidden hx-trigger="sse:changed"></div>
@@ -75,7 +77,8 @@
       <% } %>
     </main>
 
-    <aside class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
+    <div class="j-rail-backdrop" data-action="close-rail" aria-hidden="true"></div>
+    <aside id="approvals-rail" class="j-pane j-rail" data-pane-name="approvals" aria-label="Approvals">
       <header class="j-head"><div class="j-head-title"><h1>Approvals <%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: false }) %></h1></div>
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
       <div class="j-scroll">

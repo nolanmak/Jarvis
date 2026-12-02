@@ -1,0 +1,25 @@
+<%- include('people-head', { title: 'Relationship stats', active }) %>
+<% const ago = (d) => d === null ? '—' : d + ' d'; %>
+<div class="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-4">
+  <div class="flex flex-wrap gap-3">
+    <div class="j-card" style="flex:1;min-width:140px"><span class="text-xs text-j-faint">People</span><span class="text-2xl font-semibold tabular-nums"><%= stats.total %></span></div>
+    <div class="j-card" style="flex:1;min-width:140px"><span class="text-xs text-j-faint">Scored</span><span class="text-2xl font-semibold tabular-nums"><%= stats.scored %></span></div>
+    <a href="/people?drifting=1" class="j-card" style="flex:1;min-width:140px"><span class="text-xs text-j-faint">Drifting</span><span class="text-2xl font-semibold tabular-nums text-j-warn"><%= stats.drifting.length %></span></a>
+  </div>
+  <div class="grid gap-4 lg:grid-cols-2">
+    <section class="j-card"><h2 class="j-section" style="padding:0">Strength distribution</h2><%- charts.histogram %></section>
+    <section class="j-card"><h2 class="j-section" style="padding:0">People per tag</h2><%- charts.perTag %></section>
+    <section class="j-card lg:col-span-2"><h2 class="j-section" style="padding:0">People per role</h2><%- charts.perRole %><p class="text-xs text-j-faint">What people do, separate from relationship tags.</p></section>
+    <section class="j-card lg:col-span-2"><h2 class="j-section" style="padding:0">Messages per week by tier</h2><%- charts.weekly %><p class="text-xs text-j-faint">Tiers: strong 60+, medium 30–59, weak under 30. Last 26 weeks.</p></section>
+    <section class="j-card"><h2 class="j-section" style="padding:0">Top 20 by strength</h2><%- charts.top %></section>
+    <section class="j-card"><h2 class="j-section" style="padding:0">Channel mix</h2><%- charts.channels %><p class="text-xs text-j-faint">Messages with people who have a page, last year.</p></section>
+    <section class="j-card lg:col-span-2">
+      <h2 class="j-section" style="padding:0">Drifting</h2>
+      <% if (!stats.drifting.length) { %><p class="text-sm text-j-faint">Nobody is drifting.</p><% } %>
+      <ul class="grid gap-1 text-sm sm:grid-cols-2">
+        <% stats.drifting.forEach((p) => { %><li class="flex items-center gap-2"><a class="font-medium" href="/people/<%= encodeURIComponent(p.slug) %>"><%= p.name %></a><span class="text-j-muted"><%= ago(p.daysSinceLast) %> (target <%= p.driftThreshold %> d)</span><%- include('people-tags', { tags: p.tags }) %></li><% }) %>
+      </ul>
+    </section>
+  </div>
+</div>
+<%- include('people-foot') %>

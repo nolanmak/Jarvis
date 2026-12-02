@@ -23,7 +23,15 @@ export interface WebThread {
 }
 
 export type TurnStatus = "queued" | "running" | "done" | "failed" | "cancelled";
-export type ApprovalVerb = "approve" | "skip" | "revise";
+export type ApprovalVerb =
+  | "approve"
+  | "skip"
+  | "revise"
+  // #2816 — scheduled sends: `schedule` takes `when` (a preset id or free text).
+  | "schedule"
+  | "send_now"
+  | "cancel_schedule"
+  | "back_to_queue";
 
 export interface ApprovalOutcome {
   kind: string;
@@ -200,7 +208,7 @@ export async function turnCancel(args: { turn_id: string }, opts?: RequestOption
 }
 
 export async function actionResolve(
-  args: { action_id: string; verb: ApprovalVerb; note?: string },
+  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string },
   opts?: RequestOptions,
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
@@ -211,4 +219,13 @@ export async function actionResolve(
 export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opts?: RequestOptions): Promise<LoopResult> {
   const res = await request("loop.resolve", args, RESPONSE_TIMEOUT_MS, opts);
   return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
+}
+
+/** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
+export async function actionFillAsk(
+  args: { action_id: string; answers: string[] },
+  opts?: RequestOptions,
+): Promise<ActionResult> {
+  const res = await request("action.resolve", { ...args, verb: "fill_ask" }, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return { outcome: res.outcome as ApprovalOutcome };
 }

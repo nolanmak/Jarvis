@@ -4,19 +4,30 @@
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
 import { Router, type Request, type Response } from "express";
-import { getActions, getDb } from "../db";
-import type { ActionRecord } from "../types";
+import { getActions, getDb, getScheduledActions } from "../db";
+import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
+import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
 
 export const MAX_TEXT_BYTES = 32 * 1024;
 export const HEARTBEAT_MS = 25_000;
 export const MAX_APPROVALS = 100;
-const VERBS: readonly daemon.ApprovalVerb[] = ["approve", "skip", "revise"];
+/** Longest send-time text accepted for `schedule` (preset ids are far shorter). */
+export const MAX_WHEN_CHARS = 200;
+const VERBS: readonly daemon.ApprovalVerb[] = [
+  "approve",
+  "skip",
+  "revise",
+  "schedule",
+  "send_now",
+  "cancel_schedule",
+  "back_to_queue",
+];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
-const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type Body = Record<string, unknown>;
 
@@ -118,14 +129,23 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
-export function listApprovals(): { actions: ActionRecord[] } {
-  return { actions: getActions({ status: "pending", limit: MAX_APPROVALS }) };
+export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
+  return {
+    actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
+    scheduled: getScheduledActions(MAX_APPROVALS),
+  };
 }
 
 export function resolveApproval(actionId: string, body: unknown): Promise<daemon.ActionResult> {
   const b = asBody(body);
   const verb = b.verb as daemon.ApprovalVerb;
-  if (!VERBS.includes(verb)) throw badRequest("verb must be approve, skip or revise");
+  if (!VERBS.includes(verb)) throw badRequest(`verb must be one of ${VERBS.join(", ")}`);
+  if (verb === "schedule") {
+    const when = optionalString(b, "when")?.trim();
+    if (!when) throw badRequest("schedule needs a send time");
+    if (when.length > MAX_WHEN_CHARS) throw badRequest("send time is too long");
+    return daemon.actionResolve({ action_id: actionId, verb, when });
+  }
   const note = optionalString(b, "note");
   if (verb === "revise" && !note?.trim()) throw badRequest("revise needs a note");
   return daemon.actionResolve(note === undefined ? { action_id: actionId, verb } : { action_id: actionId, verb, note });
@@ -216,6 +236,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   );
   router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
+  router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
   router.get("/api/web/events", (req, res) => {
