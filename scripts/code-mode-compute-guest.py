@@ -119,7 +119,19 @@ def seal_environment(root):
     return value
 
 
-def result_channel():
+def result_channel(job=None):
+    if job is not None and job.get('transport') == 'stdio':
+        # gVisor (D12): the result channel is this init's own stdout. Move it to a
+        # private close-on-exec descriptor and point fds 0 and 1 at /dev/null, so
+        # neither a stray write nor the workload (fresh pipes) can reach it.
+        descriptor = os.dup(1)
+        null = os.open(os.devnull, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            os.dup2(null, 0)
+            os.dup2(null, 1)
+        finally:
+            os.close(null)
+        return os.fdopen(descriptor, 'wb')
     # devtmpfs creates the port for the trusted supervisor. Make ownership and
     # access explicit before starting any workload. Popen closes this fd in the
     # unprivileged interpreter, including during package preparation.
@@ -139,8 +151,8 @@ def result_channel():
 
 
 def main():
-    channel = result_channel()
     job = json.loads(Path('/job.json').read_text())
+    channel = result_channel(job)
     uid, gid = job['uid'], job['gid']
     libc = ctypes.CDLL(None)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # subreaper, including detached children
@@ -189,7 +201,7 @@ def main():
         registry = make_proxy('/root/control', python=True)
         program = '/prepare.py'
     elif job.get('environmentId'):
-        site_path = '/cache/envs/' + job['environmentId'] + '/site'
+        site_path = job.get('cacheRoot', '/cache') + '/envs/' + job['environmentId'] + '/site'
         Path('/execute.py').write_text('import site,runpy\nsite.addsitedir(' + repr(site_path) + ')\nrunpy.run_path("/program.py",run_name="__main__")\n')
         os.chmod('/execute.py', 0o444)
         program = '/execute.py'
