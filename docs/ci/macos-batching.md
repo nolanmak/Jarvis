@@ -44,8 +44,8 @@ per commit, because Linux runners are not the bottleneck.
 2. **Pull requests.** A newer push to a pull request cancels that pull
    request's older run (unchanged). Where a workflow has a Linux leg, the
    macOS leg starts only after the Linux leg passed for the same commit.
-3. **Paths.** Existing path filters decide whether a macOS job runs at all.
-   No new filter was added.
+3. **Paths.** Path filters decide whether a macOS job runs at all on a pull
+   request. `dashboard-sessions.yml` gained one later (see "Path filters").
 4. **Scheduled coverage.** The nightly macOS suites stay. Workflows whose
    macOS leg waits for Linux also run nightly.
 5. **Autoship.** Its pull requests follow the same rules. Nothing is
@@ -58,7 +58,7 @@ per commit, because Linux runners are not the bottleneck.
 | `macos.yml` | `channels-macos` (`channels (macos-latest)`) | 90 min | PR (macOS-sensitive paths), main, nightly 08:53 UTC, dispatch | workflow | nothing |
 | `macos.yml` | `platform-macos` (`platform (macos-latest)`) | 60 min | same | workflow | nothing |
 | `rust.yml` | `macos-check` (`check (macos-latest)`) | 45 min | PR (full-suite paths), main, dispatch | job | nothing |
-| `dashboard-sessions.yml` | `sessions-macos` (`sessions (macos-latest)`) | 20 min | every PR, main, nightly 09:13 UTC | job | `sessions` |
+| `dashboard-sessions.yml` | `sessions-macos` (`sessions (macos-latest)`) | 20 min | PR (paths), main, nightly 09:13 UTC | job | `sessions` |
 | `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR and main (paths), nightly 09:23 UTC | job | `installer` |
 | `browser-sidecar.yml` | `synthetic-page-macos` (`synthetic-page (macos-latest)`) | 30 min | PR and main (paths), nightly 09:33 UTC | job | `synthetic-page` |
 | `computer-use.yml` | `browser-macos` (`browser (macos-latest)`) | 15 min | PR (paths) only | job | `browser` |
@@ -142,9 +142,20 @@ cancelled the macOS job is skipped and no macOS runner is requested.
 
 ### Path filters
 
-Unchanged. `macos.yml` already runs on pull requests only when
-macOS-sensitive paths change. `model-router.yml`, `browser-sidecar.yml` and
-`computer-use.yml` have path filters. `rust.yml` skips crate-only changes.
+`macos.yml` runs on pull requests only when macOS-sensitive paths change.
+`model-router.yml`, `browser-sidecar.yml` and `computer-use.yml` have path
+filters. `rust.yml` skips crate-only changes.
+
+`dashboard-sessions.yml` runs on pull requests only when the Node app or a
+file its tests read changes: `src/`, `test/`, `views/`, `public/`, the npm,
+TypeScript and Tailwind configuration, the `scripts/*.mjs` files the tests
+and `src/` load, the one Rust file `test/webApprovals.test.js` reads, any
+`node_modules` path (`test/repoHygiene.test.js`) and the workflow itself. Its
+pushes to main and its nightly run are not filtered. On Linux the same
+`npm run build` and `npm test` also run on every pull request in
+`privacy.yml` (`node-release`, a required check), so the filter gives up only
+the duplicate Linux run and the macOS run. When a test starts reading a new
+file outside these paths, add the path to the filter.
 
 ### Scheduled runs
 
@@ -235,8 +246,6 @@ fails unless the jobs it depends on succeeded, and require that.
 - **Pull request demand is not capped.** Each open pull request can still
   hold one run per macOS job. Most runs are on pull requests, so this is
   the larger share of demand. See "Tuning".
-- **`dashboard-sessions.yml` has no path filter**, so its macOS leg runs on
-  every pull request. No filter was invented for it.
 - **A job waiting for a runner holds its group.** This follows from the
   documented model (the group is taken when the job is queued for a
   runner), but it was not observed here before merge.
@@ -301,7 +310,8 @@ for the four gated jobs. That share was not measured.
 - **Fewer macOS runs on main.** Remove `push` from `macos.yml` and rely on
   the nightly run and dispatch. Coverage then lags by up to a day.
 - **Fewer macOS runs on pull requests.** Narrow the `paths` of `macos.yml`,
-  give `dashboard-sessions.yml` a path filter, or gate `macos-check` (above).
+  narrow the path filter of `dashboard-sessions.yml`, or gate `macos-check`
+  (above).
 - **Keep every waiting run.** `queue: max`. Not recommended: it restores the
   backlog. The test refuses it.
 - **More capacity.** A larger hosted plan or a self-hosted macOS runner
