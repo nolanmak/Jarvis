@@ -10,6 +10,9 @@ repository.workspace = true
 augmentagent-store = { path = "../augmentagent-store" }
 augmentagent-auth = { path = "../augmentagent-auth" }
 augmentagent-channel-core = { path = "../augmentagent-channel-core" }
+# Owner-alert assessment is shared, not per-channel: 1:1 DM triage reuses the
+# same assessor (prompt context, parsing, persistence) the mailbox runs.
+augmentagent-channel-email = { path = "../augmentagent-channel-email" }
 augmentagent-approval-discord = { path = "../augmentagent-approval-discord" }
 augmentagent-wiki = { path = "../augmentagent-wiki" }
 
