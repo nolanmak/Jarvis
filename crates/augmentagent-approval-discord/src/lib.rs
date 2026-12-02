@@ -618,6 +618,23 @@ pub trait QueryHandler: Send + Sync {
         None
     }
 
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it claims the turn, and runs the command only once the claim
+    /// proves the turn was not cancelled while queued.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted, and only after the
+    /// turn was claimed, because a command may change state. `Some` is the
+    /// reply, stored as the turn's answer.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
+        None
+    }
+
     /// #2219 — the first line of every message posted for a yolo turn.
     fn yolo_tag(&self) -> String {
         "[yolo]".into()
