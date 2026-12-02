@@ -5593,8 +5593,7 @@ async fn main() -> Result<()> {
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
-        // Boxed: the dispatch future is already near the test thread's stack limit.
-        Cmd::Uploads { op } => Box::pin(uploads_cmd::run(op)).await,
+        Cmd::Uploads { op } => uploads_cmd::run(op).await,
         Cmd::AppleNotes { op } => match op {
             apple_notes::Op::PollOnce { dry_run } => apple_notes::poll_command(store, dry_run).await,
             apple_notes::Op::FetchAttachment { s3_uri } => {
@@ -18736,6 +18735,18 @@ mod imessage_fetch_attachment_tests {
     use super::*;
     use augmentagent_channel_journal::s3;
 
+    /// Parse on a thread with the binary's own stack size: clap builds the whole command
+    /// tree, which no longer fits beside this async test on a 2 MiB test thread.
+    fn parse(args: &[&str]) -> Cli {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || Cli::try_parse_from(args).expect("verb parses"))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
     /// Codex reviews — the clap verb must dispatch, with env-configured bucket + credentials, to a file
     /// in this session's dir; the call-site sweep (not the fetch) then removes that dir AND a day-old stranded sibling.
     #[tokio::test]
@@ -18758,7 +18769,7 @@ mod imessage_fetch_attachment_tests {
         std::env::set_var(s3::SESSION_DIR_ENV, &session);
         let object_path = "conversations/Alice B/attachments/9-IMG_001.jpeg";
         let uri = format!("s3://imsg-bundle/{object_path}");
-        let cli = Cli::try_parse_from(["augmentagent", "imessage", "fetch-attachment", &uri]).expect("verb parses");
+        let cli = parse(&["augmentagent", "imessage", "fetch-attachment", &uri]);
         assert!(matches!(cli.cmd, Cmd::Imessage { op: ImessageOp::FetchAttachment { ref s3_uri } } if *s3_uri == uri));
 
         run_imessage_fetch_attachment(&uri).await.expect("fetch");
@@ -18781,8 +18792,7 @@ mod imessage_fetch_attachment_tests {
             .with_body(b"scanbytes")
             .create_async()
             .await;
-        let cli = Cli::try_parse_from(["augmentagent", "apple-notes", "fetch-attachment", &notes_uri])
-            .expect("verb parses");
+        let cli = parse(&["augmentagent", "apple-notes", "fetch-attachment", &notes_uri]);
         assert!(matches!(cli.cmd,
             Cmd::AppleNotes { op: apple_notes::Op::FetchAttachment { ref s3_uri } } if *s3_uri == notes_uri));
         run_apple_notes_fetch_attachment(&notes_uri).await.expect("fetch");
