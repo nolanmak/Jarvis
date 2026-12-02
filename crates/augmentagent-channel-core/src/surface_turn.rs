@@ -104,25 +104,65 @@ tokio::task_local! {
     static TEST_LATCH: crate::cooldown::CooldownLatch;
 }
 
-fn in_cooldown(provider: ProviderKind) -> bool {
-    #[cfg(test)]
-    if let Ok(latched) = TEST_LATCH.try_with(|latch| latch.latched_until(provider.name()).is_some()) {
-        return latched;
-    }
-    crate::cooldown::CooldownLatch::system().latched_until(provider.name()).is_some()
+/// #2802 — how a native provider stands with the shared cooldown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Not latched.
+    Ready,
+    /// Latched, but its due probe is claimed by this turn: the turn runs on
+    /// it, and the claim travels into the chain the turn dispatches through
+    /// (`cooldown::with_probe_claim`), whose success clears the latch.
+    Probing,
+    /// Latched with no probe to spend before the stated reset.
+    Latched,
 }
 
-/// #2802 — the native provider to run a turn on instead of `provider`: the
-/// other one of Claude and Codex, when `provider` is latched in the shared
-/// cooldown (a quota wall, an outage) and the other is not. The cooldown is
-/// the one the fallback chain writes, so this follows its verdict exactly.
-fn cooldown_failover(provider: ProviderKind) -> Option<ProviderKind> {
+/// `provider`'s standing, claiming its due probe if there is one. The claim
+/// is exclusive, so at most one turn per probe interval runs a latched
+/// provider; the rest fail over.
+fn standing(provider: ProviderKind) -> Standing {
+    let read = |latch: &crate::cooldown::CooldownLatch| {
+        let name = provider.name();
+        if latch.latched_until(name).is_none() {
+            Standing::Ready
+        } else if latch.claim_probe(name) {
+            Standing::Probing
+        } else {
+            Standing::Latched
+        }
+    };
+    #[cfg(test)]
+    if let Ok(standing) = TEST_LATCH.try_with(|latch| read(latch)) {
+        return standing;
+    }
+    read(&crate::cooldown::CooldownLatch::system())
+}
+
+/// #2802 — which native provider runs a turn the conversation would give to
+/// `provider`, and whether running it spends a due cooldown probe.
+///
+/// A latched provider (a quota wall, an outage) hands the turn to the other
+/// one of Claude and Codex when that is usable — unless its own probe is
+/// due, in which case the turn IS the probe: a provider whose usage came
+/// back early is used again within one probe interval instead of being held
+/// until its stated reset days out. The cooldown is the one the fallback
+/// chain writes and probes, so this follows its verdict exactly.
+fn cooldown_failover(provider: ProviderKind) -> (Option<ProviderKind>, bool) {
     let other = match provider {
         ProviderKind::Claude => ProviderKind::Codex,
         ProviderKind::Codex => ProviderKind::Claude,
-        _ => return None,
+        _ => return (None, false),
     };
-    (in_cooldown(provider) && !in_cooldown(other)).then_some(other)
+    match standing(provider) {
+        Standing::Ready => (None, false),
+        Standing::Probing => (None, true),
+        Standing::Latched => match standing(other) {
+            Standing::Ready => (Some(other), false),
+            Standing::Probing => (Some(other), true),
+            // Nothing better to run on: the turn stays on its own provider.
+            Standing::Latched => (None, false),
+        },
+    }
 }
 
 /// The per-conversation queue that text turns and native phone turns share
@@ -368,11 +408,15 @@ where
     // this turn runs on a fresh session of the other provider, bootstrapped
     // with the transcript like any new session. The binding is left alone,
     // so the conversation resumes its own session once the cooldown ends.
-    let failover = provider.and_then(cooldown_failover);
+    // A latched provider whose probe is due runs the turn itself (`probing`),
+    // which is how an early recovery is noticed before the stated reset.
+    let (failover, probing) = provider.map_or((None, false), cooldown_failover);
     // #2812 — no explicit selection, no other native provider to fail over
     // to, and the native provider is down: fall back for this turn exactly
-    // as the legacy (Discord) route does.
+    // as the legacy (Discord) route does. A claimed probe is not "down": it
+    // is this turn's one chance to see the provider recover.
     let fall_back = failover.is_none()
+        && !probing
         && selection.is_none()
         && ready.zip(provider).is_some_and(|(ready, native)| !ready(native));
     let history = if binding.is_none() || failover.is_some() || fall_back {
@@ -416,6 +460,10 @@ where
             bound = binding.is_some(),
             "native provider in cooldown; running this turn on a fresh session of the other provider");
     }
+    if probing {
+        tracing::info!(turn_id = %turn.turn_id(), provider = provider.name(),
+            "cooldown probe due; this turn runs the latched provider and clears the latch if it answers");
+    }
     // Only a turn on the conversation's own provider creates its binding.
     let bind_new = binding.is_none() && failover.is_none();
     let session = NativeSession::from_id(
@@ -452,7 +500,13 @@ where
             account = %account, conversation = %conversation, thread = ?chat.thread_id(),
             handler_dispatched_at_ms, "surface native turn handler dispatched");
     }
-    let run = CURRENT.scope(Arc::clone(&session), answer(prompt));
+    // The claim travels with the turn: the chain inside `answer` checks the
+    // same latch, and must spend this turn's probe rather than skip the
+    // provider the turn was routed to (#2802).
+    let run = crate::cooldown::with_probe_claim(
+        probing.then(|| provider.name()),
+        CURRENT.scope(Arc::clone(&session), answer(prompt)),
+    );
     let answered = match cancel {
         Some(token) => tokio::select! {
             biased;
@@ -674,13 +728,64 @@ mod cooldown_failover_tests {
         let dir = tempfile::tempdir().unwrap();
         let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
         TEST_LATCH.scope(latch.clone(), async {
-            assert_eq!(cooldown_failover(ProviderKind::Claude), None);
+            assert_eq!(cooldown_failover(ProviderKind::Claude), (None, false));
             latch.latch("claude", chrono::Utc::now() + chrono::Duration::hours(1), "quota");
-            assert_eq!(cooldown_failover(ProviderKind::Claude), Some(ProviderKind::Codex));
-            assert_eq!(cooldown_failover(ProviderKind::Codex), None);
+            assert_eq!(cooldown_failover(ProviderKind::Claude), (Some(ProviderKind::Codex), false));
+            assert_eq!(cooldown_failover(ProviderKind::Codex), (None, false));
             latch.latch("codex", chrono::Utc::now() + chrono::Duration::hours(1), "quota");
-            assert_eq!(cooldown_failover(ProviderKind::Claude), None, "nothing better to run on");
-            assert_eq!(cooldown_failover(ProviderKind::Qwen), None);
+            assert_eq!(cooldown_failover(ProviderKind::Claude), (None, false), "nothing better to run on");
+            assert_eq!(cooldown_failover(ProviderKind::Qwen), (None, false));
+        }).await;
+    }
+
+    /// Bring `provider`'s next probe forward, as the probe interval passing
+    /// does.
+    fn make_probe_due(latch: &CooldownLatch, provider: &str) {
+        let path = latch.path();
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        raw[provider]["probe_after"] = serde_json::json!(chrono::Utc::now() - chrono::Duration::seconds(1));
+        std::fs::write(path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    }
+
+    /// #2802 — Claude's usage can come back before the stated reset, so a
+    /// latched provider is not simply failed over forever: when its probe is
+    /// due the turn runs on it, and the claim that decision took is the one
+    /// the chain inside the turn spends — otherwise the chain would find the
+    /// claim gone and skip the provider the turn was routed to.
+    #[tokio::test]
+    async fn a_due_probe_runs_the_latched_provider_and_hands_its_claim_to_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("data.db")).unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", chrono::Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        let claude = &RecordingNativeProvider::new(ProviderKind::Claude);
+        let codex = &RecordingNativeProvider::new(ProviderKind::Codex);
+        let opts = &crate::reasoner::triage_opts(None);
+        let chat = discord_channel();
+        let selected = || Ok(Some(ProviderKind::Claude));
+        let request = |turn: &'static SurfaceTurnRef| SurfaceTurnRequest {
+            turn, history: "user: before", current: "hi", cwd: "/wiki",
+        };
+        let early: &'static SurfaceTurnRef = Box::leak(Box::new(SurfaceTurnRef::new(chat.clone(), "early").unwrap()));
+        let due: &'static SurfaceTurnRef = Box::leak(Box::new(SurfaceTurnRef::new(chat.clone(), "due").unwrap()));
+        let latch_ref = &latch;
+        TEST_LATCH.scope(latch.clone(), async {
+            // Before the probe is due the turn fails over to Codex.
+            run_surface_turn(&store, request(early), selected, None, |prompt| async move {
+                assert_eq!(CURRENT.try_with(|s| s.provider()).unwrap(), ProviderKind::Codex);
+                codex.call(opts, &prompt).await
+            }).await.unwrap();
+            assert!(claude.calls().is_empty());
+
+            make_probe_due(latch_ref, "claude");
+            run_surface_turn(&store, request(due), selected, None, |prompt| async move {
+                assert_eq!(CURRENT.try_with(|s| s.provider()).unwrap(), ProviderKind::Claude,
+                    "a due probe runs the latched provider");
+                assert!(latch_ref.claim_probe("claude"), "the chain spends this turn's claim");
+                assert!(!latch_ref.claim_probe("claude"), "and one claim is one probe");
+                claude.call(opts, &prompt).await
+            }).await.unwrap();
+            assert_eq!(claude.calls().len(), 1);
         }).await;
     }
 }
