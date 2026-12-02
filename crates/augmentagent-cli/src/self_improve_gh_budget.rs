@@ -22,6 +22,8 @@ const RATE_LIMIT_TTL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 struct TickReads {
     entries: Mutex<HashMap<String, (Instant, String)>>,
+    /// #2929: GitHub requests this tick has made, for the per-tick budget.
+    spent: std::sync::atomic::AtomicU64,
 }
 
 tokio::task_local! {
@@ -117,6 +119,165 @@ where
     Ok(name)
 }
 
+/// #2929: the name GitHub serves the repository under now. After a transfer
+/// or rename the operator alias policy keeps the canonical name (stored
+/// workflow state is keyed by it), so requests built from the canonical name
+/// only work through GitHub's redirect, which ends if the old name is ever
+/// taken again. Evidence reads address this name; keys stay canonical.
+static API_NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+pub(super) fn note_api_repository(canonical: &str, github: &str) {
+    API_NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(HashMap::new).insert(canonical.to_owned(), github.to_owned());
+}
+
+pub(super) fn api_repository(canonical: &str) -> String {
+    API_NAMES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref().and_then(|names| names.get(canonical).cloned()).unwrap_or_else(|| canonical.to_owned())
+}
+
+/// #2929: what the worker may spend on hosted CI evidence. The counter takes
+/// every `gh` command the worker runs and every request the evidence reader
+/// reports; the limits gate evidence reads, which are nearly all of the
+/// volume. One login's 5,000 requests an hour are shared with the merge
+/// train and every other agent, so the worker stops at half of it.
+pub(super) const DEFAULT_HOUR_BUDGET: u64 = 2_500;
+const HOUR_BUDGET_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_HOUR_BUDGET";
+/// One tick (a builder tick or one reconciliation sweep).
+pub(super) const DEFAULT_TICK_BUDGET: u64 = 300;
+const TICK_BUDGET_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_TICK_BUDGET";
+/// Below this many remaining REST core requests no evidence is read at all.
+pub(super) const DEFAULT_EVIDENCE_FLOOR: u64 = 150;
+const EVIDENCE_FLOOR_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_EVIDENCE_FLOOR";
+const SPEND_FILE_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_SPEND_FILE";
+const HOUR_MS: i64 = 60 * 60 * 1_000;
+const SPEND_SAVE_MS: i64 = 15_000;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    pub hour: u64,
+    pub tick: u64,
+    pub floor: u64,
+}
+
+impl Limits {
+    fn from_env() -> Self {
+        let setting = |key: &str, default: u64| std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        // Unit tests share one process and thousands of scripted commands.
+        let unlimited = |default: u64| if cfg!(test) { u64::MAX } else { default };
+        Self {
+            hour: setting(HOUR_BUDGET_ENV, unlimited(DEFAULT_HOUR_BUDGET)),
+            tick: setting(TICK_BUDGET_ENV, unlimited(DEFAULT_TICK_BUDGET)),
+            floor: setting(EVIDENCE_FLOOR_ENV, DEFAULT_EVIDENCE_FLOOR),
+        }
+    }
+}
+
+/// Requests made in the current clock hour. Kept on disk so a restart (a
+/// deploy restarts the worker several times an hour) does not start a new
+/// allowance; unreadable state is an empty hour. Only a worker tick writes
+/// the file: a one-shot command (a submission, a dry run, a refused target)
+/// counts in memory and leaves the state directory as it found it.
+#[derive(Default)]
+pub(super) struct Spend {
+    path: Option<PathBuf>,
+    window_start_ms: i64,
+    count: u64,
+    saved_at_ms: i64,
+}
+
+impl Spend {
+    pub(super) fn open(path: Option<PathBuf>) -> Self {
+        let stored = path.as_ref().and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        Self {
+            window_start_ms: stored.as_ref().and_then(|v| v["window_start_ms"].as_i64()).unwrap_or(0),
+            count: stored.as_ref().and_then(|v| v["count"].as_u64()).unwrap_or(0),
+            path,
+            saved_at_ms: 0,
+        }
+    }
+    fn roll(&mut self, now_ms: i64) {
+        if self.window_start_ms == 0 || now_ms < self.window_start_ms || now_ms - self.window_start_ms >= HOUR_MS {
+            self.window_start_ms = now_ms;
+            self.count = 0;
+        }
+    }
+    pub(super) fn add(&mut self, requests: u64, now_ms: i64, persist: bool) {
+        self.roll(now_ms);
+        self.count = self.count.saturating_add(requests);
+        if persist && (now_ms - self.saved_at_ms).abs() >= SPEND_SAVE_MS {
+            self.save(now_ms);
+        }
+    }
+    fn save(&mut self, now_ms: i64) {
+        self.saved_at_ms = now_ms;
+        let Some(path) = &self.path else { return };
+        let body = serde_json::json!({"window_start_ms": self.window_start_ms, "count": self.count});
+        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let staged = path.with_extension("tmp");
+        if std::fs::write(&staged, body.to_string()).and_then(|()| std::fs::rename(&staged, path)).is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+    }
+    /// Why an evidence read must wait, if it must.
+    pub(super) fn refusal(&mut self, limits: Limits, remaining: Option<u64>, tick: u64, now_ms: i64, persist: bool) -> Option<String> {
+        self.roll(now_ms);
+        let why = if below_floor(remaining, limits.floor) {
+            format!("GitHub REST budget low ({} left, floor {}); hosted CI evidence deferred", remaining.unwrap_or_default(), limits.floor)
+        } else if self.count >= limits.hour {
+            format!("worker GitHub budget spent ({} of {} requests this hour); hosted CI evidence deferred", self.count, limits.hour)
+        } else if tick >= limits.tick {
+            format!("worker GitHub budget spent ({tick} of {} requests this tick); hosted CI evidence deferred", limits.tick)
+        } else {
+            return None;
+        };
+        if persist { self.save(now_ms); }
+        Some(why)
+    }
+}
+
+static SPEND: Mutex<Option<Spend>> = Mutex::new(None);
+
+fn spend_path() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var(SPEND_FILE_ENV) {
+        if !path.trim().is_empty() { return Some(PathBuf::from(path)); }
+    }
+    if cfg!(test) { return None; }
+    augmentagent_channel_core::state_dir::state_dir().map(|dir| dir.join("autopr-gh-spend.json"))
+}
+
+fn with_spend<T>(act: impl FnOnce(&mut Spend) -> T) -> T {
+    let mut spend = SPEND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    act(spend.get_or_insert_with(|| Spend::open(spend_path())))
+}
+
+/// Whether this code runs inside a worker tick. Only then may the request
+/// ledger and the evidence cache be written to the state directory.
+pub(super) fn in_tick() -> bool {
+    TICK.try_with(|_| ()).is_ok()
+}
+
+/// Requests the worker just made (the evidence reader reports its own).
+pub(super) fn spent(requests: u64) {
+    if requests == 0 { return; }
+    let _ = TICK.try_with(|tick| tick.spent.fetch_add(requests, std::sync::atomic::Ordering::Relaxed));
+    with_spend(|spend| spend.add(requests, chrono::Utc::now().timestamp_millis(), in_tick()));
+}
+
+/// Called by the command runner once per command. `rate_limit` is free.
+pub(super) fn count_command(cmd: &str, args: &[&str]) {
+    if cmd == gh_bin() && !matches!(args, ["auth", ..] | ["api", "rate_limit", ..]) {
+        spent(1);
+    }
+}
+
+/// `Some(reason)` when hosted CI evidence must not be read now.
+pub(super) fn evidence_refusal(remaining: Option<u64>) -> Option<String> {
+    let tick = TICK.try_with(|tick| tick.spent.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(0);
+    with_spend(|spend| spend.refusal(Limits::from_env(), remaining, tick, chrono::Utc::now().timestamp_millis(), in_tick()))
+}
+
 /// Source-issue labels for routing, from one open-issue inventory per tick.
 /// `None` for an issue this inventory does not contain (closed, or newer than
 /// the inventory); callers read that issue directly.
@@ -184,6 +345,16 @@ async fn core_remaining(root: &Path) -> Option<u64> {
 /// hosted CI reads (CI repair diagnosis) defer instead of spending them.
 const DEFAULT_MERGE_RESERVE: u64 = 400;
 const MERGE_RESERVE_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_MERGE_RESERVE";
+
+/// #2909: below this many remaining REST core requests the worker does not
+/// read main's CI at all; it yields the tick and leaves the rest to the
+/// merge path and to everything else on the login.
+pub(super) const DEFAULT_MAIN_CI_FLOOR: u64 = 500;
+const MAIN_CI_FLOOR_ENV: &str = "AUGMENTAGENT_AUTOPR_GH_MAIN_CI_FLOOR";
+
+pub(super) fn main_ci_floor() -> u64 {
+    std::env::var(MAIN_CI_FLOOR_ENV).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAIN_CI_FLOOR)
+}
 
 fn merge_reserve() -> u64 {
     std::env::var(MERGE_RESERVE_ENV).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MERGE_RESERVE)
@@ -307,6 +478,56 @@ mod tests {
         ] {
             assert!(!is_read(write), "{write:?}");
         }
+    }
+
+    /// #2929: the hour allowance survives a restart and ends with the hour.
+    #[test]
+    fn worker_budget_holds_evidence_reads_per_hour_per_tick_and_at_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.json");
+        let limits = Limits { hour: 100, tick: 40, floor: 150 };
+        let t0 = 1_800_000_000_000_i64;
+        let mut spend = Spend::open(Some(path.clone()));
+        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0, true), None);
+        assert_eq!(spend.refusal(limits, None, 0, t0, true), None, "an unreadable quota does not block");
+        assert!(spend.refusal(limits, Some(149), 0, t0, true).unwrap().contains("floor 150"));
+        assert!(spend.refusal(limits, Some(4_000), 40, t0, true).unwrap().contains("this tick"));
+        spend.add(99, t0 + 1_000, true);
+        assert_eq!(spend.refusal(limits, Some(4_000), 0, t0 + 2_000, true), None);
+        spend.add(1, t0 + 3_000, true);
+        assert!(spend.refusal(limits, Some(4_000), 0, t0 + 4_000, true).unwrap().contains("100 of 100 requests this hour"));
+        // A restart inside the hour keeps the count; the next hour is new.
+        let mut restarted = Spend::open(Some(path.clone()));
+        assert!(restarted.refusal(limits, Some(4_000), 0, t0 + 5_000, true).is_some(), "a restart is not a new allowance");
+        assert_eq!(restarted.refusal(limits, Some(4_000), 0, t0 + HOUR_MS, true), None);
+        // Outside a worker tick nothing is written, not even the directory.
+        let untouched = dir.path().join("state").join("spend.json");
+        let mut one_shot = Spend::open(Some(untouched.clone()));
+        one_shot.add(500, t0, false);
+        assert!(one_shot.refusal(limits, Some(4_000), 0, t0 + 1, false).is_some(), "it still counts in memory");
+        assert!(!untouched.parent().unwrap().exists(), "a one-shot command leaves no state behind");
+        std::fs::write(&path, b"{not json").unwrap();
+        assert_eq!(Spend::open(Some(path)).refusal(limits, Some(4_000), 0, t0, true), None);
+    }
+
+    #[test]
+    fn only_billable_github_commands_are_counted() {
+        let counted = |args: &[&str]| {
+            let before = with_spend(|spend| spend.count);
+            count_command(&gh_bin(), args);
+            with_spend(|spend| spend.count) - before
+        };
+        // Other tests add to the same counter, so only lower bounds hold.
+        assert!(counted(&["api", "repos/o/r/pulls/7"]) >= 1);
+        assert!(counted(&["pr", "list"]) >= 1);
+        let free = with_spend(|spend| spend.count);
+        count_command("git", &["push"]);
+        count_command(&gh_bin(), &["api", "rate_limit", "--jq", "."]);
+        count_command(&gh_bin(), &["auth", "token"]);
+        assert!(with_spend(|spend| spend.count) >= free);
+        assert_eq!(api_repository("unseen/name"), "unseen/name");
+        note_api_repository("fixture-old/name", "Fixture-New/Name");
+        assert_eq!(api_repository("fixture-old/name"), "Fixture-New/Name");
     }
 
     #[test]

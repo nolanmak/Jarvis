@@ -284,12 +284,10 @@ async fn sweep_inner(repo: &Path, provided: Option<&Value>, dry_run: bool) -> Re
     if candidates.is_empty() {
         return match unavailable_history {Some(error)=>Err(error),None=>Ok(())};
     }
-    let (ok, controller, _) = run(&gh_bin(), &["api", "user", "--jq", ".login"], repo).await?;
-    anyhow::ensure!(
-        ok && !controller.trim().is_empty(),
-        "controller identity unavailable"
-    );
-    let controller = controller.trim();
+    let controller = agent_claims::autoship_login(repo)
+        .await
+        .context("controller identity unavailable")?;
+    let controller = controller.as_str();
     let path = workflow::path();
     for number in reserve(&path, &repository, &candidates)? {
         let outcome:Result<()>=async {
@@ -400,6 +398,14 @@ mod tests {
         migration_fixture("cross-referenced","id_less_cross_references_do_not_block_obsolete_hold_readmission").await;
     }
     #[tokio::test]
+    async fn controller_login_is_read_once_per_process() {
+        migration_fixture("login-cached", "controller_login_is_read_once_per_process").await;
+    }
+    #[tokio::test]
+    async fn failed_controller_login_is_not_cached() {
+        migration_fixture("login-retry", "failed_controller_login_is_not_cached").await;
+    }
+    #[tokio::test]
     async fn predicted_refusal_is_readmitted_without_owner_readoption() {
         migration_fixture("readoption-required","predicted_refusal_is_readmitted_without_owner_readoption").await;
     }
@@ -418,12 +424,8 @@ mod tests {
         const CHILD: &str = "AUTOSHIP_LEGACY_READMISSION_FIXTURE";
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new()
-                .prefix("legacy-readmission-")
-                .tempdir_in("/tmp")
-                .unwrap();
-            // macOS /tmp is a symlink; the protected store refuses symlinked paths.
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("legacy-readmission-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(
                 &gh,
@@ -431,7 +433,11 @@ mod tests {
 import json,os,pathlib,sys
 r=pathlib.Path(os.environ['AUTOSHIP_LEGACY_READMISSION_FIXTURE']);a=sys.argv[1:]
 if a[:2]==['repo','view']: print('controller/repo')
-elif a[:2]==['api','user']: print('controller')
+elif a[:2]==['api','graphql'] and 'query=query AutoshipViewer { viewer { login } }' in a:
+ calls=r/'api-user-calls';n=len(calls.read_text().splitlines()) if calls.exists() else 0
+ with calls.open('a') as f:f.write('x\n')
+ if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='login-retry' and n==0:sys.exit(1)
+ print(json.dumps({'data':{'viewer':{'login':'controller'}}}))
 elif a[:1]==['api'] and '/timeline?' in a[1]:print((r/'timeline.json').read_text())
 elif a[:1]==['api'] and '/issues/' in a[1]:
  if os.environ.get('AUTOSHIP_LEGACY_READMISSION_CASE')=='owner-corrupt-late-peer' and a[1].endswith('/issues/7'):
@@ -517,6 +523,32 @@ else:sys.exit(2)
                 assert!(!root.join("edits").exists());
                 assert!(readoption_rows(&workflow::path()).is_empty(),"protected hold advertised readoption");
             }
+            return;
+        }
+        if matches!(case, "login-cached" | "login-retry") {
+            let calls = || {
+                std::fs::read_to_string(root.join("api-user-calls"))
+                    .unwrap_or_default()
+                    .lines()
+                    .count()
+            };
+            if case == "login-retry" {
+                let error = sweep(&root, Some(&inventory), false)
+                    .await
+                    .expect_err("failed login lookup was treated as an identity");
+                assert!(
+                    format!("{error:#}").contains("controller identity unavailable"),
+                    "{error:#}"
+                );
+                assert_eq!(calls(), 1);
+            }
+            sweep(&root, Some(&inventory), false).await.unwrap();
+            sweep(&root, Some(&inventory), false).await.unwrap();
+            assert_eq!(
+                calls(),
+                if case == "login-retry" { 2 } else { 1 },
+                "the viewer login lookup repeated after a successful lookup"
+            );
             return;
         }
         if case!="normal" {

@@ -62,6 +62,34 @@ pub(super) fn github(origin: &str) -> Result<Option<String>> {
     slug(lower.strip_suffix(".git").unwrap_or(&lower)).map(Some)
 }
 
+/// Whether a GitHub-reported `owner/name` names `repository` under the
+/// operator alias policy. A malformed policy or name never matches.
+pub(crate) fn same_repository(observed: &str, repository: &str) -> bool {
+    Policy::from_env().is_ok_and(|policy| policy.same(observed, repository))
+}
+
+/// The `<kind>` number of a GitHub URL that names `repository` under the
+/// operator alias policy.
+pub(crate) fn repository_url_number(url: &str, repository: &str, kind: &str) -> Option<u64> {
+    Policy::from_env().ok()?.url_number(url, repository, kind)
+}
+
+/// Every other `owner/name` the operator alias policy maps onto
+/// `repository`, for readers that compare GitHub's own repository names.
+pub(crate) fn repository_aliases(repository: &str) -> Vec<String> {
+    Policy::from_env().map(|policy| policy.aliases(repository)).unwrap_or_default()
+}
+
+/// The canonical `owner/name` for `repository` under the operator alias
+/// policy; a name with no alias is returned lower-cased and unchanged.
+pub(crate) fn canonical_name(repository: &str) -> Result<String> {
+    Policy::from_env()?.canonical(repository)
+}
+
+pub(crate) fn same_repository_url(url: &str, repository: &str, kind: &str, number: u64) -> bool {
+    repository_url_number(url, repository, kind) == Some(number)
+}
+
 pub(super) struct Policy {
     names: BTreeMap<String, String>,
     legacy_urls: BTreeMap<String, Vec<String>>,
@@ -102,6 +130,19 @@ impl Policy {
             }
         }
         Ok(Self { names, legacy_urls })
+    }
+    pub(super) fn aliases(&self, repository: &str) -> Vec<String> {
+        let Ok(canonical) = self.canonical(repository) else { return Vec::new() };
+        let mut names: Vec<String> = self
+            .names
+            .iter()
+            .filter(|(name, target)| **target == canonical && **name != canonical)
+            .map(|(name, _)| name.clone())
+            .collect();
+        if repository.to_ascii_lowercase() != canonical {
+            names.push(canonical);
+        }
+        names
     }
     pub(super) fn canonical(&self, name: &str) -> Result<String> {
         let name = slug(name)?;
@@ -147,6 +188,36 @@ impl Policy {
         ]
         .iter()
         .any(|url| digest(url) == hash)
+    }
+
+    /// Whether an observed `owner/name` names `repository`, directly or
+    /// through an operator alias (for example after a repository transfer).
+    pub(crate) fn same(&self, observed: &str, repository: &str) -> bool {
+        matches!(
+            (self.canonical(observed), self.canonical(repository)),
+            (Ok(observed), Ok(repository)) if observed == repository
+        )
+    }
+    /// The number in `https://github.com/<owner>/<name>/<kind>/<n>` when the
+    /// URL names `repository`, directly or through an operator alias.
+    pub(crate) fn url_number(&self, url: &str, repository: &str, kind: &str) -> Option<u64> {
+        const PREFIX: &str = "https://github.com/";
+        let rest = url
+            .get(..PREFIX.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+            .and_then(|_| url.get(PREFIX.len()..))?;
+        let parts: Vec<&str> = rest.split('/').collect();
+        let [owner, name, found, number] = parts.as_slice() else {
+            return None;
+        };
+        let parsed = number
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| number.parse::<u64>().ok())
+            .flatten()
+            .filter(|n| *n > 0 && n.to_string() == *number)?;
+        (found.eq_ignore_ascii_case(kind) && self.same(&format!("{owner}/{name}"), repository))
+            .then_some(parsed)
     }
 }
 
@@ -196,5 +267,60 @@ mod tests {
         ] {
             assert!(policy.origin(url).is_err());
         }
+    }
+
+    #[test]
+    fn transferred_repository_urls_and_names_match_the_canonical_identity() {
+        // Jarvis moved from nolanmak to Ship-Systems; the canonical identity
+        // (and all retained state) stays nolanmak/jarvis.
+        let policy = Policy::parse(
+            r#"{"nolanmak/jarvis":["https://github.com/nolanmak/MyAgentAssistant.git","https://github.com/Ship-Systems/Jarvis.git"]}"#,
+        )
+        .unwrap();
+        for observed in ["Ship-Systems/Jarvis", "nolanmak/Jarvis", "NOLANMAK/MYAGENTASSISTANT"] {
+            assert!(policy.same(observed, "nolanmak/jarvis"), "{observed}");
+        }
+        assert!(!policy.same("Ship-Systems/Other", "nolanmak/jarvis"));
+        assert_eq!(
+            policy.aliases("nolanmak/jarvis"),
+            vec!["nolanmak/myagentassistant".to_string(), "ship-systems/jarvis".to_string()]
+        );
+        assert!(Policy::parse("").unwrap().aliases("nolanmak/jarvis").is_empty());
+        assert!(!policy.same("not a slug", "nolanmak/jarvis"));
+        assert_eq!(
+            policy.url_number("https://github.com/Ship-Systems/Jarvis/issues/2412", "nolanmak/jarvis", "issues"),
+            Some(2412)
+        );
+        assert_eq!(
+            policy.url_number("https://github.com/nolanmak/Jarvis/pull/7", "nolanmak/jarvis", "pull"),
+            Some(7)
+        );
+        assert_eq!(
+            policy.url_number("HTTPS://GITHUB.COM/ship-systems/jarvis/PULL/7", "nolanmak/jarvis", "pull"),
+            Some(7)
+        );
+        for (url, kind) in [
+            ("https://github.com/Ship-Systems/Jarvis/pull/7", "issues"),
+            ("https://github.com/Ship-Systems/Other/issues/7", "issues"),
+            ("https://github.com.evil.test/Ship-Systems/Jarvis/issues/7", "issues"),
+            ("https://github.com/Ship-Systems/Jarvis/issues/7/files", "issues"),
+            ("https://github.com/Ship-Systems/Jarvis/issues/+7", "issues"),
+            ("https://github.com/Ship-Systems/Jarvis/issues/07", "issues"),
+            ("https://github.com/Ship-Systems/Jarvis/issues/0", "issues"),
+            ("https://github.com/Ship-Systems/Jarvis/issues/7?x=1", "issues"),
+        ] {
+            assert_eq!(policy.url_number(url, "nolanmak/jarvis", kind), None, "{url}");
+        }
+        // Without an alias, a foreign owner is still a different repository.
+        let plain = Policy::parse("").unwrap();
+        assert!(!plain.same("Ship-Systems/Jarvis", "nolanmak/jarvis"));
+        assert_eq!(
+            plain.url_number("https://github.com/Ship-Systems/Jarvis/issues/1", "nolanmak/jarvis", "issues"),
+            None
+        );
+        assert_eq!(
+            plain.url_number("https://github.com/nolanmak/Jarvis/issues/1", "nolanmak/jarvis", "issues"),
+            Some(1)
+        );
     }
 }

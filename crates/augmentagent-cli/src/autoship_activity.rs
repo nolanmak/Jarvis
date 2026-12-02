@@ -296,7 +296,7 @@ mod tests {
     const START: i64 = 1_000_000;
 
     fn setup(stage: Stage) -> (tempfile::TempDir, WorkflowStore, Lease, Binding) {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-activity-").unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .args(args)
@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn unknown_workflow_cannot_gain_owner_intent_or_execution_activity() {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-activity-").unwrap();
         let mut store = WorkflowStore::open(&root.path().join("workflow.db")).unwrap();
         let error = store
             .set_owner_pause("owner/repo#77", "owner", 0, true, START)

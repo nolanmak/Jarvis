@@ -4,7 +4,7 @@ use augmentagent_channel_core::autoship_workflow_contract::WorkflowOutcome;
 
 async fn held(reason: &str, action: &str, expected: WorkflowOutcome) {
     let repo = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir_in("/tmp").unwrap();
+    let state = augmentagent_test_support::canonical_tempdir("hold-outcome-").unwrap();
     for args in [vec!["init", "-q"], vec!["-c", "user.name=Fixture", "-c",
         "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "-c",
         "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "original"],

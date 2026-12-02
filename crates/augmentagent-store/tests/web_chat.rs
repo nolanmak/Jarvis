@@ -369,3 +369,46 @@ fn web_chat_reset_session_is_refused_while_busy_and_drops_the_binding() {
         Err(WebChatError::ThreadNotFound)
     ));
 }
+
+#[test]
+fn web_chat_notice_is_a_done_jarvis_message_kept_out_of_fallback_history() {
+    let (_dir, store) = store();
+    let t = store.web_create_thread(None).unwrap();
+    let before = store.web_thread(&t.id).unwrap();
+    store.web_submit_turn(&t.id, "ask", "log in for me").unwrap();
+    let notice = store
+        .web_post_notice(&t.id, "Take over: http://handoff.example/one-time")
+        .unwrap();
+    assert!(notice.starts_with("notice:"), "{notice}");
+    // A done turn row, so the dashboard's turn watcher refreshes the open log.
+    let turn = store.web_turn(&notice).unwrap();
+    assert_eq!(turn.thread_id, t.id);
+    assert_eq!(turn.status, WebTurnStatus::Done);
+    let (role, text): (String, String) = store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT role, text FROM web_chat_messages WHERE turn_id=?1",
+                [&notice],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(role, "jarvis");
+    assert!(text.contains("one-time"));
+    assert_eq!(owner_count(&store, &notice), 1, "no owner message");
+    assert!(store.web_thread(&t.id).unwrap().changed_at >= before.changed_at);
+    // The one-time link never reaches the model as history.
+    store.web_submit_turn(&t.id, "next", "thanks").unwrap();
+    let history = store.web_fallback_history(&t.id, "next").unwrap();
+    assert!(history.contains("log in for me"));
+    assert!(!history.contains("one-time"), "{history}");
+    // Unknown threads and empty text are refused.
+    assert!(matches!(
+        store.web_post_notice("missing", "x"),
+        Err(WebChatError::ThreadNotFound)
+    ));
+    assert!(matches!(
+        store.web_post_notice(&t.id, "  "),
+        Err(WebChatError::BadRequest(_))
+    ));
+}

@@ -27,6 +27,12 @@ export interface WebTurn {
   finished_at: number | null;
 }
 
+/** A nag reminder's Acknowledge / Dismiss state on a loop post (#2817). */
+export interface LoopControl {
+  turn_id: string;
+  resolution: "acknowledged" | "dismissed" | "expired" | null;
+}
+
 export interface ThreadLog {
   messages: WebMessage[];
   turns: WebTurn[];
@@ -114,26 +120,79 @@ export class ReadDb {
     });
   }
 
-  /** Watcher query: latest web_turns.updated_at per thread, at or after `cursor`. */
-  turnsUpdatedSince(cursor: number): Array<{ thread_id: string; updated_at: number }> {
+  /** Reminder controls on the given loop posts; none before the daemon has migrated. */
+  loopControls(turnIds: string[]): LoopControl[] {
     return this.read([], () =>
       this.db
         .prepare(
-          `SELECT thread_id, max(updated_at) AS updated_at FROM web_turns
-           WHERE updated_at >= ? GROUP BY thread_id`,
+          `SELECT turn_id, resolution FROM web_loop_controls
+           WHERE turn_id IN (SELECT value FROM json_each(?))`,
         )
-        .all(cursor) as Array<{ thread_id: string; updated_at: number }>,
+        .all(JSON.stringify(turnIds)) as LoopControl[],
     );
   }
 
-  /** Watcher query: latest web_threads.changed_at at or after `cursor`, or null. */
-  threadsChangedSince(cursor: number): number | null {
+  /** Watcher query: every web_turns row updated at or after `cursor`. */
+  turnsUpdatedSince(cursor: number): Array<{ turn_id: string; thread_id: string; updated_at: number }> {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT turn_id, thread_id, updated_at FROM web_turns WHERE updated_at >= ?")
+        .all(cursor) as Array<{ turn_id: string; thread_id: string; updated_at: number }>,
+    );
+  }
+
+  /** Watcher query: every web_threads row changed at or after `cursor`. */
+  threadsChangedSince(cursor: number): Array<{ id: string; changed_at: number }> {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT id, changed_at FROM web_threads WHERE changed_at >= ?")
+        .all(cursor) as Array<{ id: string; changed_at: number }>,
+    );
+  }
+
+  /** One turn, or null (#activity). */
+  getTurn(turnId: string): (WebTurn & { thread_id: string }) | null {
     return this.read(null, () => {
       const row = this.db
-        .prepare("SELECT max(changed_at) AS changed_at FROM web_threads WHERE changed_at >= ?")
-        .get(cursor) as { changed_at: number | null };
-      return row.changed_at;
+        .prepare(`SELECT thread_id, ${TURN_COLUMNS} FROM web_turns WHERE turn_id = ?`)
+        .get(turnId) as (WebTurn & { thread_id: string }) | undefined;
+      return row ?? null;
     });
+  }
+
+  /** When the native runner claimed this turn, after any queue wait. */
+  nativeTurnStartedAt(threadId: string, turnId: string): number | null {
+    try {
+      const row = this.db.prepare(
+        `SELECT created_at_ms FROM surface_native_turns
+         WHERE platform = 'web' AND account_id = 'owner'
+           AND conversation_id = ? AND thread_id = '' AND turn_id = ?`,
+      ).get(threadId, `web:${turnId}`) as { created_at_ms: number } | undefined;
+      return row?.created_at_ms ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.message === "no such table: surface_native_turns") return null;
+      throw err;
+    }
+  }
+
+  /**
+   * The native session a web thread is bound to (`surface_conversations`,
+   * platform `web`, account `owner`), or null when unbound or the table is
+   * missing. Used to tail the provider's transcript for live activity.
+   */
+  nativeSession(threadId: string): { provider: string; session_id: string; cwd: string } | null {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT provider, native_session_id AS session_id, cwd FROM surface_conversations
+           WHERE platform = 'web' AND account_id = 'owner' AND conversation_id = ?
+           ORDER BY created_at_ms DESC LIMIT 1`,
+        )
+        .get(threadId) as { provider: string; session_id: string; cwd: string } | undefined;
+      return row ?? null;
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -7,15 +7,20 @@ import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
 import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
+import { fillApproval } from "./fillAsk";
+import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
+import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
+import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
   createThread,
   listApprovals,
   listThreads,
   resolveApproval,
+  resolveLoopReminder,
   resetSession,
   submitTurn,
   threadLog,
@@ -53,6 +58,8 @@ const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   turn_conflict: "That message was already sent with different text.",
   already_resolved: "Already resolved elsewhere.",
   text_too_large: "Message is over 32 KiB.",
+  file_too_large: "That file is over 20 MB.",
+  upload_not_found: "That file is no longer available.",
   thread_busy: "Jarvis is still working on this thread. Try again in a moment.",
   jarvis_offline: "Jarvis is offline right now.",
   web_disabled: "Jarvis web chat is not enabled on this server.",
@@ -95,9 +102,47 @@ export function platformLabel(p?: string): string {
 // Schemes a manual-send link may use; anything else (javascript:, data:) is dropped.
 const SAFE_LINK = /^(https?:|mailto:|sms:|tel:)/i;
 
-function approvalsLocals() {
-  const { actions } = listApprovals();
-  return { actions, shortTime, now: Date.now(), renderPlainText, stripDraftAnnotations, platformLabel };
+/** The bold line on an approval card. Email shows its subject. Chat cards
+ * show their conversation label ("iMessage: Charlotte"); a compose card's
+ * subject is its first draft, which would sit above the revised text and
+ * make a revision look like it did nothing, so it is not shown. */
+export function cardSubject(a: { platform?: string; subject?: string | null }): string | null {
+  const subject = (a.subject ?? "").trim();
+  if (!subject) return null;
+  const platform = a.platform || "gmail";
+  if (platform === "gmail" || platform === "email" || platform === "outlook") return subject;
+  return /^[A-Za-z][\w .-]{0,30}: /.test(subject) && subject.length <= 120 ? subject : null;
+}
+
+function approvalsLocals(freshId?: string) {
+  const { actions, scheduled } = listApprovals();
+  const now = Date.now();
+  const zone = ownerZone();
+  return {
+    actions,
+    scheduled,
+    shortTime,
+    now,
+    renderPlainText,
+    stripDraftAnnotations,
+    platformLabel,
+    cardRecipients,
+    cardSubject,
+    // #2818 — open needs-input asks on the card.
+    parseNeedsInput,
+    askLabel,
+    freshId,
+    // #2816 — the Schedule picker and send times, in the owner's zone.
+    schedulePresets: WEB_SCHEDULE_PRESETS,
+    zoneLabel: zoneAbbreviation(zone, now),
+    sendTime: (ms: number) => formatSendTime(ms, zone),
+    sendsIn: (ms: number) => sendsIn(ms, now),
+  };
+}
+
+/** Non-blank form text, else undefined. */
+function formText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
 
 /** htmx form posts send strings; the shared handlers want JSON booleans. */
@@ -115,7 +160,9 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
 
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
-  return { thread, rows: logRows(threadLog(db, threadId, {})), clockTime };
+  const log = threadLog(db, threadId, {});
+  const controls = db.loopControls([...new Set(log.messages.map((m) => m.turn_id))]);
+  return { thread, rows: logRows(log, controls), clockTime };
 }
 
 /**
@@ -203,9 +250,21 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
   }));
 
+  router.post("/web/turns/:id/loop", handle(async (req, res) => {
+    await resolveLoopReminder(String(req.params.id), req.body);
+    res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
+  }));
+
   router.post("/web/threads/:id/reset-session", handle(async (req, res) => {
     const { thread } = await resetSession(String(req.params.id));
     res.render("web/log", logLocals(db(), thread.id));
+  }));
+
+  router.post("/web/approvals/:id/fill", handle(async (req, res) => {
+    const actionId = String(req.params.id);
+    const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {
@@ -214,10 +273,16 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.post("/web/approvals/:id", handle(async (req, res) => {
     // An empty revise note box rides along with every verb; drop it.
-    const note = typeof req.body?.note === "string" && req.body.note.trim() ? req.body.note : undefined;
-    const { outcome } = await resolveApproval(String(req.params.id), { verb: req.body?.verb, note });
+    const note = formText(req.body?.note);
+    // #2816 — a preset chip posts `when`; the custom box posts `when_text`.
+    const when = formText(req.body?.when) ?? formText(req.body?.when_text);
+    const actionId = String(req.params.id);
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when });
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
-    res.render("web/approvals", { ...approvalsLocals(), oob: true, outcome: { ...outcome, link } });
+    // A revised card stays in the list with new text: mark it so it is
+    // highlighted and scrolled into view instead of looking unchanged.
+    const freshId = outcome.kind === "revised" ? actionId : undefined;
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link } });
   }));
 
   router.get("/web/palette", handle((req, res) => {

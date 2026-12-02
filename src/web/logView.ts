@@ -2,7 +2,7 @@
 // renders (spec §5.1 "failures are not messages", §5.4). Pure.
 
 import { renderMarkdown } from "./markdown.logic";
-import type { ThreadLog, WebMessage, WebTurn } from "./readDb";
+import type { LoopControl, ThreadLog, WebMessage, WebTurn } from "./readDb";
 
 export interface LogRow {
   turnId: string;
@@ -14,11 +14,14 @@ export interface LogRow {
   turn: WebTurn | null;
   cancellable: boolean;
   resettable: boolean;
+  /** A loop reminder's controls (#2817): `open` shows Acknowledge / Dismiss. */
+  reminder: "open" | "acknowledged" | "dismissed" | "expired" | null;
 }
 
 /** One row per turn, in message order. A failed or cancelled turn renders from its turn row. */
-export function logRows(log: ThreadLog): LogRow[] {
+export function logRows(log: ThreadLog, controls: LoopControl[] = []): LogRow[] {
   const turns = new Map(log.turns.map((t) => [t.turn_id, t]));
+  const reminders = new Map(controls.map((c) => [c.turn_id, c.resolution ?? "open"] as const));
   const rows = new Map<string, LogRow>();
   for (const m of log.messages) {
     let row = rows.get(m.turn_id);
@@ -33,6 +36,7 @@ export function logRows(log: ThreadLog): LogRow[] {
         turn: turn && status !== "done" ? turn : null,
         cancellable: status === "queued" || status === "running",
         resettable: status === "failed" && turn?.error_code === "uncertain_session",
+        reminder: reminders.get(m.turn_id) ?? null,
       };
       rows.set(m.turn_id, row);
     }
@@ -45,7 +49,7 @@ export function logRows(log: ThreadLog): LogRow[] {
   return [...rows.values()];
 }
 
-/** "9:41 AM" in the server's local time. */
+/** "9:41 AM" in the server's local time; the fallback until web.js shows the viewer's time. */
 export function clockTime(ms: number): string {
   return new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
 }

@@ -184,6 +184,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
@@ -690,6 +691,7 @@ async fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, Stri
     }
     // #2444: a GitHub write clears this tick's shared reads, before and after.
     gh_budget::observed(cmd, args);
+    gh_budget::count_command(cmd, args);
     let mut command = Command::new(cmd);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
     let child = command.spawn().with_context(|| format!("spawn {cmd}"))?;
@@ -989,12 +991,58 @@ async fn repo_owner_from_remote(repo_root: &Path) -> Option<String> {
 /// configured allowlist OR GitHub reports a write-access `authorAssociation`
 /// (`OWNER` / `MEMBER` / `COLLABORATOR`). Default-deny: an empty login or an
 /// unknown association is untrusted.
-fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+/// A GitHub login in one spelling. `gh` JSON names a GitHub App's bot
+/// `app/<slug>`; REST and the GraphQL viewer name it `<slug>[bot]`. Both
+/// become `<slug>[bot]`, which no user login can collide with.
+pub(crate) fn canonical_login(login: &str) -> String {
     let login = login.trim().to_ascii_lowercase();
+    match login.strip_prefix("app/") {
+        Some(slug) => format!("{slug}[bot]"),
+        None => login,
+    }
+}
+
+/// Whether two GitHub actor logins name the same account, for comparing
+/// GraphQL `Bot.login` (`<slug>`) with REST (`<slug>[bot]`) on records that
+/// other fields already bind, such as a merge receipt.
+pub(crate) fn same_github_actor(a: &str, b: &str) -> bool {
+    let bare = |login: &str| {
+        let login = canonical_login(login);
+        login.strip_suffix("[bot]").map(str::to_owned).unwrap_or(login)
+    };
+    let a = bare(a);
+    !a.is_empty() && a == bare(b)
+}
+
+/// Bodies of the comments a PR's author left on it, from `gh pr view --json
+/// author,comments`. `gh` names an App author `app/<slug>` but its comments
+/// `<slug>`, so the logins are compared as one actor.
+fn author_comment_bodies(raw: &str) -> Vec<String> {
+    let Ok(view) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(author) = view.pointer("/author/login").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    view["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.pointer("/author/login")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|login| same_github_actor(login, author))
+        })
+        .filter_map(|c| c["body"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+    let login = canonical_login(login);
     if login.is_empty() {
         return false;
     }
-    if allowlist.iter().any(|a| a == &login) {
+    if allowlist.iter().any(|a| canonical_login(a) == login) {
         return true;
     }
     matches!(
@@ -2094,12 +2142,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     continue;
                 }
                 let head = candidate_head.clone().unwrap_or_default();
-                let recorded = match serde_json::to_string(&record) { Ok(value) => value, Err(_) => continue };
+                // #2800: without strict protection GitHub reports a head that
+                // lacks main as CLEAN; ask whether a green one contains main.
+                let merge_state = match finalize::merge_state(row) {
+                    finalize::MergeState::Other if !heal && candidate.checks_green == Some(true) => {
+                        let contains = finalize::head_contains_main(repo_root, &repository, &head).await;
+                        let state = finalize::effective_merge_state(finalize::MergeState::Other, contains);
+                        if state == finalize::MergeState::Behind {
+                            info!(pr, "merge sweep: green head lacks current main; merging main in before merge");
+                        }
+                        state
+                    }
+                    state => state,
+                };
+                let Ok(recorded) = serde_json::to_string(&record) else {
+                    warn!(pr, "merge sweep skipped: opened-PR record not serializable"); continue;
+                };
                 // #2458: an uncarried update is authorized by the head it merged into.
                 let pending_carry = carry.as_ref().filter(|c| c.pending);
                 let authorized = pending_carry.map_or(head.as_str(), |c| c.reviewed_head.as_str());
                 let mut sweep_lease = match workflow::SweepGuard::acquire(&repository, issue, pr, branch, authorized, &recorded).await {
                     Ok(Some(lease)) => lease,
+                    // The lease logs which: busy, awaiting reverification, or a head/approval mismatch.
                     Ok(None) => { info!(pr, "merge sweep: workflow busy or approval evidence changed"); continue; }
                     Err(error) => { warn!(pr, "merge sweep lease unavailable: {error:#}"); continue; }
                 };
@@ -2111,7 +2175,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 // #2458: green but BEHIND main under strict protection. Merge
                 // main in with a merge commit; checks rerun on it and a later
                 // tick merges it once green. No worker slot, no model call.
-                if heal || finalize::step(candidate.checks_green, finalize::merge_state(row)) == finalize::Step::UpdateBranch {
+                if heal || finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch {
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2137,6 +2201,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 }
                 let Some(readied) = ready_for_merge(repo_root, pr,
                     row.get("isDraft").and_then(serde_json::Value::as_bool),||sweep_lease.validate_note_dispatch()).await else {
+                    warn!(pr, "merge sweep skipped: draft state unknown or `gh pr ready` refused; retrying next sweep");
                     continue;
                 };
                 // Codex: a check can go green-to-red without a new commit —
@@ -2170,7 +2235,10 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     }
                     continue;
                 }
-                let merge_intent = match sweep_lease.merge_intent() { Ok(intent) => intent, Err(_) => continue };
+                let merge_intent = match sweep_lease.merge_intent() {
+                    Ok(intent) => intent,
+                    Err(error) => { warn!(pr, "merge sweep skipped: merge intent unavailable: {error:#}"); continue; }
+                };
                 if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
                     warn!(pr, "merge sweep ownership/head changed before merge: {error:#}"); continue;
                 }
@@ -2258,9 +2326,18 @@ mod finalize;
 
 async fn checks_green(repo_root: &Path, pr: u64) -> Option<bool> {
     let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    match evidence.state.as_str() {
+    sweep_ci_verdict(&evidence.state, &evidence.reason)
+}
+
+/// The merge sweep's reading of hosted CI. A PR cut before main's CI policy
+/// changed reads "unknown" with a stale-policy reason (#2305): that is
+/// not-green-yet, so a BEHIND draft takes the nightly main-update step that
+/// fixes it. Any other unknown stays unknown and never updates or merges.
+fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
+    match state {
         "passed" => Some(true),
         "pending" | "failed" => Some(false),
+        "unknown" if ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" => Some(false),
         _ => None,
     }
 }
@@ -5191,7 +5268,7 @@ fn automerge_eligible(author: &str, owner: Option<&str>, authors_csv: Option<&st
         // list themselves too — no silent unions).
         Some(csv) => csv
             .split(',')
-            .any(|a| a.trim().eq_ignore_ascii_case(author.trim())),
+            .any(|a| canonical_login(a) == canonical_login(author)),
         None => matches!(owner, Some(o) if o.trim().eq_ignore_ascii_case(author.trim())),
     }
 }
@@ -7367,15 +7444,12 @@ async fn resume_draft_pr(
         &gh,
         // Only comments by the PR's author — the account the loop runs as —
         // so nobody else can plant "findings" in the QA prompt.
-        &[
-            "pr", "view", &pr.to_string(), "--json", "author,comments", "-q",
-            ".author.login as $me | [.comments[] | select(.author.login == $me) | .body]",
-        ],
+        &["pr", "view", &pr.to_string(), "--json", "author,comments"],
         repo_root,
     )
     .await
     {
-        Ok((true, out, _)) => serde_json::from_str(&out).unwrap_or_default(),
+        Ok((true, out, _)) => author_comment_bodies(&out),
         _ => Vec::new(),
     };
     let mut prior_qa = parse_qa_findings(&prior_comments);
@@ -14756,6 +14830,35 @@ for tool, arguments in [
     }
 
     #[test]
+    fn author_trust_matches_a_github_app_bot_in_every_api_spelling() {
+        // `gh` JSON spells an App's bot `app/<slug>`; REST and the GraphQL
+        // viewer spell it `<slug>[bot]`. One allowlist entry covers both.
+        let allow = vec!["autoship-app[bot]".to_string()];
+        assert!(author_is_trusted("app/autoship-app", "NONE", &allow));
+        assert!(author_is_trusted("Autoship-App[bot]", "CONTRIBUTOR", &allow));
+        let allow = vec!["app/autoship-app".to_string()];
+        assert!(author_is_trusted("autoship-app[bot]", "CONTRIBUTOR", &allow));
+        // A user with the App's slug as login is a different account.
+        assert!(!author_is_trusted("autoship-app", "NONE", &allow));
+        assert!(!author_is_trusted("app/other-app", "NONE", &allow));
+        assert!(same_github_actor("autoship-app", "autoship-app[bot]"));
+        assert!(same_github_actor("app/autoship-app", "Autoship-App[bot]"));
+        assert!(!same_github_actor("autoship-app", "other-app[bot]"));
+        assert!(!same_github_actor("", "[bot]"));
+    }
+
+    #[test]
+    fn prior_findings_come_only_from_the_pr_author_including_an_app() {
+        let view = |author: &str| serde_json::json!({"author":{"login":author},"comments":[
+            {"author":{"login":"autoship-app"},"body":"app note"},
+            {"author":{"login":"owner"},"body":"owner note"},
+            {"author":{"login":"stranger"},"body":"planted"}]}).to_string();
+        assert_eq!(author_comment_bodies(&view("app/autoship-app")), vec!["app note".to_string()]);
+        assert_eq!(author_comment_bodies(&view("owner")), vec!["owner note".to_string()]);
+        assert!(author_comment_bodies("not json").is_empty());
+    }
+
+    #[test]
     fn author_trust_denies_strangers_and_empty() {
         let allow = vec!["owner-login".to_string()];
         // A random public author with a non-write association is untrusted.
@@ -15039,6 +15142,17 @@ for tool, arguments in [
         ));
         // Blank allowlist falls back to the owner default.
         assert!(automerge_eligible("nolanmak", Some("nolanmak"), Some("  ")));
+    }
+
+    #[test]
+    fn automerge_allowlist_names_an_app_author_in_either_spelling() {
+        // An adopted PR's author comes from `gh` (`app/<slug>`); the
+        // allowlist may use the REST spelling (`<slug>[bot]`).
+        let csv = Some("owner,autoship-app[bot]");
+        assert!(automerge_eligible("app/autoship-app", Some("owner"), csv));
+        assert!(automerge_eligible("autoship-app[bot]", Some("owner"), csv));
+        assert!(!automerge_eligible("autoship-app", Some("owner"), csv));
+        assert!(!automerge_eligible("app/other-app", Some("owner"), csv));
     }
 
     #[test]
@@ -15556,7 +15670,7 @@ for tool, arguments in [
 
     #[tokio::test]
     async fn individual_hung_gate_is_stopped_without_deleting_candidate() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("hung-gate-").unwrap();
         std::fs::write(dir.path().join("candidate"), "keep work").unwrap();
         let result = run_sandboxed_bounded("/bin/sh", &["-c", "sleep 0.2; touch late-write"],
             dir.path(), &[("PATH".into(), "/usr/bin:/bin".into())], std::time::Duration::from_millis(20), &test_resource_audit(dir.path())).await;
@@ -18236,6 +18350,25 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         let run = src.find("async fn run_selected(").expect("run_once");
         let run_body = &src[run..run + src[run..].find("\n}\n").expect("end")];
         assert!(run_body.contains("independent.recorded_verdict()"), "the fresh lane records its verdict");
+    }
+
+    /// #2800: with strict protection off GitHub reports CLEAN for a head
+    /// that lacks main. The sweep must consult the head's main ancestry
+    /// before choosing merge over update-branch, or it either strands the
+    /// PR (merge refused forever) or merges a head never tested on main.
+    #[test]
+    fn sweep_takes_update_branch_for_a_green_head_lacking_main() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn merge_sweep_selected(").expect("the sweep");
+        let sweep = code_only(&src[start..start + src[start..].find("\n}\n").expect("end")]);
+        let ancestry = sweep.find("finalize::head_contains_main(").expect("the sweep reads main ancestry");
+        let effective = sweep.find("finalize::effective_merge_state(").expect("and folds it into the merge state");
+        let update = sweep.find("finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch")
+            .expect("update-branch is chosen from the effective state");
+        let lease = sweep.find("workflow::SweepGuard::acquire(").expect("the lease");
+        assert!(ancestry < effective && effective < lease && lease < update, "ancestry is read before the lease and the step");
+        assert!(!sweep.contains("finalize::step(candidate.checks_green, finalize::merge_state(row))"),
+            "GitHub's raw state alone cannot see a head behind main without strict protection");
     }
 
     /// TDD 3 / C3 (#1076) — a genuine Codex approval still unlocks the
@@ -23163,3 +23296,18 @@ mod ci_repair_tests;
 #[cfg(test)]
 #[path="self_improve_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+mod sweep_ci_verdict_tests {
+    use super::sweep_ci_verdict;
+    #[test]
+    fn stale_ci_policy_is_not_green_so_a_behind_draft_can_update_from_main() {
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_verdict("unknown", stale), Some(false));
+        assert_eq!(sweep_ci_verdict("unknown", "PR changed paths incomplete"), None);
+        assert_eq!(sweep_ci_verdict("unknown", ""), None);
+        assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
+        assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
+        assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+}

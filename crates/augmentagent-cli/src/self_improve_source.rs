@@ -301,8 +301,8 @@ mod tests {
         const CHILD: &str = "AUTOSHIP_ADOPTED_SOURCE_FIXTURE";
         let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
             use std::os::unix::fs::PermissionsExt;
-            let dir = tempfile::Builder::new().prefix("adopted-source-").tempdir_in("/tmp").unwrap();
-            let root = dir.path().canonicalize().unwrap();
+            let dir = augmentagent_test_support::canonical_tempdir("adopted-source-").unwrap();
+            let root = dir.path().to_path_buf();
             let gh = root.join("gh.py");
             augmentagent_test_support::write_executable(&gh, r#"#!/usr/bin/env python3
 import json,os,pathlib,sys

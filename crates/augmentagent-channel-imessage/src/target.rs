@@ -44,6 +44,16 @@ impl std::fmt::Display for TargetError {
                     "group chat has no exported chat guid, so it cannot be addressed"
                 )
             }
+            Self::ServiceUnsupported(s) if is_phone_service(s) => {
+                write!(
+                    f,
+                    "{s} conversations are not supported; only iMessage can be sent. \
+                     To send {s}, turn on Text Message Forwarding for the Mac on the \
+                     iPhone (Settings > Apps > Messages > Text Message Forwarding), \
+                     then set {}=1 on the agent",
+                    crate::config::ENV_SMS_ENABLED
+                )
+            }
             Self::ServiceUnsupported(s) => {
                 write!(
                     f,
@@ -55,6 +65,24 @@ impl std::fmt::Display for TargetError {
 }
 
 impl std::error::Error for TargetError {}
+
+/// #2283 — services the Mac relays through the paired iPhone (Text Message
+/// Forwarding). Sending to them needs the owner's explicit opt-in.
+pub const PHONE_SERVICES: [&str; 2] = ["SMS", "RCS"];
+
+fn is_phone_service(service: &str) -> bool {
+    PHONE_SERVICES.contains(&service)
+}
+
+/// How a service is named on approval cards, so the owner sees an SMS or
+/// RCS send before approving it.
+pub fn service_label(service: &str) -> String {
+    if is_phone_service(service) {
+        format!("{service} (Android)")
+    } else {
+        service.to_string()
+    }
+}
 
 /// The `chat_identifier` inside an `imessage:` thread id.
 pub fn conversation_identifier(thread_id: &str) -> Result<&str, TargetError> {
@@ -68,9 +96,21 @@ fn valid_handle(h: &str) -> bool {
 }
 
 /// Resolve where a reply on `thread_id` goes, using the bundle index.
+/// iMessage only; see [`resolve_target_for`] for SMS/RCS.
 pub fn resolve_target(
     thread_id: &str,
     conversations: &[Conversation],
+) -> Result<ImessageTarget, TargetError> {
+    resolve_target_for(thread_id, conversations, false)
+}
+
+/// [`resolve_target`], also accepting SMS and RCS conversations when
+/// `phone_services` is set (#2283). The target keeps the thread's service
+/// so the sender uses that service and the card can name it.
+pub fn resolve_target_for(
+    thread_id: &str,
+    conversations: &[Conversation],
+    phone_services: bool,
 ) -> Result<ImessageTarget, TargetError> {
     let identifier = conversation_identifier(thread_id)?;
     if !valid_handle(identifier) {
@@ -80,7 +120,9 @@ pub fn resolve_target(
         .iter()
         .find(|c| c.identifier == identifier)
         .ok_or(TargetError::UnknownConversation)?;
-    if conv.service != "iMessage" {
+    let allowed =
+        conv.service == "iMessage" || (phone_services && is_phone_service(&conv.service));
+    if !allowed {
         return Err(TargetError::ServiceUnsupported(conv.service.clone()));
     }
     let (target, kind) = if conv.is_group() {
@@ -198,6 +240,48 @@ mod tests {
                 Err(TargetError::ServiceUnsupported(svc.into()))
             );
         }
+    }
+
+    #[test]
+    fn sms_refusal_says_how_to_enable_it() {
+        let convs = [conv(PHONE, "SMS", &[PHONE])];
+        let msg = resolve_target(&format!("imessage:{PHONE}"), &convs)
+            .unwrap_err()
+            .to_string();
+        assert!(msg.starts_with("SMS conversations are not supported"), "{msg}");
+        assert!(msg.contains("Text Message Forwarding"), "{msg}");
+        assert!(msg.contains(crate::config::ENV_SMS_ENABLED), "{msg}");
+    }
+
+    #[test]
+    fn sms_and_rcs_resolve_with_their_service_when_enabled() {
+        for svc in ["SMS", "RCS"] {
+            let convs = [conv(PHONE, svc, &[PHONE])];
+            let t = resolve_target_for(&format!("imessage:{PHONE}"), &convs, true).unwrap();
+            assert_eq!(t.kind, ImessageTargetKind::Handle);
+            assert_eq!(t.target, PHONE);
+            assert_eq!(t.service, svc);
+        }
+        let mut g = conv("chat42", "SMS", &[PHONE, MAIL]);
+        g.chat_guid = Some("any;+;chat42".into());
+        let t = resolve_target_for("imessage:chat42", &[g], true).unwrap();
+        assert_eq!((t.kind, t.service.as_str()), (ImessageTargetKind::ChatGuid, "SMS"));
+    }
+
+    #[test]
+    fn other_services_stay_refused_even_when_phone_services_are_enabled() {
+        let convs = [conv(PHONE, "Jabber", &[PHONE])];
+        assert_eq!(
+            resolve_target_for(&format!("imessage:{PHONE}"), &convs, true),
+            Err(TargetError::ServiceUnsupported("Jabber".into()))
+        );
+    }
+
+    #[test]
+    fn service_label_names_android_services() {
+        assert_eq!(service_label("iMessage"), "iMessage");
+        assert_eq!(service_label("SMS"), "SMS (Android)");
+        assert_eq!(service_label("RCS"), "RCS (Android)");
     }
 
     #[test]

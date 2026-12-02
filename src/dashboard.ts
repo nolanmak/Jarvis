@@ -69,10 +69,13 @@ import {
   runCli,
 } from "./slackApi";
 import { requireApiKey } from "./apiV1";
-import { requireAuth } from "./security";
+import { accessModeEnabled, requireAuth } from "./security";
 import { createModelRouterRoutes } from "./modelRouterRoutes";
 import { createWebRoutes } from "./web/routes";
 import { createFragmentRoutes } from "./web/fragments";
+import { createReplayRoutes } from "./web/replay";
+import { createActivityRoutes } from "./web/activity";
+import { createLiveRoutes } from "./web/live";
 import { createPeopleRoutes } from "./web/people";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
@@ -158,6 +161,12 @@ router.use(createModelRouterRoutes());
 router.use(createWebRoutes());
 // GET / serves the Jarvis Dashboard app (#2717); legacy pages sit under "More".
 router.use(createFragmentRoutes());
+// A turn's TabAgent browser replay (#2845), loaded lazily by the log.
+router.use(createReplayRoutes());
+// A turn's live activity (tool calls, thinking, browser frame) for the loader.
+router.use(createActivityRoutes());
+// A running turn's TabAgent browser, live (#3090): an SSE proxy to the bridge.
+router.use(createLiveRoutes());
 // People / CRM view and relationship stats (#2797).
 router.use(createPeopleRoutes());
 
@@ -319,6 +328,15 @@ function fullNameValid(s: unknown): s is string {
 
 router.get("/repos", (_req, res) => {
   res.render("repos", { page: "repos" });
+});
+
+// #2806: tells the admin pages whether to show the API-key field. Gated by
+// requireAuth like everything here, so in Access mode the caller already
+// proved itself with an Access JWT, the loopback admit, or the key; the
+// owner's browser needs no key. Machine clients keep sending it.
+router.get("/api/auth/mode", (_req, res) => {
+  const access = accessModeEnabled();
+  res.json({ access, keyRequired: !access });
 });
 
 // JSON: allowlist + recent run history (key-gated).
