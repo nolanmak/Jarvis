@@ -346,6 +346,21 @@ fn load_thread(conn: &Connection, id: &str) -> WebChatResult<WebThread> {
     .ok_or(WebChatError::ThreadNotFound)
 }
 
+/// Bump a loop post's turn and thread so the page's change watcher refreshes
+/// it after its reminder controls changed.
+fn refresh_loop_control_turn(conn: &Connection, turn_id: &str, now: i64) -> WebChatResult<()> {
+    let thread_id: String = conn.query_row(
+        "UPDATE web_turns SET updated_at = ?2 WHERE turn_id = ?1 RETURNING thread_id",
+        params![turn_id, now],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
+        params![thread_id, now],
+    )?;
+    Ok(())
+}
+
 fn load_turn(conn: &Connection, turn_id: &str) -> WebChatResult<WebTurn> {
     conn.query_row(
         &format!("SELECT {TURN_COLS} FROM web_turns WHERE turn_id = ?1"),
@@ -779,7 +794,9 @@ impl Store {
     }
 
     /// Close a reminder's controls once and bump its turn so the page
-    /// refreshes. False when they were already closed.
+    /// refreshes. False when they were already closed. The compare-and-set
+    /// also elects the single caller allowed to resolve the post, so two
+    /// concurrent Acknowledge / Dismiss requests cannot each decide it.
     pub fn web_close_loop_control(
         &self,
         turn_id: &str,
@@ -794,16 +811,30 @@ impl Store {
             if closed == 0 {
                 return Ok(false);
             }
-            let thread_id: String = conn.query_row(
-                "UPDATE web_turns SET updated_at = ?2 WHERE turn_id = ?1 RETURNING thread_id",
-                params![turn_id, now],
-                |r| r.get(0),
-            )?;
-            conn.execute(
-                "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
-                params![thread_id, now],
-            )?;
+            refresh_loop_control_turn(conn, turn_id, now)?;
             Ok(true)
+        })
+    }
+
+    /// Overwrite controls this caller already closed with
+    /// [`Self::web_close_loop_control`]: `Some(resolution)` corrects what was
+    /// recorded (the nag cycle turned out to be closed elsewhere), `None`
+    /// reopens them (closing the cycle itself failed). Unconditional, because
+    /// only that caller reaches here — the compare-and-set locked everyone
+    /// else out of the row.
+    pub fn web_amend_loop_control(
+        &self,
+        turn_id: &str,
+        resolution: Option<WebLoopResolution>,
+    ) -> WebChatResult<()> {
+        let now = now_millis();
+        self.web_tx(|conn| {
+            conn.execute(
+                "UPDATE web_loop_controls SET resolution = ?2 WHERE turn_id = ?1",
+                params![turn_id, resolution.map(WebLoopResolution::as_str)],
+            )?;
+            refresh_loop_control_turn(conn, turn_id, now)?;
+            Ok(())
         })
     }
 

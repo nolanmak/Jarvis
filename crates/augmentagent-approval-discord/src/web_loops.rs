@@ -222,6 +222,12 @@ pub enum WebReminderOutcome {
 /// `turn_id`. Like the Discord buttons (and recorded under the same
 /// `loop_ack` / `loop_dismiss` verbs), it closes only the exact nag cycle the
 /// post was made for; a stale control is closed without touching the loop.
+///
+/// The controls are claimed first, before any decision is recorded and
+/// before the cycle is touched, so two concurrent requests for the same post
+/// cannot both decide it: the loser stops here, instead of logging a second,
+/// conflicting decision and overwriting the winner's resolution (its own nag
+/// close having found nothing left to do) with `expired`.
 pub fn resolve_web_reminder(
     store: &Store,
     turn_id: &str,
@@ -232,6 +238,14 @@ pub fn resolve_web_reminder(
     if control.resolution.is_some() {
         return Ok(WebReminderOutcome::AlreadyHandled);
     }
+    let claimed = if dismissed {
+        WebLoopResolution::Dismissed
+    } else {
+        WebLoopResolution::Acknowledged
+    };
+    if !store.web_close_loop_control(turn_id, claimed)? {
+        return Ok(WebReminderOutcome::AlreadyHandled);
+    }
     let ctx = DecisionContext {
         surface: WEB_LOOP_CHANNEL.into(),
         actor: "owner".into(),
@@ -240,7 +254,7 @@ pub fn resolve_web_reminder(
         revision: None,
     };
     let action_id = format!("{}@{}", control.loop_id, control.cycle_ms);
-    let rows = crate::interaction::local_decision(
+    let rows = match crate::interaction::local_decision(
         store,
         &ctx,
         &action_id,
@@ -248,14 +262,24 @@ pub fn resolve_web_reminder(
         "loop_reminder",
         "Reminder cycle control",
         || Ok(store.acknowledge_nag_cycle(&control.loop_id, control.cycle_ms)?),
-    )?;
-    let (resolution, outcome) = match (rows, dismissed) {
-        (0, _) => (WebLoopResolution::Expired, WebReminderOutcome::AlreadyHandled),
-        (_, true) => (WebLoopResolution::Dismissed, WebReminderOutcome::Dismissed),
-        (_, false) => (WebLoopResolution::Acknowledged, WebReminderOutcome::Acknowledged),
+    ) {
+        Ok(rows) => rows,
+        // Nothing was decided: give the controls back rather than leave the
+        // claim standing as a resolution that never happened.
+        Err(error) => {
+            store.web_amend_loop_control(turn_id, None)?;
+            return Err(error);
+        }
     };
-    if !store.web_close_loop_control(turn_id, resolution)? {
+    if rows == 0 {
+        // The cycle was closed elsewhere, or the loop stopped: correct the
+        // claim, which is the only resolution anyone recorded for this post.
+        store.web_amend_loop_control(turn_id, Some(WebLoopResolution::Expired))?;
         return Ok(WebReminderOutcome::AlreadyHandled);
     }
-    Ok(outcome)
+    Ok(if dismissed {
+        WebReminderOutcome::Dismissed
+    } else {
+        WebReminderOutcome::Acknowledged
+    })
 }

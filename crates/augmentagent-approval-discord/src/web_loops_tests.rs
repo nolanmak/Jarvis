@@ -249,3 +249,52 @@ async fn web_reminder_ack_and_dismiss_close_the_nag_cycle() {
     );
     assert!(resolve_web_reminder(&store, "no-such-turn", false).is_err());
 }
+
+/// Acknowledge and Dismiss racing for the same post: one of them decides it,
+/// and that decision is what the loop, the log and the thread all show — the
+/// loser must not record a second, conflicting decision, nor overwrite a
+/// successful acknowledgement with `expired`.
+#[tokio::test]
+async fn concurrent_web_reminder_controls_leave_exactly_one_decision() {
+    use augmentagent_store::web_chat::WebLoopResolution;
+    let (store, _f) = tmp_store();
+    let thread = store.web_create_thread(None).unwrap();
+    store
+        .create_user_loop_with_model("owner-1", "web", &web_loop_ref(&thread.id), 3600, "take meds",
+            None, None, None, None, true)
+        .unwrap();
+    let poster = Arc::new(WebAwareLoopPoster::new(Arc::clone(&store), None));
+    let scheduler = LoopScheduler::new(Arc::clone(&store), Arc::new(Runner), poster);
+    scheduler.tick().await.unwrap();
+    let turn = loop_turns(&store, &thread.id)[0].clone();
+
+    let outcomes: Vec<WebReminderOutcome> = [false, true]
+        .map(|dismissed| {
+            let store = Arc::clone(&store);
+            let turn = turn.clone();
+            std::thread::spawn(move || resolve_web_reminder(&store, &turn, dismissed).unwrap())
+        })
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+
+    let decided: Vec<WebReminderOutcome> =
+        outcomes.iter().copied().filter(|o| *o != WebReminderOutcome::AlreadyHandled).collect();
+    assert_eq!(decided.len(), 1, "exactly one request decides: {outcomes:?}");
+    let expected = match decided[0] {
+        WebReminderOutcome::Acknowledged => WebLoopResolution::Acknowledged,
+        _ => WebLoopResolution::Dismissed,
+    };
+    assert_eq!(
+        store.web_loop_control(&turn).unwrap().resolution,
+        Some(expected),
+        "the post shows what the winner did, not `expired`"
+    );
+    assert!(store.list_user_loops("owner-1").unwrap()[0].nag_cycle_ms.is_none());
+    let logged: i64 = store
+        .with_conn(|c| {
+            c.query_row("SELECT COUNT(*) FROM approval_history WHERE kind = 'loop_reminder'", [], |r| r.get(0))
+        })
+        .unwrap();
+    assert_eq!(logged, 1, "the loser records no conflicting decision");
+}

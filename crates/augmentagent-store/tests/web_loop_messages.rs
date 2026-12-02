@@ -97,6 +97,22 @@ fn web_reminder_controls_close_once_and_refresh_the_thread() {
         Some(WebLoopResolution::Acknowledged)
     );
     assert!(store.web_turn(&turn_id).unwrap().updated_at > before, "SSE refresh");
+
+    // Only the caller that won the claim writes it again: it corrects what it
+    // recorded, or gives the buttons back when its own decision failed.
+    store.web_amend_loop_control(&turn_id, Some(WebLoopResolution::Expired)).unwrap();
+    assert_eq!(
+        store.web_loop_control(&turn_id).unwrap().resolution,
+        Some(WebLoopResolution::Expired)
+    );
+    store.web_amend_loop_control(&turn_id, None).unwrap();
+    assert_eq!(store.web_loop_control(&turn_id).unwrap().resolution, None);
+    assert!(
+        store
+            .web_close_loop_control(&turn_id, WebLoopResolution::Dismissed)
+            .unwrap(),
+        "reopened controls can be claimed again"
+    );
     assert_eq!(WebLoopResolution::Dismissed.as_str(), "dismissed");
     assert_eq!(WebLoopResolution::Expired.as_str(), "expired");
 }
