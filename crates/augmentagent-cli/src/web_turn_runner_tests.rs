@@ -710,3 +710,68 @@ async fn web_turn_end_ends_the_turns_tabagent_session() {
         ]
     );
 }
+
+fn owner_message(store: &Store, turn_id: &str) -> String {
+    store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT text FROM web_chat_messages WHERE turn_id = ?1 AND role = 'owner'",
+                [turn_id],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn web_turns_hand_composer_attachments_to_the_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turns_hand_composer_attachments_to_the_model",
+        "WEB_TURN_ATTACH_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let handler = querier(&root, &provider);
+    let store = handler.conversation_store.clone().unwrap();
+    let uploads = root.join("web-uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    for (name, bytes) in [
+        (id.to_string(), b"png".to_vec()),
+        (format!("{id}.json"), br#"{"name":"shot.png","mime":"image/png","size":3}"#.to_vec()),
+    ] {
+        let path = uploads.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let runner = WebTurnRunner::with_uploads(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+        Some(uploads.clone()),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    let turn_id = "0193a000-0000-7000-8000-0000000000a1";
+
+    assert!(matches!(
+        runner.submit_with(&thread, turn_id, "", &["not-an-id".to_string()]),
+        Err(WebChatError::BadRequest(_))
+    ));
+    let submitted = runner.submit_with(&thread, turn_id, "", &[id.to_string()]).unwrap();
+    assert!(submitted.fresh);
+    assert_eq!(owner_message(&store, turn_id), "\u{1F4CE} shot.png");
+    let done = terminal(&store, turn_id).await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+
+    let seq = crate::web_attachments::turn_seq(turn_id);
+    let image = format!("/tmp/aa-img-{seq}-0.png");
+    let prompt = provider.calls().last().unwrap().prompt.clone();
+    assert!(prompt.contains(&format!("IMAGE: {image}")), "{prompt}");
+    assert!(!Path::new(&image).exists(), "the turn's copy is deleted when it ends");
+    assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0, "the staged upload is consumed");
+
+    let replay = runner.submit_with(&thread, turn_id, "", &[id.to_string()]).unwrap();
+    assert_eq!((replay.fresh, replay.status), (false, WebTurnStatus::Done), "a replay runs nothing");
+}

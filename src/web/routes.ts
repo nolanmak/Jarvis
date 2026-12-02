@@ -11,6 +11,7 @@ import { DaemonError } from "./errors";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
+import { createUploadRoutes, parseAttachments } from "./uploads";
 
 export const MAX_TEXT_BYTES = 32 * 1024;
 export const HEARTBEAT_MS = 25_000;
@@ -102,7 +103,7 @@ export function threadLog(db: ReadDb, threadId: string, query: { before?: unknow
   return db.threadLog(threadId, { before, limit: limit === undefined ? undefined : Math.min(limit, MAX_MESSAGE_LIMIT) });
 }
 
-/** Validates in Node first (413 before the socket), then turn.submit. */
+/** Validates in Node first (413 before the socket), then turn.submit. A message may be only attachments. */
 export function submitTurn(threadId: string, body: unknown): Promise<daemon.TurnResult> {
   const b = asBody(body);
   const turnId = b.turn_id;
@@ -112,8 +113,12 @@ export function submitTurn(threadId: string, body: unknown): Promise<daemon.Turn
   if (Buffer.byteLength(text, "utf8") > MAX_TEXT_BYTES) {
     throw new DaemonError("text_too_large", "Message is over 32 KiB");
   }
-  if (!text.trim()) throw badRequest("Message is empty");
-  return daemon.turnSubmit({ thread_id: threadId, turn_id: turnId, text });
+  const attachments = parseAttachments(b.attachments);
+  if (!text.trim() && attachments.length === 0) throw badRequest("Message is empty");
+  // Old daemons refuse unknown fields, so `attachments` is sent only when set.
+  return daemon.turnSubmit(
+    attachments.length ? { thread_id: threadId, turn_id: turnId, text, attachments } : { thread_id: threadId, turn_id: turnId, text },
+  );
 }
 
 export function cancelTurn(turnId: string): Promise<daemon.TurnResult> {
@@ -226,6 +231,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
     json(200, (req) => threadLog(db(), id(req), req.query as { before?: unknown; limit?: unknown })),
   );
   router.post("/api/web/threads/:id/turns", json(202, (req) => submitTurn(id(req), req.body)));
+  router.use(createUploadRoutes());
   router.post("/api/web/turns/:id/cancel", json(200, (req) => cancelTurn(id(req))));
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
