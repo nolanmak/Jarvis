@@ -347,6 +347,25 @@
     background: rgb(var(--j-solid)); color: #fff; transition: opacity .12s, transform .08s; }
   .j-send:disabled { opacity: .45; }
   .j-send:active { transform: scale(.94); }
+  .j-attach { display: grid; place-items: center; width: 36px; height: 36px; margin: 4px 0 4px -8px; flex: none; border-radius: 50%;
+    color: rgb(var(--j-muted)); transition: background .12s, color .12s; }
+  .j-attach:hover { background: rgb(var(--j-line) / .6); color: rgb(var(--j-fg)); }
+  .j-attach-list:not(:empty) { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .j-attach-chip { position: relative; display: flex; align-items: center; gap: 8px; max-width: 240px; padding: 4px 30px 4px 4px;
+    border-radius: 12px; background: rgb(var(--j-elev)); border: 1px solid rgb(var(--j-line)); font-size: 13px; }
+  .j-attach-chip.is-error { border-color: rgb(var(--j-danger)); }
+  .j-attach-chip.is-uploading { opacity: .6; }
+  .j-attach-thumb { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 8px; object-fit: cover;
+    background: rgb(var(--j-line) / .5); color: rgb(var(--j-muted)); }
+  .j-attach-meta { min-width: 0; line-height: 1.25; }
+  .j-attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: rgb(var(--j-fg)); }
+  .j-attach-sub { font-size: 11px; color: rgb(var(--j-faint)); }
+  .j-attach-chip.is-error .j-attach-sub { color: rgb(var(--j-danger)); }
+  .j-attach-remove { position: absolute; top: 50%; right: 4px; transform: translateY(-50%); display: grid; place-items: center;
+    width: 24px; height: 24px; border-radius: 50%; color: rgb(var(--j-muted)); }
+  .j-attach-remove:hover { background: rgb(var(--j-line) / .6); color: rgb(var(--j-fg)); }
+  .j-attach-remove .j-icon, .j-attach-thumb .j-icon { width: 16px; height: 16px; }
+  .j-composer.is-dragover .j-composer-box { border-color: rgb(var(--j-accent)); border-style: dashed; }
   .j-composer-hint { display: none; margin-top: 6px; text-align: center; font-size: 12px; color: rgb(var(--j-faint)); }
   .j-composer-error:not(:empty) { margin-bottom: 8px; }
   .j-composer-error .j-toast-msg { box-shadow: none; border: 1px solid rgb(var(--j-line)); border-left: 3px solid rgb(var(--j-danger)); animation: none; }
