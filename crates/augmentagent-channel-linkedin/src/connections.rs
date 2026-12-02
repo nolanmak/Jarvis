@@ -34,7 +34,10 @@ use tracing::{info, warn};
 
 use crate::api::LinkedInError;
 use crate::auth::LinkedInAuth;
-use augmentagent_wiki::{merge_person_page, slug_from_email, PersonPatch, WikiLayout};
+use augmentagent_wiki::{
+    get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
+    WikiLayout,
+};
 
 /// Connections returned per Voyager page. LinkedIn's relationships API is
 /// fixed at 40; exposed as a const so tests and the pager agree.
@@ -398,6 +401,8 @@ impl<'a> ConnectionSyncer<'a> {
         let mut start = start_offset;
         let mut backoff_strikes: u32 = 0;
         let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+        let mut index = IdentityIndex::build(self.layout)
+            .map_err(|e| LinkedInError::Config(format!("wiki index: {e}")))?;
 
         for page_no in 0..MAX_PAGES_PER_RUN {
             if page_no > 0 {
@@ -452,7 +457,7 @@ impl<'a> ConnectionSyncer<'a> {
                 if !seen_slugs.insert(slug.clone()) {
                     continue; // de-dupe within one run
                 }
-                let diff = self.apply_one(conn, &slug)?;
+                let diff = self.apply_one(&mut index, conn, &slug)?;
                 match diff.action.as_str() {
                     "create" => report.created += 1,
                     "update" => report.updated += 1,
@@ -471,18 +476,19 @@ impl<'a> ConnectionSyncer<'a> {
         Ok(report)
     }
 
-    /// Read existing page (if any), merge fill-blanks-only, optionally write.
+    /// Resolve the connection's page (#3183: an existing page holding this
+    /// LinkedIn identity wins over `new_slug`), merge fill-blanks-only,
+    /// optionally write.
     fn apply_one(
         &self,
+        index: &mut IdentityIndex,
         conn: &Connection,
-        slug: &str,
+        new_slug: &str,
     ) -> Result<ConnectionDiff, LinkedInError> {
-        let path: PathBuf = self
-            .layout
-            .people_dir()
-            .join(format!("{slug}.md"));
-        let existing = std::fs::read_to_string(&path).ok();
         let patch = connection_patch(conn, &self.today);
+        let target = get_or_create_person(self.layout, index, &patch, new_slug);
+        let (slug, path): (String, PathBuf) = (target.slug, target.path);
+        let existing = std::fs::read_to_string(&path).ok();
         let merged = merge_person_page(existing.as_deref(), &patch);
 
         let action = if !merged.changed {
@@ -505,7 +511,7 @@ impl<'a> ConnectionSyncer<'a> {
         Ok(ConnectionDiff {
             public_identifier: conn.public_identifier.clone(),
             name: conn.full_name(),
-            slug: slug.to_string(),
+            slug,
             action: action.to_string(),
             filled: merged.filled,
         })
@@ -644,6 +650,34 @@ mod tests {
         assert_eq!(r2.created, 0);
         assert_eq!(r2.noop, 1);
         assert_eq!(std::fs::read_to_string(&page).unwrap(), body);
+    }
+
+    /// #3183: a connection whose LinkedIn id is already on a page (under
+    /// any slug) fills that page instead of creating `<id>_at_linkedin.md`.
+    #[tokio::test]
+    async fn known_linkedin_identity_fills_the_existing_page() {
+        let (_d, l) = layout();
+        let existing = l.people_dir().join("jane-doe.md");
+        std::fs::write(
+            &existing,
+            "---\nkind: person\nidentities:\n  linkedin: jane-3\n---\n\n# Jane Doe\n",
+        )
+        .unwrap();
+        let api = FakeApi {
+            pages: Mutex::new(vec![vec![conn("jane-3", 1_700_000_000_000)]]),
+        };
+        let s = ConnectionSyncer {
+            api: &api,
+            layout: &l,
+            today: "2026-05-18".into(),
+            apply: true,
+        };
+        let r = s.run(SyncMode::Full, 0, noop_sleep).await.unwrap();
+        assert_eq!((r.created, r.updated), (0, 1));
+        assert_eq!(r.diffs[0].slug, "jane-doe");
+        assert_eq!(std::fs::read_dir(l.people_dir()).unwrap().count(), 1);
+        let body = std::fs::read_to_string(&existing).unwrap();
+        assert!(body.contains("- **Role:** Staff Engineer at Acme"), "{body}");
     }
 
     #[tokio::test]
