@@ -1440,11 +1440,100 @@ mod tests {
         // Not on the outbound allowlist: keyed on the chat identifier.
         let r = reason(compose(&f.store, &f.config, "#Trip planning", "hi", false));
         assert!(r.contains("allow-outbound chat777"), "{r}");
-        // A raw group identifier still points at the group syntax.
-        let r = reason(compose(&f.store, &f.config, "chat777", "hi", false));
-        assert!(r.contains("#<group title>"), "{r}");
         assert_eq!(pending_count(&f.store), 0);
         assert_eq!(f.store.list_imessage_outbox(10).unwrap().len(), 0);
+    }
+
+    // #3174 — a group by its members (repeated `--to`) or its thread id.
+
+    #[tokio::test]
+    async fn a_group_by_its_members_cards_and_approve_queues_its_chat_guid() {
+        let f = fixture();
+        f.store.allow_imessage_outbound("chat779").unwrap();
+        let q = format!("members:Jane Doe; {GROUP_MEMBER}");
+        let out = compose(&f.store, &f.config, &q, "meet you both at noon", false);
+        let ComposeOutcome::Card { action_id, email, recipient, .. } = out else {
+            panic!("expected Card, got {out:?}");
+        };
+        assert!(recipient.group);
+        assert_eq!(recipient.handle, "chat779");
+        assert_eq!(email.thread_id.as_deref(), Some("imessage:chat779"));
+        assert_eq!(email.to, format!("Jane Doe, {GROUP_MEMBER}"));
+        let mut approver = crate::test_support::approver_with_store(Arc::clone(&f.store));
+        approver.imessage = crate::imessage_send::ImessageSendConfig {
+            bundle_dir: f.config.bundle_dir.clone(),
+            send_enabled: true,
+            ..Default::default()
+        };
+        let out = approver.run_approve(&action_id).await;
+        assert!(matches!(out, ApprovalActionOutcome::Approved), "{out:?}");
+        let rows = f.store.list_imessage_outbox(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].target, "any;+;chat779");
+        assert_eq!(rows[0].target_kind, ImessageTargetKind::ChatGuid);
+        assert_eq!(rows[0].body, "meet you both at noon");
+    }
+
+    #[test]
+    fn a_group_by_members_in_any_order_or_by_thread_id_resolves() {
+        let f = fixture();
+        f.store.allow_imessage_outbound("chat777").unwrap();
+        let by_members = format!("members:{GROUP_MEMBER}; {PHONE2}; jane");
+        for q in [by_members.as_str(), "imessage:chat777", "chat777"] {
+            let out = compose(&f.store, &f.config, q, "hi", true);
+            let ComposeOutcome::Preview { recipient, target } = out else {
+                panic!("{q}: expected Preview, got {out:?}");
+            };
+            assert!(recipient.group, "{q}");
+            assert_eq!(recipient.handle, "chat777", "{q}");
+            assert_eq!(target.kind, ImessageTargetKind::ChatGuid, "{q}");
+            assert_eq!(target.target, "any;+;chat777", "{q}");
+        }
+        assert_eq!(pending_count(&f.store), 0);
+    }
+
+    #[test]
+    fn group_member_refusals_store_nothing() {
+        let f = fixture();
+        for id in ["chat777", "chat778", "chat780"] {
+            f.store.allow_imessage_outbound(id).unwrap();
+        }
+        // Nobody shares a group with exactly these people: never start one.
+        let r = reason(compose(&f.store, &f.config, "members:Jane; Pat New", "hi", false));
+        assert!(r.contains("no existing iMessage group"), "{r}");
+        // Exact membership: two of chat777's three members are not chat777,
+        // and two groups with the same members ask, naming their GUIDs.
+        let out = compose(&f.store, &f.config, &format!("members:Jane; {PHONE2}"), "hi", false);
+        let ComposeOutcome::Ambiguous { candidates, .. } = out else {
+            panic!("expected Ambiguous, got {out:?}");
+        };
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        assert!(candidates.iter().all(|c| !c.contains("Trip planning")), "{candidates:?}");
+        // Every member must resolve.
+        let r = reason(compose(&f.store, &f.config, "members:Jane; Nobody Here", "hi", false));
+        assert!(r.contains("Nobody Here"), "{r}");
+        let r = reason(compose(&f.store, &f.config, "members:Jane; No Phone", "hi", false));
+        assert!(r.contains("no iMessage identity"), "{r}");
+        // A group is not a member.
+        let r = reason(compose(&f.store, &f.config, "members:Jane; #Book club", "hi", false));
+        assert!(r.contains("people or handles"), "{r}");
+        assert_eq!(pending_count(&f.store), 0);
+        assert_eq!(f.store.list_imessage_outbox(10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn repeated_to_names_a_group_by_its_members() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: ComposeArgs,
+        }
+        let two = Cli::try_parse_from(["x", "--to", "Jane", "--to", GROUP_MEMBER, "--body", "hi"]).unwrap();
+        assert_eq!(two.args.query(), format!("members:Jane; {GROUP_MEMBER}"));
+        let one = Cli::try_parse_from(["x", "--to", "Jane", "--body", "hi"]).unwrap();
+        assert_eq!(one.args.query(), "Jane");
+        assert!(Cli::try_parse_from(["x", "--to", "a", "--to", "b", "--chat-guid", "g", "--body", "hi"]).is_err());
     }
 
     #[test]
