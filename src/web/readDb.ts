@@ -142,6 +142,21 @@ export class ReadDb {
     });
   }
 
+  /** When the native runner claimed this turn, after any queue wait. */
+  nativeTurnStartedAt(threadId: string, turnId: string): number | null {
+    try {
+      const row = this.db.prepare(
+        `SELECT created_at_ms FROM surface_native_turns
+         WHERE platform = 'web' AND account_id = 'owner'
+           AND conversation_id = ? AND thread_id = '' AND turn_id = ?`,
+      ).get(threadId, `web:${turnId}`) as { created_at_ms: number } | undefined;
+      return row?.created_at_ms ?? null;
+    } catch (err) {
+      if (err instanceof Error && err.message === "no such table: surface_native_turns") return null;
+      throw err;
+    }
+  }
+
   /**
    * The native session a web thread is bound to (`surface_conversations`,
    * platform `web`, account `owner`), or null when unbound or the table is

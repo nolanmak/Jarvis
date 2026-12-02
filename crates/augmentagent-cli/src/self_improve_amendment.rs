@@ -1434,7 +1434,7 @@ mod tests {
     async fn infrastructure_never_enters_amendment_even_after_repair_exhaustion() {
         for failure in ["unexpected_failure: infrastructure_failure: verifier unavailable",
             "alignment transport unavailable","constraint authority unavailable"] {
-            let (root,prepared)=fixture();let control=tempfile::tempdir_in("/tmp").unwrap();
+            let (root,prepared)=fixture();let control=augmentagent_test_support::canonical_tempdir("amendment-control-").unwrap();
             let database=control.path().join("workflow.db");
             for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
                 "-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","fixture"]] {

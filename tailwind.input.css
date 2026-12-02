@@ -238,6 +238,10 @@
   .j-live-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--j-danger)); animation: j-pulse 1.2s ease-in-out infinite; }
   .j-live-screen.is-live .j-live-badge { display: inline-flex; }
   .j-live-caption { font-size: 12px; color: rgb(var(--j-muted)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* #3090: the live stream panel; empty until a frame or a note arrives. */
+  .j-stream { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .j-stream:not(:has(> :not([hidden]))) { display: none; }
+  .j-stream-note { padding: 0; font-size: 12px; }
   .j-steps { display: flex; flex-direction: column; max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
   .j-steps:empty { display: none; }
   .j-step { display: grid; grid-template-columns: 22px 1fr; column-gap: 10px; position: relative; padding: 4px 0 8px; animation: j-fade .2s ease-out; }
@@ -372,6 +376,18 @@
   .j-revise { display: flex; flex-direction: column; gap: 8px; }
   .j-revise[hidden] { display: none; }
   .j-revise .j-btn-text { justify-content: center; }
+  /* #2818 needs-input asks on an approval card */
+  .j-asks { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 10px;
+    border-left: 3px solid rgb(var(--j-warn)); background: rgb(var(--j-warn) / .08); }
+  .j-asks-title { font-size: 13px; font-weight: 600; color: rgb(var(--j-warn)); }
+  .j-asks-list { display: flex; flex-direction: column; gap: 4px; font-size: 14px; overflow-wrap: anywhere; }
+  .j-asks-kind { font-weight: 600; }
+  .j-asks-fill > summary { list-style: none; justify-content: center; cursor: pointer; }
+  .j-asks-fill > summary::-webkit-details-marker { display: none; }
+  .j-asks-fields { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+  .j-asks-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: rgb(var(--j-muted)); overflow-wrap: anywhere; }
+  .j-asks-fields .j-btn-text { justify-content: center; }
+  .j-ask-warn { font-size: 13px; font-weight: 550; color: rgb(var(--j-warn)); }
   /* #2816 — Schedule picker, proposed send time, Scheduled section */
   .j-schedule { display: flex; flex-direction: column; gap: 8px; }
   .j-schedule[hidden] { display: none; }
