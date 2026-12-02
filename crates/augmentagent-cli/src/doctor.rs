@@ -1455,12 +1455,31 @@ fn check_build_vm_with(
         if let Some(status) = sandbox(path) {
             return sandbox_finding(&status);
         }
+        // The shared probe reads only an owner-private file. A config that
+        // still declares a non-v1 version is a gVisor config, so it must not
+        // fall back to the QEMU/KVM finding ("qemu or kernel missing").
+        if declares_non_v1(path) {
+            return Finding::error("build_vm",
+                "sandbox:config-invalid — runtime.json must be owner-private (0600); Codex builds are denied",
+                Some("chmod 600 <runtime.json>  # owned by this user, then rerun augmentagent doctor"));
+        }
     }
     let config = match runner {
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
     build_vm_finding(runner, &config, &kvm(), user)
+}
+
+/// True when the file parses as a JSON object whose `version` is present and
+/// not `1` (D9's migration switch). Missing, unreadable, unparsable or v1
+/// configs return false and keep today's finding.
+fn declares_non_v1(path: &std::path::Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|value| value.get("version").cloned())
+        .is_some_and(|version| version != 1)
 }
 
 fn sandbox_finding(status: &str) -> Finding {
@@ -2975,6 +2994,42 @@ mod tests {
         let finding = check_build_vm_with(&vm, |_| None, || { probed.set(true); missing.clone() }, "u");
         assert!(probed.get(), "v1 config skipped its KVM check");
         assert_eq!(finding.message, build_vm_finding(&vm, &VmConfigProbe::Missing, &missing, "u").message);
+    }
+
+    /// D8 — a config that declares v2 but is not owner-private is still a
+    /// gVisor config: doctor reports `config-invalid`, never the v1 KVM finding.
+    #[test]
+    fn v2_config_not_owner_private_reports_config_invalid_without_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()), sandbox_for_config,
+            || panic!("a v2 config probed /dev/kvm"), "u");
+        assert!(finding.message.starts_with("sandbox:config-invalid"), "{}", finding.message);
+        assert!(finding.message.contains("runtime.json must be owner-private (0600)"), "{}", finding.message);
+        assert_eq!(finding.severity, Severity::Error);
+        // A genuine v1 config, or one that does not parse, keeps the KVM finding.
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        for (name, body) in [("v1.json", serde_json::json!({"qemu": "/q", "kernel": "/k"}).to_string()),
+            ("v1-explicit.json", serde_json::json!({"version": 1}).to_string()), ("broken.json", "{not json".to_owned())] {
+            let path = root.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let probed = std::cell::Cell::new(false);
+            let runner = BuildRunner::Vm(path.clone());
+            let finding = check_build_vm_with(&runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
+            assert!(probed.get(), "{name}: v1 config skipped its KVM check");
+            assert!(!finding.message.starts_with("sandbox:"), "{name}: {}", finding.message);
+            assert_eq!(finding.message, build_vm_finding(&runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
+        }
+        let absent = BuildRunner::Vm(root.path().join("absent.json"));
+        let finding = check_build_vm_with(&absent, sandbox_for_config, || missing.clone(), "u");
+        assert!(finding.message.starts_with("config missing"), "{}", finding.message);
     }
 
     /// #1041 — doctor names each build-VM readiness state, with injected probes.
