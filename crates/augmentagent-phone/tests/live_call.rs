@@ -138,6 +138,42 @@ async fn delegation_reaches_existing_durable_queue_without_a_new_agent_turn() {
     drop(call);
     assert_eq!(f.store.phone_pending_dispatches().unwrap().len(), 1);
 }
+/// A provider may re-deliver a delegation event. The replay must not create a
+/// second task, be acknowledged again, or expire into a request to repeat a
+/// request that is already running.
+#[tokio::test(start_paused = true)]
+async fn duplicate_delegation_event_binds_one_task_and_one_acknowledgment() {
+    let f = fixture().await;
+    let mut call = LiveCall::new(f.service.clone(), &f.id, "session-test").unwrap();
+    call.event(&transcript()).unwrap();
+    let LiveAction::Queued { task_id, .. } = call.event(&delegation()).unwrap() else {
+        panic!("queue expected")
+    };
+    assert!(matches!(
+        call.event(&delegation()).unwrap(),
+        LiveAction::None
+    ));
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    assert!(
+        matches!(call.poll_delegations().unwrap(), LiveAction::None),
+        "a replayed delegation is neither acknowledged again nor asked to repeat"
+    );
+    let jobs = f.store.phone_pending_dispatches().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].task_id, task_id);
+    assert!(f.store.phone_start_dispatch(&f.id, &task_id).unwrap());
+    assert!(
+        !f.store.phone_start_dispatch(&f.id, &task_id).unwrap(),
+        "the duplicated event cannot produce a second native claim"
+    );
+    f.store
+        .phone_finish_dispatch(&f.id, &task_id, "Calendar is clear.")
+        .unwrap();
+    f.store.phone_dispatch_delivered(&f.id, &task_id).unwrap();
+    let results = call.pending_results().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].delegation_id, "del-test");
+}
 #[tokio::test]
 async fn missing_context_requests_clarification_without_creating_work() {
     let f = fixture().await;
