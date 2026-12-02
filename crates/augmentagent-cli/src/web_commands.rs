@@ -34,8 +34,26 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
     ("help", "help"),
 ];
 
+/// Whether `text` is one of this surface's commands. Pure, so the turn
+/// runner can ask it before any of it runs: a command may change state
+/// (`/model set`, `/yolo`) or kill a process (`!loops stop`), so it must
+/// not run for a turn that was cancelled while queued. Every command is
+/// recognised by its first token, which is what [`run`] dispatches on, so
+/// `run` answers whatever this accepts.
+pub(crate) fn is_command(text: &str) -> bool {
+    let text = text.trim();
+    is_help(text)
+        || is_model(text)
+        || is_search(text)
+        || is_loops(text)
+        || is_yolo(text)
+        || augmentagent_approval_discord::parse_journal_command(text).is_some()
+        || augmentagent_approval_discord::autoship::recognizes(text)
+}
+
 /// The reply to an owner command typed in web thread `thread_id` as turn
-/// `turn_id`, or `None` for ordinary text that goes to the model.
+/// `turn_id`. Called for text [`is_command`] accepted; it claims the turn
+/// before it runs anything and answers `None` when that claim fails.
 pub(crate) async fn run(
     querier: &crate::WikiQuerier,
     thread_id: &str,
@@ -72,26 +90,21 @@ pub(crate) async fn run(
 /// as a command and before the command runs, so a turn cancelled while it
 /// was queued performs none of the command's side effects (#2886). False
 /// means the turn is no longer queued and the command must not run; `run`
-/// then answers nothing and the runner's ordinary path, whose own swap
-/// fails the same way, ends the turn without a model call.
+/// then answers nothing and the runner leaves the already terminal
+/// (cancelled) row alone, with no model call.
 fn claim(store: &Store, turn_id: &str) -> bool {
     matches!(store.web_start_turn(turn_id), Ok(true))
 }
 
-/// Whether `text` is a command this surface answers, decided without
-/// running any of it. In a yolo thread that is every `/` or `!` word
-/// (#2219), answered there or refused.
+/// Whether `text` is a command this surface answers in this thread,
+/// decided without running any of it. A yolo thread answers [`is_command`]
+/// plus every other `/` or `!` word (#2219), refused there.
 fn recognizes(text: &str, yolo_thread: bool) -> bool {
     let first = text.split_whitespace().next();
-    if yolo_thread {
-        return first.is_some_and(|first| first.starts_with('/') || first.starts_with('!'));
+    if yolo_thread && first.is_some_and(|first| first.starts_with('/') || first.starts_with('!')) {
+        return true;
     }
-    is_help(text)
-        || matches!(first, Some("/yolo" | "/model" | "model" | "/search"))
-        || text == "!loops"
-        || text.starts_with("!loops ")
-        || augmentagent_approval_discord::parse_journal_command(text).is_some()
-        || augmentagent_approval_discord::autoship::recognizes(text)
+    is_command(text)
 }
 
 /// Run the command the turn has already been claimed for.
@@ -117,13 +130,13 @@ async fn dispatch(
     if is_help(text) {
         return Some(help());
     }
-    if matches!(first, Some("/model" | "model")) {
+    if is_model(text) {
         return model(querier, thread_id, &scope, text);
     }
-    if let Some(reply) = search(text, &scope) {
-        return Some(reply);
+    if is_search(text) {
+        return search(text, &scope);
     }
-    if text == "!loops" || text.starts_with("!loops ") {
+    if is_loops(text) {
         return Some(augmentagent_approval_discord::handle_process_command(text, true).await);
     }
     if let Some(cmd) = augmentagent_approval_discord::parse_journal_command(text) {
@@ -204,6 +217,22 @@ pub(crate) async fn journal(
 
 fn is_help(text: &str) -> bool {
     matches!(text, "help" | "/help" | "!help" | "commands")
+}
+
+fn is_model(text: &str) -> bool {
+    matches!(text.split_whitespace().next(), Some("/model" | "model"))
+}
+
+fn is_search(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/search")
+}
+
+fn is_loops(text: &str) -> bool {
+    text == "!loops" || text.starts_with("!loops ")
+}
+
+fn is_yolo(text: &str) -> bool {
+    text.split_whitespace().next() == Some("/yolo")
 }
 
 /// `/model` for the thread. A thread bound to a native session refuses a

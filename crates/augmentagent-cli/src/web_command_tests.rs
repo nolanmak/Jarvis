@@ -172,6 +172,29 @@ async fn web_help_lists_the_web_commands_without_a_model_call() {
     web.no_model_call();
 }
 
+/// A turn cancelled while it is still queued must not run its command: the
+/// selection `/model set` would have written stays unset.
+#[tokio::test]
+async fn web_command_cancelled_while_queued_never_runs() {
+    let Some(root) = isolated(
+        "web_command_tests::web_command_cancelled_while_queued_never_runs",
+        "WEB_COMMAND_CANCEL_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    // Nothing is awaited between submit and cancel, so on this
+    // current-thread runtime the spawned runner has not polled yet: the
+    // turn is cancelled while queued.
+    web.runner.submit(&web.thread, "set", "/model set claude").unwrap();
+    assert_eq!(web.runner.cancel("set").unwrap(), WebTurnStatus::Cancelled);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(web.store.web_turn("set").unwrap().status, WebTurnStatus::Cancelled);
+    let key = format!("web:{}", web.thread);
+    assert_eq!(SelectionStore::new(config_path()).selected(Some(&key)).unwrap(), None);
+    web.no_model_call();
+}
+
 #[tokio::test]
 async fn web_ordinary_text_still_reaches_the_model() {
     let Some(root) = isolated(

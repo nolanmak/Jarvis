@@ -621,15 +621,24 @@ pub trait QueryHandler: Send + Sync {
         None
     }
 
-    /// #2874 — an owner command typed in Jarvis Dashboard thread
-    /// `thread_id` as turn `turn_id`, asked before any model call. `Some`
-    /// is the reply, stored as the turn's answer; `None` sends the text to
-    /// the model.
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it hands the text to [`Self::web_owner_command`], and no
+    /// command runs until the turn is claimed.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted. `Some` is the reply,
+    /// stored as the turn's answer.
     ///
-    /// An implementation must claim the turn (`queued → running`) once it
-    /// recognizes a command and before running it, and answer `None` when
-    /// that claim fails, so a turn cancelled while it was queued performs
-    /// none of the command's side effects (#2886).
+    /// Because a command may change state, an implementation must claim the
+    /// turn (`queued → running`) once it recognizes one and before running
+    /// it, and answer `None` when that claim fails, so a turn cancelled
+    /// while it was queued performs none of the command's side effects
+    /// (#2886).
     async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }

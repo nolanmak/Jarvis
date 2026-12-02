@@ -7,8 +7,10 @@
 //! it; inside the answer closure a global semaphore caps concurrent web
 //! turns, then `queued → running` is compared-and-swapped (a failed swap
 //! means the turn was cancelled). Exactly one terminal write follows. An
-//! owner command (#2874) is answered before all of this, with no model call;
-//! its handler takes the same swap before it runs the command (#2886).
+//! owner command (#2874) is answered before all of this, with no model
+//! call, but only after the same `queued → running` swap, which its handler
+//! takes before it runs the command, so a cancelled command never runs
+//! (#2886).
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,13 +134,10 @@ impl WebTurnRunner {
     }
 
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
-        // #2874 — an owner command is answered without a model call. The
-        // handler claims the turn (`queued → running`) before it runs the
-        // command, so a reply here always belongs to a live turn: a turn
-        // cancelled while it was queued runs nothing and is answered with
-        // nothing (#2886).
-        if let Some(reply) = self.handler.web_owner_command(thread_id, turn_id, text).await {
-            return self.end(turn_id, WebTurnEnd::Done(&reply));
+        // #2874 — an owner command is answered without a model call, after
+        // the same claim, so a cancelled turn runs no command.
+        if self.handler.is_web_owner_command(text) {
+            return self.run_command(thread_id, turn_id, text).await;
         }
         // A yolo thread's turns go only to the unfiltered model. An
         // unreadable binding runs nothing rather than a normal turn.
@@ -239,6 +238,21 @@ impl WebTurnRunner {
                 let text: String = format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect();
                 self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::ProviderError, &text));
             }
+        }
+    }
+
+    /// Run the owner command and record its reply as the turn's answer. Its
+    /// handler takes the `queued → running` claim before it runs anything,
+    /// so `None` means the turn was cancelled while it was queued: the
+    /// command never ran, changed no state and killed no process, and the
+    /// row is already terminal, which makes the write below a no-op.
+    async fn run_command(&self, thread_id: &str, turn_id: &str, text: &str) {
+        match self.handler.web_owner_command(thread_id, turn_id, text).await {
+            Some(reply) => self.end(turn_id, WebTurnEnd::Done(&reply)),
+            None => self.end(
+                turn_id,
+                WebTurnEnd::Failed(WebTurnErrorCode::Internal, "owner command gave no reply"),
+            ),
         }
     }
 
