@@ -300,8 +300,9 @@ fn verify_v2_build_config(bytes:Vec<u8>,value:&serde_json::Value,root_uid:u32,la
 }
 
 /// D8: the gVisor smoke runs this exact embedded copy, never a file on disk.
-/// TODO(#2996): add `gvisor-wrapper.py`'s digest to the smoke key once it lands.
 const SANDBOX_BACKEND:&[u8]=include_bytes!("../../../scripts/sandbox_backend.py");
+/// The embedded wrapper every gVisor launch runs; its digest keys the smoke cache.
+const GVISOR_WRAPPER:&[u8]=include_bytes!("../../../scripts/gvisor-wrapper.py");
 const SMOKE_TTL_SECS:u64=24*60*60;
 const SMOKE_DEADLINE:std::time::Duration=std::time::Duration::from_secs(180);
 
@@ -372,6 +373,7 @@ fn smoke_key(value:&serde_json::Value,config_sha256:&str,facts:&HostFacts)->BTre
         ("kernel_release".into(),facts.kernel_release.clone()),
         ("runtime_json".into(),config_sha256.to_owned()),
         ("sandbox_backend".into(),format!("{:x}",Sha256::digest(SANDBOX_BACKEND))),
+        ("gvisor_wrapper".into(),format!("{:x}",Sha256::digest(GVISOR_WRAPPER))),
         ("unprivileged_userns_clone".into(),facts.unprivileged_userns_clone.clone()),
         ("apparmor_restrict_unprivileged_userns".into(),facts.apparmor_restrict_unprivileged_userns.clone()),
     ])
@@ -815,8 +817,11 @@ mod tests {
         let facts=HostFacts{kernel_release:"6.8.0".into(),unprivileged_userns_clone:"1".into(),apparmor_restrict_unprivileged_userns:"absent".into()};
         let key=smoke_key(&value,"config-digest",&facts);
         assert_eq!(key.keys().map(String::as_str).collect::<Vec<_>>(),["apparmor_restrict_unprivileged_userns","gvisor_manifest",
-            "kernel_release","launcher_sha256","runtime_json","sandbox_backend","unprivileged_userns_clone"]);
+            "gvisor_wrapper","kernel_release","launcher_sha256","runtime_json","sandbox_backend","unprivileged_userns_clone"]);
         assert_eq!(key["sandbox_backend"],format!("{:x}",Sha256::digest(SANDBOX_BACKEND)));
+        // D8: the embedded gvisor-wrapper.py is part of what the smoke proves.
+        assert_eq!(key.get("gvisor_wrapper").map(String::as_str),
+            Some(format!("{:x}",Sha256::digest(include_bytes!("../../../scripts/gvisor-wrapper.py")))).as_deref());
         let runs=std::cell::Cell::new(0);
         let smoke=|key:&BTreeMap<String,String>,now:u64,passes:bool|smoke_cached(&cache,key,now,||{runs.set(runs.get()+1);passes});
         assert!(smoke(&key,1_000,true));assert_eq!(runs.get(),1);
@@ -836,6 +841,7 @@ mod tests {
             changed.push(smoke_key(&value,"config-digest",&facts));
         }
         let mut backend=key.clone();backend.insert("sandbox_backend".into(),"other".into());changed.push(backend);
+        let mut wrapper=key.clone();wrapper.insert("gvisor_wrapper".into(),"other".into());changed.push(wrapper);
         for (index,other) in changed.iter().enumerate() {
             assert_ne!(other,&key,"variant {index} did not change the key");
             let before=runs.get();assert!(smoke(other,now,true));assert_eq!(runs.get(),before+1,"variant {index} reused a stale pass");
