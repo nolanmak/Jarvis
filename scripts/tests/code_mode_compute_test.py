@@ -847,6 +847,7 @@ class HostProtocolTests(unittest.TestCase):
             self.assertTrue(frames[2]['cleanupVerified'])
 
 import json
+import stat
 import subprocess
 from types import SimpleNamespace
 
@@ -867,6 +868,18 @@ Path(__file__).with_name('observed.json').write_text(json.dumps({
     'mounts': [[m['destination'], m.get('source'), m['type'], m.get('options')] for m in config['mounts']],
     'rootfs': sorted(str(p.relative_to(rootfs)) for p in rootfs.rglob('*')),
     'program': (rootfs / 'program.py').read_text(), 'stdin_is_pipe': not os.isatty(0)}))
+if job['prepare']:
+    # The worker (the service uid) installs into the writable /cache; nothing is sealed in the guest.
+    binds = {m['destination']: m for m in config['mounts'] if m['type'] == 'bind'}
+    target = Path(binds['/cache']['source']) / 'envs' / job['environmentId']
+    (target / 'site/fixture').mkdir(parents=True)
+    (target / 'site/fixture/__init__.py').write_text('VALUE = 60\n')
+    (target / 'site/fixture/tool').write_text('#!/bin/sh\n'); (target / 'site/fixture/tool').chmod(0o700)
+    (target / 'lock.json').write_text(json.dumps([{'name': 'fixture', 'version': '1.0', 'sha256': 'f' * 64}]))
+    if behaviour == 'symlink':
+        (target / 'site/escape').symlink_to('/etc/passwd')
+    if behaviour == 'oversized':
+        (target / 'site/fixture/blob').write_bytes(b'x' * 4096)
 logs = {'stdout': b'computed\n', 'stderr': b''}
 out = os.fdopen(1, 'wb', buffering=0)
 frame = {'stream': 'stdout', 'offset': 0, 'data': base64.b64encode(logs['stdout']).decode()}
@@ -875,8 +888,8 @@ data = b'{"total":60}'
 import hashlib
 result = {'ok': True, 'exitCode': 0, 'error': None,
           'privateLogs': {name: base64.b64encode(value).decode() for name, value in logs.items()},
-          'files': {'result.json': {'data': base64.b64encode(data).decode(), 'bytes': len(data),
-                                    'sha256': hashlib.sha256(data).hexdigest()}},
+          'files': {} if job['prepare'] else {'result.json': {'data': base64.b64encode(data).decode(),
+                                                             'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}},
           'dependencyLock': []}
 out.write(('\nJARVIS_COMPUTE_RESULT:' + json.dumps(result, separators=(',', ':')) + '\n').encode())
 if behaviour != 'no-proof':
@@ -973,12 +986,6 @@ class ComputeGvisorTests(unittest.TestCase):
         self.assertIn('ro', binds['/ort-cache'][3])
         self.assertEqual(self.observed['job']['cacheRoot'], '/ort-cache')
         self.assertNotIn('cache', self.observed['rootfs'])
-        # Dependency preparation has no gVisor shape yet (#3135): refused, never run.
-        with self.assertRaises(compute.ComputeError) as refused:
-            self.run_v2(call=lambda: compute.run_preparation(
-                'fixture', self.private, cache, {'path': '/unused', 'sha256': '0' * 64}, ['numpy==2.0.0'], environment))
-        self.assertEqual(refused.exception.code, 'sandbox_unavailable')
-        self.assertEqual([path.name for path in self.sandboxes.iterdir()], [], 'preparation reached the sandbox')
         # The v1 ext4 image is not a gVisor cache.
         image = self.root / 'cache.img'; image.write_bytes(b''); image.chmod(0o600)
         with self.assertRaises(compute.ComputeError) as untrusted:
@@ -1023,6 +1030,101 @@ with channel:
         self.assertEqual(unverified.exception.code, 'cleanup_unverified')
         self.assertEqual(len(recovered), 1)
         self.assertEqual([path.name.split('-')[0] for path in self.sandboxes.iterdir()], ['compute'])
+
+
+
+class ComputeGvisorPrepareTests(unittest.TestCase):
+    """#3135: v2 dependency preparation on a writable cache dir, sealed host-side after both proofs."""
+    ENVIRONMENT = 'b' * 32
+    run_v2 = ComputeGvisorTests.run_v2
+
+    def setUp(self):
+        ComputeGvisorTests.setUp(self)
+        import hashlib
+        self.cache = self.root / 'cache'; self.cache.mkdir(mode=0o700)
+        pip = self.root / 'pip.whl'; pip.write_bytes(b'pinned pip'); pip.chmod(0o600)
+        self.pip = {'path': str(pip), 'sha256': hashlib.sha256(b'pinned pip').hexdigest()}
+
+    def prepare(self, behaviour='complete', **kwargs):
+        from unittest import mock
+        with mock.patch.object(self.vm.sandbox, 'trusted_owners', return_value=frozenset({os.getuid()})):
+            return self.run_v2(behaviour, call=lambda: compute.run_preparation(
+                'fixture', self.private, self.cache, self.pip, ['fixture==1.0'], self.ENVIRONMENT, timeout=60, **kwargs))
+
+    def test_prepare_round_trips_over_fake_runsc_with_writable_cache_dir(self):
+        result, started = self.prepare()
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['cleanupVerified'])
+        self.assertEqual(result['dependencyLock'], [{'name': 'fixture', 'version': '1.0', 'sha256': 'f' * 64}])
+        [launch] = started
+        self.assertEqual(launch.spec.mode, 'compute')
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/cache', '/root/control', '/usr'])
+        self.assertEqual(binds['/cache'][3], ['rw', 'nosuid', 'nodev', 'bind'])
+        self.assertEqual(binds['/root/control'][3], ['rw', 'nosuid', 'nodev', 'noexec', 'bind'])
+        # The sandbox never sees the shared cache dir or an earlier environment: only its own staging.
+        self.assertNotEqual(binds['/cache'][1], str(self.cache))
+        self.assertFalse(Path(binds['/cache'][1]).exists(), 'staging outlived the run')
+        self.assertTrue(self.observed['job']['prepare'])
+        self.assertEqual(self.observed['job']['transport'], 'stdio')
+        self.assertIn('cache', self.observed['rootfs'])
+        self.assertTrue((self.cache / 'envs' / self.ENVIRONMENT / 'site/fixture/__init__.py').is_file())
+        self.assertFalse(launch.sandbox_dir.exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        # Execution then reads the same environment read-only at /ort-cache.
+        executed, _ = self.run_v2(cache=self.cache, environment_id=self.ENVIRONMENT)
+        self.assertTrue(executed['ok'], executed)
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/ort-cache', '/usr'])
+        self.assertIn('ro', binds['/ort-cache'][3])
+
+    def test_environment_is_sealed_host_side_as_service_user(self):
+        result, _ = self.prepare()
+        self.assertTrue(result['ok'], result)
+        environment = self.cache / 'envs' / self.ENVIRONMENT
+        modes = {}
+        for path in [environment, *environment.rglob('*')]:
+            info = path.lstat()
+            self.assertEqual(info.st_uid, os.getuid(), path)
+            modes[str(path.relative_to(self.cache))] = stat.S_IMODE(info.st_mode)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture/__init__.py'], 0o444)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture/tool'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/lock.json'], 0o444)
+        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o700)
+
+    def test_links_unproven_cleanup_and_oversized_environments_are_never_published(self):
+        result, _ = self.prepare('symlink')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error'], 'dependency_integrity')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+        from unittest import mock
+        with mock.patch.object(self.vm.sandbox, 'recover'), self.assertRaises(compute.ComputeError) as unverified:
+            self.prepare('no-proof')
+        self.assertEqual(unverified.exception.code, 'cleanup_unverified')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+        result, _ = self.prepare('oversized', cache_bytes=1024)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error'], 'resource_limit')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+
+    def test_v2_backend_uses_a_cache_directory_not_an_image(self):
+        from unittest import mock
+        runtime = self.root / 'runtime.json'
+        for config, directory in (({'version': 2}, True), ({'qemu': '/usr/bin/qemu'}, False)):
+            with self.subTest(directory=directory):
+                runtime.write_text(json.dumps(config)); runtime.chmod(0o600)
+                backend = compute.VMBackend(runtime, self.root)
+                formatted = []
+                with mock.patch.object(backend.scratch, '_open_root', side_effect=lambda: os.open(self.root, os.O_RDONLY)), \
+                        mock.patch.object(backend.scratch, 'open'), \
+                        mock.patch.object(backend.scratch, 'session', self.root, create=True), \
+                        mock.patch.object(compute, 'run_host_phase', side_effect=lambda *args: formatted.append(args)):
+                    with backend.admit():
+                        pass
+                self.assertEqual(backend.scratch.directory_mode, directory)
+                self.assertEqual(bool(formatted), not directory, 'mke2fs ran for a v2 cache directory')
 
 
 if __name__ == '__main__':
