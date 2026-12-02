@@ -61,6 +61,9 @@ pub struct DiscordConfig {
     /// Private Unix socket for the Discord voice sidecar. Voice remains off
     /// when this is unset.
     pub voice_socket_path: Option<std::path::PathBuf>,
+    /// #3108 — reads the conversation behind a card for "Show conversation".
+    /// `None` answers that button with a not-available notice.
+    pub conversations: Option<Arc<dyn crate::conversation_card::ConversationReader>>,
 }
 
 pub(crate) struct BrokerState {
@@ -89,6 +92,8 @@ pub(crate) struct BrokerState {
     /// #1396 — interrupted turns the owner has not been told about yet;
     /// drained by the first `Ready`.
     pub(crate) interrupted_turns: std::sync::Mutex<Vec<augmentagent_store::InterruptedDiscordTurn>>,
+    /// #3108 — the "Show conversation" reader; `None` when not wired.
+    pub(crate) conversations: Option<Arc<dyn crate::conversation_card::ConversationReader>>,
 }
 
 impl BrokerState {
@@ -129,6 +134,7 @@ impl BrokerState {
             bot_user_id: std::sync::OnceLock::new(),
             autoship_delivery_started: std::sync::atomic::AtomicBool::new(false),
             interrupted_turns: std::sync::Mutex::new(Vec::new()),
+            conversations: None,
         }
     }
 
@@ -196,6 +202,7 @@ impl DiscordApprovalBroker {
         );
         state.extra_query_channel_ids = config.extra_query_channel_ids.iter().copied()
             .filter(|id| *id != 0).map(ChannelId::new).collect();
+        state.conversations = config.conversations.clone();
         let state = Arc::new(state);
 
         *state.interrupted_turns.lock().expect("interrupted turns poisoned") =

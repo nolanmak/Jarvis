@@ -116,7 +116,10 @@ by this command; `backfill.py` covers earlier history.
 HEIC and HEIF photos (the iPhone default) are uploaded as JPEG copies, because
 the drafting models cannot open HEIC. The conversion uses macOS `sips`; if it
 fails, the original file is uploaded unchanged. Photos uploaded before this
-was added stay HEIC.
+was added stay HEIC. Jarvis converts those older objects to a temporary,
+readable JPEG when it fetches them for chat or drafting. On Linux, make
+`heif-convert` (provided by Ubuntu's `libheif-examples` package) available on
+the Jarvis service's PATH. On macOS, Jarvis uses the built-in `sips`.
 
 ### Setting up the bucket
 
