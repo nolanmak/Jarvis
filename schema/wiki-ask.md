@@ -565,6 +565,7 @@ group I'll be late" → raise the card.
 augmentagent imessage compose --to "<person, +E.164 number, Apple-ID email, or #<group title>>" \
   --body "<the text>" --post
 augmentagent imessage compose --chat-guid "<guid from an ambiguity answer>" --body "<the text>" --post
+augmentagent imessage compose --to "<person A>" --to "<person B>" --body "<the text>" --post   # the group of exactly A and B
 ```
 
 **This command requests a card. It does not send anything.** Approve does, through
@@ -588,6 +589,11 @@ queued and not yet available. Never say "I've sent it".
   lists them with their GUIDs: ask the user which, then re-run with
   `--chat-guid <guid>`. Groups need their own `allow-outbound <chat id>` entry,
   and SMS/RCS groups are refused. Never text the members one by one instead.
+- **Groups by members: repeat `--to`.** "Text Jane and Sam in our group", "send
+  this to the group with A and B" → one `--to` per member. It picks the one
+  existing group whose members are exactly those people; a group's thread id
+  (`--to imessage:chat…`) works too. If no such group exists, it cannot be
+  started from here: tell the user to create it in Messages on the Mac first.
 - **Ambiguous name → ask.** If the command says the name matches several
   people (it lists them), ask the user which one. Never pick, never retry
   with a guess.
