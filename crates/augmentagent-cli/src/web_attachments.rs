@@ -9,7 +9,8 @@
 //! accepted files to the opaque `/tmp/aa-{img,txt,doc}-<n>-<i>.<ext>` names the
 //! ask agent may read, converts documents to text, and builds the prompt.
 //! The staged upload is deleted once read, and the `/tmp` copies when the
-//! turn ends (as on Discord; longer retention is #995).
+//! turn ends. #995 — like Discord's, each file is also archived to S3 and
+//! indexed (`owner_images`), so `augmentagent uploads` finds it in any later turn.
 
 use std::path::{Path, PathBuf};
 
@@ -196,10 +197,13 @@ fn doc_ext(kind: DocKind) -> &'static str {
 pub async fn prepare(
     dir: &Path,
     tmp: &Path,
+    thread_id: &str,
     seq: u64,
     text: &str,
     attachments: &[WebAttachment],
 ) -> Prepared {
+    use augmentagent_approval_discord::owner_images::{FileKind, OwnerFile};
+    let mut owner_files: Vec<OwnerFile> = Vec::new();
     let mut prepared = Prepared::default();
     let mut images = Vec::new();
     let mut texts: Vec<TextAttachment> = Vec::new();
@@ -229,6 +233,7 @@ pub async fn prepare(
                 let path = tmp.join(format!("aa-img-{seq}-{idx}.{ext}"));
                 let r = write_owned(&mut prepared, &path, &bytes, &att.name).await;
                 if r.is_ok() {
+                    owner_files.push(OwnerFile { path: path.clone(), name: att.name.clone(), kind: FileKind::Image });
                     images.push(path);
                 }
                 r
@@ -238,6 +243,7 @@ pub async fn prepare(
                 let (head, truncated) = inbound::truncate_text_bytes(&bytes);
                 let r = write_owned(&mut prepared, &path, head, &att.name).await;
                 if r.is_ok() {
+                    owner_files.push(OwnerFile { path: path.clone(), name: att.name.clone(), kind: FileKind::Text });
                     texts.push(TextAttachment {
                         path,
                         truncated,
@@ -251,8 +257,9 @@ pub async fn prepare(
                 let original = tmp.join(format!("aa-doc-{seq}-{idx}.{}", doc_ext(doc)));
                 let r = write_owned(&mut prepared, &original, &bytes, &att.name).await;
                 if r.is_ok() {
+                    owner_files.push(OwnerFile { path: original.clone(), name: att.name.clone(), kind: FileKind::Document });
                     notices.push(format!(
-                        "Owner-supplied original {:?}: {}. Pass this original path directly to gmail --attach; never re-render the extraction. It is kept only for this turn.",
+                        "Owner-supplied original {:?}: {}. Pass this original path directly to gmail --attach; never re-render the extraction.",
                         att.name,
                         original.display()
                     ));
@@ -284,7 +291,20 @@ pub async fn prepare(
             notices.push(format!("The attached file {:?} could not be saved for reading.", att.name));
         }
     }
-    let mut prompt = inbound::build_prompt(text, &images, &texts);
+    let conversation = format!("web:{thread_id}");
+    let source = augmentagent_approval_discord::owner_images::TurnSource {
+        surface: "web",
+        conversation: &conversation,
+        turn: seq,
+        date: chrono::Utc::now()
+            .with_timezone(&augmentagent_approval_discord::timeparse::owner_zone())
+            .date_naive(),
+    };
+    let archived = augmentagent_approval_discord::owner_images::archive_owner_files(&source, &owner_files).await;
+    let mut prompt = augmentagent_approval_discord::owner_images::annotate_archived(
+        &inbound::build_prompt(text, &images, &texts),
+        &archived,
+    );
     if !notices.is_empty() {
         prompt.push_str("\n\n");
         prompt.push_str(&notices.join("\n"));
@@ -379,7 +399,7 @@ mod tests {
         stage(staging.path(), B, "notes.md", "text/markdown", b"# hi");
         stage(staging.path(), C, "k.pem", "application/x-pem-file", b"k");
         let atts = load(Some(staging.path()), &[A, B, C].map(String::from)).unwrap();
-        let prepared = prepare(staging.path(), tmp.path(), 42, "what is this?", &atts).await;
+        let prepared = prepare(staging.path(), tmp.path(), "t1", 42, "what is this?", &atts).await;
 
         let img = tmp.path().join("aa-img-42-0.png");
         let txt = tmp.path().join("aa-txt-42-1.md");
@@ -405,7 +425,7 @@ mod tests {
         stage(staging.path(), A, "shot.png", "image/png", b"png");
         let atts = load(Some(staging.path()), &[A.to_string()]).unwrap();
         std::fs::remove_file(staging.path().join(A)).unwrap();
-        let prepared = prepare(staging.path(), tmp.path(), 7, "", &atts).await;
+        let prepared = prepare(staging.path(), tmp.path(), "t1", 7, "", &atts).await;
         assert!(prepared.prompt.contains("\"shot.png\" could not be read"), "{}", prepared.prompt);
     }
 }
