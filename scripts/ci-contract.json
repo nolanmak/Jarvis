@@ -1697,6 +1697,11 @@
       "role": "validation",
       "sha256": "2d73f657173af44ceaed93529f3cc1cb489dc7c32d3f7660bdb5034031d68f81"
     },
+    ".github/workflows/gvisor-conformance.yml": {
+      "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
+      "role": "excluded",
+      "sha256": "81c66b625a532b05861d141c78855ab73ec7cd925c5dce27040ac987ef7f765e"
+    },
     ".github/workflows/imessage.yml": {
       "defaults": {},
       "env": {},
