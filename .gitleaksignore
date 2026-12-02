@@ -20,3 +20,5 @@ b2c53d3bdf6f55f1b052d7dbe54547da88c725ad:crates/augmentagent-cli/src/main.rs:gen
 b6dc298858a207372632efe4cfd46def4c380362:crates/augmentagent-wiki/src/identity.rs:discord-client-id:231
 # presigned-URL query in a test fixture (#2845), changed in a later commit
 6a88e66e70ef49e0a135373ece30a8b85c120bf4:test/webReplay.test.js:generic-api-key:98
+# made-up Discord id in a normalizer test
+816dfdfb53a5a365b985f213f8cce9854ae1fb73:crates/augmentagent-wiki/src/normalize.rs:discord-client-id:255

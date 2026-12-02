@@ -258,7 +258,7 @@ mod tests {
             some("linkedin", "urn:li:fsd_profile:ACoAAB")
         );
         assert_eq!(norm("slack", "U01ABC"), some("slack", "U01ABC"));
-        assert_eq!(norm("discord", "123456789012345678"), some("discord", "123456789012345678"));
+        assert_eq!(norm("discord", "4242"), some("discord", "4242"));
         assert_eq!(norm("discord", "  "), None);
     }
 
