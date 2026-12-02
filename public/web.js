@@ -159,7 +159,8 @@
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); composer.requestSubmit(); }
     });
     composer.addEventListener("htmx:confirm", function (e) {
-      if (!input.value.trim() || input.readOnly) e.preventDefault();
+      if ((!input.value.trim() && !attachedIds().length) || input.readOnly) return e.preventDefault();
+      if (pendingUploads) { e.preventDefault(); composerError("Wait for the files to finish uploading."); }
     });
     // Read-only rather than disabled while sending, so the focus and the
     // on-screen keyboard stay put.
@@ -167,6 +168,136 @@
     // Tapping Send keeps focus (and the keyboard) on the textarea.
     composer.querySelector(".j-send").addEventListener("mousedown", function (e) { e.preventDefault(); });
     if (!phone.matches && !document.querySelector(".j-msg")) input.focus();
+  }
+
+  // Attachments: a file uploads as soon as it is picked, pasted or dropped,
+  // and its chip carries a hidden `attachments` input with the staged id.
+  var attachList = document.getElementById("attach-list");
+  var attachInput = document.getElementById("attach-input");
+  var pendingUploads = 0;
+  var MAX_FILES = 10, MAX_BYTES = 20 * 1024 * 1024;
+  function svg(d) {
+    return '<svg class="j-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' + d + "</svg>";
+  }
+  var FILE_ICON = svg('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>');
+  var CLOSE_ICON = svg('<path d="M6 6l12 12M18 6 6 18"/>');
+  function fmtBytes(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? Math.round(n / 1024) + " KB" : n + " B"; }
+  function attachedIds() {
+    if (!attachList) return [];
+    return Array.prototype.map.call(attachList.querySelectorAll("input[name=attachments]"), function (i) { return i.value; });
+  }
+  function composerError(message) {
+    var box = document.getElementById("composer-error");
+    box.innerHTML = '<div class="j-toast-msg" role="alert"><span></span><button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">×</button></div>';
+    box.querySelector("span").textContent = message;
+  }
+  function dropChip(chip) {
+    if (chip._abort) chip._abort.abort();
+    if (chip.dataset.id) fetch("/api/web/uploads/" + chip.dataset.id, { method: "DELETE", credentials: "same-origin" }).catch(function () {});
+    if (chip._url) URL.revokeObjectURL(chip._url);
+    chip.remove();
+  }
+  function clearAttachments() {
+    Array.prototype.forEach.call(attachList.querySelectorAll(".j-attach-chip"), function (chip) {
+      if (chip._url) URL.revokeObjectURL(chip._url);
+      chip.remove();
+    });
+  }
+  function addFile(file) {
+    if (attachList.children.length >= MAX_FILES) return composerError("At most " + MAX_FILES + " files per message.");
+    var name = file.name || "pasted-image." + ((file.type.split("/")[1] || "png").replace("jpeg", "jpg"));
+    var chip = document.createElement("div");
+    chip.className = "j-attach-chip is-uploading";
+    var thumb;
+    if (/^image\//.test(file.type)) {
+      thumb = document.createElement("img");
+      thumb.alt = "";
+      chip._url = thumb.src = URL.createObjectURL(file);
+    } else {
+      thumb = document.createElement("span");
+      thumb.innerHTML = FILE_ICON;
+    }
+    thumb.className = "j-attach-thumb";
+    var meta = document.createElement("div");
+    meta.className = "j-attach-meta";
+    var label = document.createElement("div");
+    label.className = "j-attach-name";
+    label.textContent = name;
+    label.title = name;
+    var sub = document.createElement("div");
+    sub.className = "j-attach-sub";
+    sub.textContent = "Uploading…";
+    meta.appendChild(label);
+    meta.appendChild(sub);
+    var remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "j-attach-remove";
+    remove.setAttribute("aria-label", "Remove " + name);
+    remove.innerHTML = CLOSE_ICON;
+    remove.addEventListener("click", function () { dropChip(chip); turnId.value = uuidv7(); input.focus(); });
+    chip.appendChild(thumb);
+    chip.appendChild(meta);
+    chip.appendChild(remove);
+    attachList.appendChild(chip);
+    turnId.value = uuidv7();
+    if (file.size > MAX_BYTES) {
+      chip.classList.remove("is-uploading");
+      chip.classList.add("is-error");
+      sub.textContent = "Over 20 MB";
+      return;
+    }
+    pendingUploads++;
+    chip._abort = new AbortController();
+    fetch("/api/web/uploads", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/octet-stream", "X-Filename": encodeURIComponent(name), "X-File-Type": file.type || "" },
+      body: file,
+      signal: chip._abort.signal,
+    })
+      .then(function (res) {
+        return res.json().catch(function () { return {}; }).then(function (b) {
+          if (!res.ok) throw new Error(b.error || "Upload failed");
+          return b;
+        });
+      })
+      .then(function (b) {
+        chip.dataset.id = b.id;
+        var hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "attachments";
+        hidden.value = b.id;
+        chip.appendChild(hidden);
+        sub.textContent = fmtBytes(b.size);
+        chip.classList.remove("is-uploading");
+      })
+      .catch(function (err) {
+        if (err.name === "AbortError") return;
+        chip.classList.remove("is-uploading");
+        chip.classList.add("is-error");
+        sub.textContent = err.message || "Upload failed";
+      })
+      .then(function () { pendingUploads--; chip._abort = null; });
+  }
+  function addFiles(list) { Array.prototype.forEach.call(list || [], addFile); }
+  if (composer && attachList) {
+    composer.querySelector("[data-action=attach]").addEventListener("click", function () { attachInput.click(); });
+    attachInput.addEventListener("change", function () { addFiles(attachInput.files); attachInput.value = ""; input.focus(); });
+    input.addEventListener("paste", function (e) {
+      var files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length) { e.preventDefault(); addFiles(files); }
+    });
+    var dragDepth = 0;
+    composer.addEventListener("dragenter", function (e) {
+      if (e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types, "Files") >= 0) { dragDepth++; composer.classList.add("is-dragover"); }
+    });
+    composer.addEventListener("dragleave", function () { if (--dragDepth <= 0) { dragDepth = 0; composer.classList.remove("is-dragover"); } });
+    composer.addEventListener("dragover", function (e) { if (composer.classList.contains("is-dragover")) e.preventDefault(); });
+    composer.addEventListener("drop", function (e) {
+      dragDepth = 0;
+      composer.classList.remove("is-dragover");
+      if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files); input.focus(); }
+    });
   }
   function scrollToEnd() { if (chat) chat.scrollTop = chat.scrollHeight; }
   scrollToEnd();
@@ -452,6 +583,7 @@
       input.readOnly = false;
       if (e.detail.successful) {
         input.value = "";
+        if (attachList) clearAttachments();
         grow();
         document.getElementById("composer-error").innerHTML = "";
         stick = true;
