@@ -59,7 +59,10 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 fetch() {
   local url=$1 sha=$2 out=$3 tmp
   tmp=$work/$(basename "$out").part
-  curl -fsSL --retry 3 --proto '=https' -o "$tmp" "$url"
+  # --retry-all-errors: plain --retry gives up on a status it does not know, and GitHub's release
+  # downloads have answered with a non-standard 618 that failed the whole job. Any failed download
+  # is tried again; the sha256 check below still decides whether the file is accepted.
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 --proto '=https' -o "$tmp" "$url"
   if ! echo "$sha  $tmp" | sha256sum -c --quiet - >/dev/null 2>&1; then
     echo "install-tools: sha256 mismatch for $url" >&2
     echo "  wanted $sha" >&2
