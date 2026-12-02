@@ -5593,7 +5593,8 @@ async fn main() -> Result<()> {
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
-        Cmd::Uploads { op } => uploads_cmd::run(op).await,
+        // Boxed: the dispatch future is already near the test thread's stack limit.
+        Cmd::Uploads { op } => Box::pin(uploads_cmd::run(op)).await,
         Cmd::AppleNotes { op } => match op {
             apple_notes::Op::PollOnce { dry_run } => apple_notes::poll_command(store, dry_run).await,
             apple_notes::Op::FetchAttachment { s3_uri } => {
