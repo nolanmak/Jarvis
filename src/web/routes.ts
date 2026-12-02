@@ -125,6 +125,15 @@ export function cancelTurn(turnId: string): Promise<daemon.TurnResult> {
   return daemon.turnCancel({ turn_id: turnId });
 }
 
+const LOOP_VERBS: daemon.LoopVerb[] = ["ack", "dismiss"];
+
+/** #2817 — Acknowledge or Dismiss a loop reminder posted in a thread. */
+export function resolveLoopReminder(turnId: string, body: unknown): Promise<daemon.LoopResult> {
+  const verb = asBody(body).verb as daemon.LoopVerb;
+  if (!LOOP_VERBS.includes(verb)) throw badRequest("verb must be ack or dismiss");
+  return daemon.loopResolve({ turn_id: turnId, verb });
+}
+
 export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
   return {
     actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
