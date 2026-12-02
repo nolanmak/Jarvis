@@ -63,6 +63,10 @@ pub enum Verb {
     /// receipt row (status `sent`), never a pending card, so it stays out
     /// of the nudge queue and the scrollback sweep.
     CalendarDecline,
+    /// "Show conversation" on a reply card (#3108): answers the owner alone
+    /// (ephemeral) with the latest messages of the thread the draft answers.
+    /// Read-only; never changes the action.
+    ShowConversation,
 }
 
 impl Verb {
@@ -84,6 +88,7 @@ impl Verb {
             Self::LoopAck => "loop_ack",
             Self::LoopDismiss => "loop_dismiss",
             Self::CalendarDecline => "cal_decline",
+            Self::ShowConversation => "show_conv",
         }
     }
 
@@ -105,6 +110,7 @@ impl Verb {
             "loop_ack" => Self::LoopAck,
             "loop_dismiss" => Self::LoopDismiss,
             "cal_decline" => Self::CalendarDecline,
+            "show_conv" => Self::ShowConversation,
             _ => return None,
         })
     }
@@ -173,6 +179,7 @@ mod tests {
             Verb::LoopAck,
             Verb::LoopDismiss,
             Verb::CalendarDecline,
+            Verb::ShowConversation,
         ] {
             let cid = CustomId::new("550e8400-e29b-41d4-a716-446655440000", v);
             let s = cid.to_string();

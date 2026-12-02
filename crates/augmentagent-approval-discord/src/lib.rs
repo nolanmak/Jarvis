@@ -14,6 +14,7 @@ pub mod imessage_owner;
 pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
+pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 #[cfg(test)]
@@ -55,6 +56,7 @@ pub mod sync;
 pub mod timeparse;
 
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
+pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
@@ -613,6 +615,23 @@ pub trait QueryHandler: Send + Sync {
         _cx: owner_text::OwnerCommandCtx,
         _text: &str,
     ) -> Option<owner_text::OwnerCommandOutcome> {
+        None
+    }
+
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it claims the turn, and runs the command only once the claim
+    /// proves the turn was not cancelled while queued.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted, and only after the
+    /// turn was claimed, because a command may change state. `Some` is the
+    /// reply, stored as the turn's answer.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }
 

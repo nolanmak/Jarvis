@@ -389,7 +389,9 @@ fn reuse_sources(
         }
         let looks_like_page = id.ends_with(".md") && id.contains('/');
         let source = if looks_like_page {
-            crate::draft_evidence::read_wiki(wiki_root, &id, 0)
+            crate::draft_evidence::read_wiki(wiki_root, &id, 0, &|e| {
+                augmentagent_wiki::touch::record(store, e)
+            })
         } else {
             crate::draft_evidence::read_message(store, &id, 0)
                 .unwrap_or_else(|_| json!({"error":"Message source unavailable"}))
