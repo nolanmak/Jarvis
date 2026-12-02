@@ -1127,5 +1127,69 @@ class ComputeGvisorPrepareTests(unittest.TestCase):
                 self.assertEqual(bool(formatted), not directory, 'mke2fs ran for a v2 cache directory')
 
 
+class ComputeGvisorCacheCleanupTests(unittest.TestCase):
+    """#3135 follow-up: sealed environments are 0555 dirs; closing or resetting the session cache must
+    still remove them, giving back only the owner write bit on dirs and never following a link."""
+    ENVIRONMENT = ComputeGvisorPrepareTests.ENVIRONMENT
+    run_v2 = ComputeGvisorTests.run_v2
+    prepare = ComputeGvisorPrepareTests.prepare
+
+    def setUp(self):
+        ComputeGvisorPrepareTests.setUp(self)
+        self.session = self.root / 'session'; self.session.mkdir(mode=0o700)
+        self.cache = self.session / 'build-cache'; self.cache.mkdir(mode=0o700)
+        result, _ = self.prepare()
+        self.assertTrue(result['ok'], result)
+        self.environment = self.cache / 'envs' / self.ENVIRONMENT
+        # Outside the env: a read-only dir and file a link inside the sealed env points at.
+        self.outside = self.root / 'outside'; self.outside.mkdir()
+        (self.outside / 'file').write_text('keep'); (self.outside / 'file').chmod(0o444); self.outside.chmod(0o555)
+        self.environment.chmod(0o755)
+        (self.environment / 'escape-dir').symlink_to(self.outside)
+        (self.environment / 'escape-file').symlink_to(self.outside / 'file')
+        self.environment.chmod(0o555)
+        self.addCleanup(self.outside.chmod, 0o755)
+        self.backend = compute.VMBackend('fixture', self.root)
+        self.backend.scratch.session = self.session
+        self.backend.scratch.directory_mode = True
+
+    def assert_outside_untouched(self):
+        self.assertEqual(stat.S_IMODE(self.outside.lstat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((self.outside / 'file').lstat().st_mode), 0o444)
+        self.assertEqual((self.outside / 'file').read_text(), 'keep')
+
+    def test_close_removes_a_session_holding_sealed_environments(self):
+        self.assertEqual(stat.S_IMODE(self.environment.stat().st_mode), 0o555)
+        self.backend.close()
+        self.assertFalse(self.session.exists())
+        self.assert_outside_untouched()
+
+    def test_over_budget_reset_removes_sealed_environments(self):
+        self.assertFalse(self.backend.reset_cache_if_over_budget())
+        self.assertEqual(stat.S_IMODE(self.environment.lstat().st_mode), 0o555, 'an in-budget cache was unsealed')
+        self.backend.scratch.cache_bytes = 1
+        self.assertTrue(self.backend.reset_cache_if_over_budget())
+        self.assertEqual(list(self.cache.iterdir()), [])
+        self.assert_outside_untouched()
+
+
+class GuestRegistryModeTests(unittest.TestCase):
+    """#3135 follow-up: under gVisor sandbox root writes the proxy mailbox as the B2 sandbox uid, so the
+    host broker (the service user) can read a request only at 0644, as in build mode; KVM keeps 0600."""
+    def test_registry_mode_is_0644_only_under_gvisor_and_main_uses_it(self):
+        import ast
+        path = Path(__file__).parents[1] / 'code-mode-compute-guest.py'
+        spec = importlib.util.spec_from_file_location('compute_guest_mode', path)
+        guest = importlib.util.module_from_spec(spec); spec.loader.exec_module(guest)
+        self.assertEqual(guest.registry_mode({'transport': 'stdio'}), 0o644)
+        self.assertEqual(guest.registry_mode({}), 0o600)
+        calls = [node for node in ast.walk(ast.parse(path.read_text()))
+                 if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'make_proxy']
+        self.assertEqual(len(calls), 1)
+        mode = {keyword.arg: keyword.value for keyword in calls[0].keywords}.get('mode')
+        self.assertIsNotNone(mode, 'make_proxy keeps its 0600 default under gVisor')
+        self.assertEqual(ast.unparse(mode), 'registry_mode(job)')
+
+
 if __name__ == '__main__':
     unittest.main()
