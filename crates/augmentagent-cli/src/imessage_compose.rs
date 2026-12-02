@@ -1300,9 +1300,9 @@ mod tests {
         f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
         let r = reason(compose(&f.store, &f.config, "Sam Lee", "hi", false));
         assert!(r.contains("SMS conversations are not supported"), "{r}");
-        // Group (by identifier).
+        // Group by thread id (#3174): resolves, but needs its own allowlist entry.
         let r = reason(compose(&f.store, &f.config, "chat901", "hi", false));
-        assert!(r.contains("not found") || r.contains("group"), "{r}");
+        assert!(r.contains("allow-outbound chat901"), "{r}");
         // Not on the outbound allowlist.
         let r = reason(compose(&f.store, &f.config, PHONE, "hi", false));
         assert!(r.contains(&format!("allow-outbound {PHONE}")), "{r}");
