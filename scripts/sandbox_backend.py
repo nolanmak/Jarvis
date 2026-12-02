@@ -346,16 +346,21 @@ MOUNT_OPTIONS = {RO: ['ro', 'nosuid', 'nodev', 'bind'], RW: ['rw', 'nosuid', 'no
 # §6 bind rows: guest path -> (access, modes that mount it).
 BIND_ROWS = {
     '/usr': (RO, MODES), '/etc/alternatives': (RO, ('build',)),
-    '/workspace': (RW, ('build',)), '/root/control': (RW_NOEXEC, ('build',)),
+    '/workspace': (RW, ('build',)), '/root/control': (RW_NOEXEC, ('build', 'compute')),
     '/toolchain': (RO, ('build',)), '/cargo/registry': (RO, ('build',)), '/cargo/git': (RO, ('build',)),
     '/ort-cache': (RO, ('build', 'compute')), '/ci-runtime': (RW, ('build',)),
     '/ci-git-objects': (RO, ('build',)), '/build-cache': (RW, ('build',)), '/native': (RO, ('native',)),
+    # #3135: compute dependency preparation only, always with /root/control and never with /ort-cache.
+    '/cache': (RW, ('compute',)),
 }
+COMPUTE_PREPARE = {'/cache', '/root/control'}
 REQUIRED_BINDS = {'build': {'/usr', '/etc/alternatives', '/workspace', '/root/control'},
                   'native': {'/usr', '/native'}, 'compute': {'/usr'}}
 NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
 TMPFS_ROWS = {'build': ['/tmp', '/home/worker'], 'native': ['/tmp', '/home/worker', '/workspace'],
-              'compute': ['/tmp', '/home/worker']}
+              'compute': ['/tmp', '/home/worker', '/work', '/outputs']}
+# #3135: compute's tmpfs rows are capped like the KVM compute guest's.
+COMPUTE_TMPFS_SIZES = {'/tmp': 'size=128m', '/home/worker': 'size=16m', '/work': 'size=256m', '/outputs': 'size=64m'}
 DROPPED_ENTRIES = ('dev/console', 'init')
 DROPPED_TREES = ('bootstrap', 'modules')
 
@@ -368,8 +373,9 @@ def d6_resources(memory_mb):
             'cpu': {'quota': 200000, 'period': 100000}, 'pids': {'limit': 512}}
 
 
-def _tmpfs(destination):
-    options = ['nosuid', 'nodev'] + (['mode=1777'] if destination == '/tmp' else [])
+def _tmpfs(destination, mode=None):
+    options = ['nosuid', 'nodev'] + ([COMPUTE_TMPFS_SIZES[destination]] if mode == 'compute' else [])
+    options += ['mode=1777'] if destination == '/tmp' else ['mode=0700'] if destination in ('/work', '/outputs') else []
     return {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs', 'options': options}
 
 
@@ -401,6 +407,8 @@ def _binds(mounts, mode):
                      'options': list(MOUNT_OPTIONS[access])})
     if not REQUIRED_BINDS[mode] <= seen:
         raise Unavailable('sandbox mount table is incomplete')
+    if mode == 'compute' and seen & COMPUTE_PREPARE and (not COMPUTE_PREPARE <= seen or '/ort-cache' in seen):
+        raise Unavailable('compute preparation takes exactly its cache and control rows')
     return rows
 
 
@@ -417,7 +425,7 @@ def bundle_config(mounts, mode, memory_mb):
         'root': {'path': 'rootfs', 'readonly': False},
         'hostname': 'jarvis-sandbox',
         'mounts': [{'destination': '/proc', 'type': 'proc', 'source': 'proc'},
-                   *[_tmpfs(path) for path in TMPFS_ROWS[mode]], *_binds(mounts, mode)],
+                   *[_tmpfs(path, mode) for path in TMPFS_ROWS[mode]], *_binds(mounts, mode)],
         # B5: the launcher, never the bundle, sets linux.cgroupsPath.
         'linux': {'namespaces': [{'type': name} for name in NAMESPACES], 'resources': d6_resources(memory_mb)},
     }
