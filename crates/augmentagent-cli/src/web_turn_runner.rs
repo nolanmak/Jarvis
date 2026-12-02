@@ -248,6 +248,7 @@ impl WebTurnRunner {
                 web_attachments::prepare(
                     dir,
                     Path::new("/tmp"),
+                    thread_id,
                     web_attachments::turn_seq(turn_id),
                     text,
                     &attachments,
