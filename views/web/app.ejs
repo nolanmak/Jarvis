@@ -66,7 +66,10 @@
       <div class="j-composer-wrap">
         <form id="composer" class="j-composer" hx-post="/web/threads/<%= encodeURIComponent(thread.id) %>/turns" hx-target="#log" hx-swap="outerHTML" hx-disabled-elt="find button">
           <div id="composer-error" class="j-composer-error"></div>
+          <div id="attach-list" class="j-attach-list" aria-live="polite"></div>
           <div class="j-composer-box">
+            <button type="button" class="j-attach" data-action="attach" aria-label="Attach files"><%- include('icon', { name: 'clip' }) %></button>
+            <input type="file" id="attach-input" multiple hidden accept="image/*,.pdf,.docx,.doc,.txt,.md,.csv,.tsv,.json,.yaml,.yml,.toml,.xml,.log,.html,.css,.js,.ts,.py,.rs,.go,.java,.rb,.sh,.sql">
             <textarea name="text" rows="1" placeholder="Message Jarvis" aria-label="Message Jarvis" enterkeyhint="send" autocomplete="off"></textarea>
             <input type="hidden" name="turn_id" value="">
             <button type="submit" class="j-send" aria-label="Send"><%- include('icon', { name: 'send' }) %></button>
