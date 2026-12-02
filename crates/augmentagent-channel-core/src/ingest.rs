@@ -145,6 +145,30 @@ fn resolve_first_seen(id: &str) -> Option<i64> {
     FIRST_SEEN_RESOLVER.get().and_then(|f| f(id))
 }
 
+/// #3094 — store-backed wiki touch sink, installed once by the daemon like
+/// [`set_first_seen_resolver`]. Unset, ingest records no touches.
+type SharedTouchSink = Arc<dyn Fn(augmentagent_wiki::TouchEvent) + Send + Sync>;
+static TOUCH_SINK: OnceLock<SharedTouchSink> = OnceLock::new();
+
+/// Install the touch sink. First call wins; later calls are ignored.
+pub fn set_touch_sink(f: SharedTouchSink) {
+    let _ = TOUCH_SINK.set(f);
+}
+
+/// Report the pages an ingest pass wrote (modified since `started`) as
+/// `write` touches by `ingest`.
+fn report_ingest_writes(
+    root: &std::path::Path,
+    started: SystemTime,
+    sink: augmentagent_wiki::TouchSink,
+) {
+    use augmentagent_wiki::touch::{emit, pages_modified_since};
+    use augmentagent_wiki::{TouchEvent, TouchKind};
+    for path in pages_modified_since(root, started) {
+        emit(sink, TouchEvent::new(path, TouchKind::Write, "ingest"));
+    }
+}
+
 /// #899 — sizing for the process-wide ingest pool. `Default` reads
 /// `AUGMENTAGENT_INGEST_WORKERS` (2), `AUGMENTAGENT_INGEST_QUEUE` (256) and
 /// `AUGMENTAGENT_INDEX_REBUILD_DEBOUNCE_MS` (5000).
@@ -473,8 +497,16 @@ pub fn spawn_ingest_on<R>(
             draft.as_deref(),
             &trigger,
         );
+        let started = SystemTime::now();
         match reasoner.call(&opts, &user_msg).await {
             Ok(reply) => {
+                if let Some(sink) = TOUCH_SINK.get().cloned() {
+                    let root = wiki_root.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        report_ingest_writes(&root, started, &*sink)
+                    })
+                    .await;
+                }
                 let first_line = reply.lines().next().unwrap_or("").trim();
                 debug!(
                     message_id = %email.message_id,
@@ -500,6 +532,25 @@ pub fn spawn_ingest_on<R>(
 mod tests {
     use super::*;
     use crate::reasoner::ReasonerOpts;
+
+    #[test]
+    fn ingest_reports_pages_written_during_the_pass() {
+        use augmentagent_wiki::{TouchEvent, TouchKind};
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("people")).unwrap();
+        std::fs::write(root.path().join("people/old.md"), "old").unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let sink = |e: TouchEvent| seen.borrow_mut().push(e);
+        report_ingest_writes(root.path(), SystemTime::now() + Duration::from_secs(2), &sink);
+        assert!(seen.borrow().is_empty());
+        std::fs::write(root.path().join("people/new.md"), "new").unwrap();
+        std::fs::write(root.path().join("log.md"), "log").unwrap();
+        report_ingest_writes(root.path(), SystemTime::now() - Duration::from_secs(2), &sink);
+        let seen = seen.into_inner();
+        assert!(seen.iter().all(|e| e.kind == TouchKind::Write && e.actor == "ingest"));
+        assert!(seen.iter().any(|e| e.path == "people/new.md"));
+        assert!(!seen.iter().any(|e| e.path == "log.md"));
+    }
     use async_trait::async_trait;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};

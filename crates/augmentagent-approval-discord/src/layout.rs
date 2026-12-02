@@ -536,6 +536,19 @@ fn approval_embed_and_rows(
     draft: &str,
     redraft_count: i64,
 ) -> (CreateEmbed, Vec<CreateActionRow>) {
+    let public = crate::conversation_card::dashboard_public_base();
+    card_embed_and_rows(action_id, email, draft, redraft_count, public.as_deref())
+}
+
+/// [`approval_embed_and_rows`] with the dashboard origin passed in, so the
+/// conversation link is testable without touching the environment.
+fn card_embed_and_rows(
+    action_id: &str,
+    email: &Email,
+    draft: &str,
+    redraft_count: i64,
+    public_base: Option<&str>,
+) -> (CreateEmbed, Vec<CreateActionRow>) {
     // Strip the needs-input marker BEFORE anything else so the human never
     // sees the raw `<!--aa:needs-input …-->` fence and the draft preview is
     // the real reply text. No marker ⇒ `human == draft`, byte-identical card.
@@ -631,7 +644,7 @@ fn approval_embed_and_rows(
         return (embed, vec![row]);
     }
 
-    let button_row = CreateActionRow::Buttons(vec![
+    let mut buttons = vec![
         CreateButton::new(CustomId::new(action_id, Verb::Approve).with_revision(draft).to_string())
             .label("Approve & Send")
             .style(ButtonStyle::Success),
@@ -641,9 +654,15 @@ fn approval_embed_and_rows(
         CreateButton::new(CustomId::new(action_id, Verb::Skip).to_string())
             .label("Skip")
             .style(ButtonStyle::Secondary),
-    ]);
+    ];
+    buttons.extend(conversation_buttons(action_id, email, public_base));
 
-    let mut rows = vec![button_row];
+    // Discord allows 5 buttons per row; the verbs plus the conversation
+    // controls fill at most one, and any overflow takes its own row.
+    let mut rows: Vec<CreateActionRow> = buttons
+        .chunks(MAX_BUTTONS_PER_ROW)
+        .map(|chunk| CreateActionRow::Buttons(chunk.to_vec()))
+        .collect();
     // Row 2: the "Provide missing info" button — ONLY when the draft carries
     // unresolved asks. Sits on its own row so the existing quick-refine
     // StringSelect (also row-2-or-later) and the unchanged row-1 buttons are
@@ -669,6 +688,31 @@ fn approval_embed_and_rows(
         rows.push(schedule_row(action_id));
     }
     (embed, rows)
+}
+
+/// Discord's per-row button limit.
+const MAX_BUTTONS_PER_ROW: usize = 5;
+
+/// #3108 — the conversation controls on a reply card: a link into the
+/// dashboard's conversation drawer when a public URL is configured, and the
+/// ephemeral "Show conversation" button. A composed message starts a new
+/// conversation, so it gets the link only.
+fn conversation_buttons(action_id: &str, email: &Email, public_base: Option<&str>) -> Vec<CreateButton> {
+    let mut buttons = Vec::new();
+    if let Some(base) = public_base {
+        buttons.push(
+            CreateButton::new_link(crate::conversation_card::conversation_url(base, action_id))
+                .label("View conversation"),
+        );
+    }
+    if email.kind != "compose" {
+        buttons.push(
+            CreateButton::new(CustomId::new(action_id, Verb::ShowConversation).to_string())
+                .label("Show conversation")
+                .style(ButtonStyle::Secondary),
+        );
+    }
+    buttons
 }
 
 /// #501 — can this card's action ride the scheduled-send pipeline? Only the
@@ -2471,5 +2515,81 @@ mod tests {
         assert!(d.contains("The plain alternative the sender wrote."), "{d}");
         assert!(!d.contains("Content-Type"), "MIME headers never render: {d}");
         assert!(!d.contains("ab-1"), "MIME boundaries never render: {d}");
+    }
+
+    // ---------------------------------------------------------------------
+    // #3108: conversation controls on reply cards.
+    // ---------------------------------------------------------------------
+
+    fn card_rows(e: &Email, draft: &str, base: Option<&str>) -> Vec<serde_json::Value> {
+        let (_, rows) = card_embed_and_rows("act-c", e, draft, 0, base);
+        rows.iter().map(|r| serde_json::to_value(r).expect("row serializes")).collect()
+    }
+
+    fn buttons(row: &serde_json::Value) -> Vec<serde_json::Value> {
+        row["components"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn reply_card_links_the_conversation_when_a_public_url_is_set() {
+        let rows = card_rows(&email(), "Sounds good.", Some("https://jarvis.example"));
+        let first = buttons(&rows[0]);
+        let link = first.iter().find(|b| b["label"] == "View conversation").expect("link button");
+        assert_eq!(link["style"], 5, "link style");
+        assert_eq!(link["url"], "https://jarvis.example/web?pane=approvals&action=act-c&view=conversation");
+        assert!(first.iter().any(|b| b["custom_id"] == "aa:act-c:show_conv"));
+        assert_eq!(first.len(), 5);
+    }
+
+    #[test]
+    fn no_public_url_means_no_link_button() {
+        let rows = card_rows(&email(), "Sounds good.", None);
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(!all.contains("View conversation"));
+        assert!(!all.contains("\"url\""));
+        assert!(all.contains("aa:act-c:show_conv"), "the ephemeral button needs no URL");
+    }
+
+    #[test]
+    fn conversation_controls_respect_discord_row_limits_on_the_fullest_card() {
+        // Needs-input + quick refine + schedule: the most rows a card has.
+        let marked = append_needs_input_marker("Hi,\n\nN", &[("share_doc".into(), "the deck".into())]);
+        let rows = card_rows(&email(), &marked, Some("https://jarvis.example"));
+        assert!(rows.len() <= 5, "{} rows", rows.len());
+        for row in &rows {
+            assert!(buttons(row).len() <= MAX_BUTTONS_PER_ROW);
+        }
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(all.contains("View conversation") && all.contains("aa:act-c:show_conv"));
+    }
+
+    #[test]
+    fn every_reply_platform_gets_the_controls() {
+        for platform in ["gmail", "imessage", "slack", "whatsapp", "instagram", "linkedin", "discord", "telegram"] {
+            let mut e = email();
+            e.platform = platform.into();
+            let all = serde_json::to_string(&card_rows(&e, "ok", Some("https://j.example"))).unwrap();
+            assert!(all.contains("View conversation"), "{platform}");
+            assert!(all.contains("aa:act-c:show_conv"), "{platform}");
+        }
+    }
+
+    #[test]
+    fn compose_card_gets_the_link_but_no_thread_button() {
+        let mut e = email();
+        e.kind = "compose".into();
+        e.platform = "imessage".into();
+        let all = serde_json::to_string(&card_rows(&e, "hey", Some("https://j.example"))).unwrap();
+        assert!(all.contains("View conversation"));
+        assert!(!all.contains("show_conv"));
+    }
+
+    #[test]
+    fn non_reply_cards_keep_their_two_buttons() {
+        let mut e = email();
+        e.kind = "rsvp".into();
+        let rows = card_rows(&e, "{}", Some("https://j.example"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(buttons(&rows[0]).len(), 2);
     }
 }

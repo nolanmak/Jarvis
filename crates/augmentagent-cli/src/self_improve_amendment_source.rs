@@ -350,8 +350,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     async fn fixture() -> (tempfile::TempDir, tempfile::TempDir, String, Vec<crate::autoship_workflow::NativeScopeCustody>) {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let control = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("source-evidence-root-").unwrap();
+        let control = augmentagent_test_support::canonical_tempdir("source-evidence-control-").unwrap();
         std::fs::set_permissions(control.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(root.path().join("behavior.rs"), "pub fn behavior() -> bool { false }\n").unwrap();
         std::fs::write(root.path().join("zzz-invalid.bin"),[0xff]).unwrap();
@@ -664,7 +664,7 @@ mod tests {
         // Production Git metadata and source remain read-only. Measure current
         // engine fingerprints in a disposable shared-object clone, never by
         // adding temporary worktrees to the deployed repository or state root.
-        let scratch=tempfile::tempdir_in("/tmp").unwrap();
+        let scratch=augmentagent_test_support::canonical_tempdir("source-clone-").unwrap();
         std::fs::set_permissions(scratch.path(),std::fs::Permissions::from_mode(0o700)).unwrap();
         let clone=scratch.path().join("repo");
         let cloned=Command::new("/usr/bin/git").args(["--no-replace-objects","-c","core.hooksPath=/dev/null","clone","--shared","--no-checkout","--"])

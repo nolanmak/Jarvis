@@ -181,20 +181,23 @@ export async function turnActivity(db: ReadDb, turnId: string): Promise<Activity
   if (!turn) return null;
   const finishedAt = turn.status === "queued" || turn.status === "running" ? null : turn.finished_at ?? null;
   let activity: TurnActivity = { source: "none", model: null, steps: [], usage: null };
-  const session = db.nativeSession(turn.thread_id);
-  if (session?.provider === "claude") {
-    const file = await findTranscript(session.session_id);
-    if (file) activity = transcriptActivity(await tailSince(file, turn.created_at, "timestamp"), turn.created_at, finishedAt);
-  }
-  if (!activity.steps.length) {
-    const audit = auditActivity(await tailSince(auditLogPath(), turn.created_at, "ts"), turn.thread_id, turnId);
-    if (audit.steps.length) activity = { ...audit, model: audit.model ?? activity.model, usage: activity.usage };
-  }
   let browser: LiveBrowser | null = null;
-  try {
-    browser = await liveBrowser(turnId, finishedAt === null);
-  } catch {
-    browser = null; // no TabAgent here, or nothing recorded: the loader just leaves the screen out
+  if (turn.status !== "queued") {
+    const startedAt = db.nativeTurnStartedAt(turn.thread_id, turnId);
+    const session = startedAt === null ? null : db.nativeSession(turn.thread_id);
+    if (startedAt !== null && session?.provider === "claude") {
+      const file = await findTranscript(session.session_id);
+      if (file) activity = transcriptActivity(await tailSince(file, startedAt, "timestamp"), startedAt, finishedAt);
+    }
+    if (!activity.steps.length) {
+      const audit = auditActivity(await tailSince(auditLogPath(), turn.created_at, "ts"), turn.thread_id, turnId);
+      if (audit.steps.length) activity = { ...audit, model: audit.model ?? activity.model, usage: activity.usage };
+    }
+    try {
+      browser = await liveBrowser(turnId, turn.status === "running");
+    } catch {
+      // TabAgent unavailable or no recording.
+    }
   }
   return {
     ...activity,

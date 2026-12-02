@@ -1606,7 +1606,7 @@ else:
     }
     #[tokio::test]
     async fn inherited_policy_drift_requests_reconciliation_without_blessing_stale_ci() {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         let (old, main) = retained_policy_fixture(&root).await;
         let audit = test_resource_audit(directory.path());
@@ -1664,7 +1664,7 @@ else:
     #[tokio::test]
     async fn candidate_policy_edits_cannot_masquerade_as_inherited_drift() {
         use sha2::{Digest, Sha256};
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         retained_policy_fixture(&root).await;
         let path = ".github/workflows/apple-notes.yml";
@@ -1694,7 +1694,7 @@ else:
     }
     #[tokio::test]
     async fn unreviewed_main_policy_cannot_supply_reconciliation_authority() {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         let (old, _) = retained_policy_fixture(&root).await;
         let path = ".github/workflows/apple-notes.yml";
@@ -1732,7 +1732,7 @@ else:
     #[tokio::test]
     async fn legacy_parked_policy_drift_gets_a_same_day_reconciliation_without_state_edits() {
         use crate::autoship_workflow::{Binding, NextAction, Stage, WorkflowStore};
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         retained_policy_fixture(&root).await;
         let head = commit_policy_fixture(&root, "preserved candidate").await;
@@ -1840,10 +1840,7 @@ else:
 
     #[tokio::test]
     async fn prepublication_requires_a_checkout_without_claiming_a_passing_gate() {
-        let directory = tempfile::Builder::new()
-            .prefix("hosted-ci-preflight-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-preflight-").unwrap();
         let audit = test_resource_audit(directory.path());
         let error = preflight(directory.path(), &audit).await.unwrap_err();
         assert!(error.downcast_ref::<AwaitingHostedCi>().is_none());
