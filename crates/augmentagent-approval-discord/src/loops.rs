@@ -94,6 +94,15 @@ pub use delivery::{
 #[cfg(test)]
 #[path = "loop_delivery_tests.rs"]
 mod delivery_tests;
+#[path = "web_loops.rs"]
+mod web;
+pub use web::{
+    handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref, resolve_web_reminder,
+    web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
+};
+#[cfg(test)]
+#[path = "web_loops_tests.rs"]
+mod web_tests;
 
 fn loop_request_id(id: &str, created_at_ms: i64, last_run_ms: Option<i64>) -> String {
     // Until record_user_loop_run commits, retrying a crashed occurrence must
@@ -214,7 +223,7 @@ pub struct ParsedLoop {
 ///
 /// Case-insensitive on the unit word. The numeric portion must be a positive
 /// integer.
-#[allow(dead_code)] // used by tests + kept as a deterministic fallback reference
+/// Also reads the delay of a one-time web reminder (#2817).
 fn parse_time_at(s: &str) -> Option<(i64, usize)> {
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -462,6 +471,20 @@ pub async fn handle_loop_command_with_model(
     text: &str,
     model_profile: Option<&str>,
 ) -> String {
+    handle_loop_command_on(store, parser, "discord", owner, channel_ref, text, model_profile).await
+}
+
+/// [`handle_loop_command_with_model`] for a loop created on `channel`
+/// (`discord`, or `web` for a Jarvis Dashboard thread, #2817).
+pub async fn handle_loop_command_on(
+    store: Option<&Store>,
+    parser: Option<&dyn LoopCommandParser>,
+    channel: &str,
+    owner: &str,
+    channel_ref: &str,
+    text: &str,
+    model_profile: Option<&str>,
+) -> String {
     let Some(store) = store else {
         return "loop registry unavailable (store not wired)".to_string();
     };
@@ -526,7 +549,7 @@ pub async fn handle_loop_command_with_model(
             });
             match store.create_user_loop_with_model(
                 owner,
-                "discord",
+                channel,
                 channel_ref,
                 parsed.interval_secs,
                 &parsed.prompt,
@@ -689,6 +712,9 @@ impl LoopScheduler {
         // of grace at creation time, this ordering guarantees the boundary
         // iteration always runs.
         let loops = self.store.list_active_user_loops()?;
+        // #2817 — loops whose run this tick was their last one: the result
+        // just posted, so an expiry notice right after it says nothing new.
+        let mut final_runs = std::collections::HashSet::new();
         for l in loops {
             // A completed final delivery can survive a crash before the expiry
             // sweep. Never turn that recovery into a new model occurrence.
@@ -731,6 +757,9 @@ impl LoopScheduler {
                 continue;
             }
             self.run_one(&l, due_at).await;
+            if l.expires_at_ms.is_some_and(|expires| expires <= now_millis()) {
+                final_runs.insert(l.id.clone());
+            }
         }
         // Sweep any loops whose `for <duration>` deadline has passed. The
         // store stops them in one statement and returns the surface info so
@@ -740,6 +769,9 @@ impl LoopScheduler {
         match self.store.stop_expired_user_loops(sweep_now) {
             Ok(expired) => {
                 for (id, _channel, channel_ref) in expired {
+                    if final_runs.contains(&id) {
+                        continue;
+                    }
                     let body = format!("🛑 loop `{id}` expired (duration reached)");
                     if let Err(e) = self.poster.post_to(&channel_ref, &body).await {
                         warn!(loop_id = %id, "expiry-notice post failed: {e:#}");
