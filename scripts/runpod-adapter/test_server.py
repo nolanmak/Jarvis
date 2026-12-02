@@ -21,6 +21,12 @@ os.environ.setdefault('RUNPOD_API_KEY', 'test-runpod-key')
 os.environ.setdefault('ADAPTER_API_KEY', 'test-client-key')
 spec.loader.exec_module(module)
 
+# Hosted runners can stall SQLite journal setup for seconds; keep the client
+# waiting long enough that a slow handler is not mistaken for a failure. Test
+# servers set daemon_threads = False so server_close() joins in-flight handlers
+# before the temporary journal directory is removed underneath them.
+CLIENT_TIMEOUT = 30
+
 
 class NormalizeMessagesTests(unittest.TestCase):
     def test_responses_conversion_text_parts_become_ollama_strings(self):
@@ -248,13 +254,14 @@ class JobLifecycleTests(unittest.TestCase):
                                        'prompt_eval_count': 8, 'eval_count': 2}}
                 raise AssertionError(url)
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', upstream):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'qwen38-27b', 'messages': [{'role': 'user', 'content': 'hello'}]}),
                         {'Authorization': 'Bearer test-client-key', 'Content-Type': 'application/json',
@@ -263,7 +270,7 @@ class JobLifecycleTests(unittest.TestCase):
                     self.assertEqual(response.status, 200)
                     self.assertEqual(json.load(response)['usage']['total_tokens'], 10)
                     conn.close()
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('GET', '/v1/jobs/timed-turn', headers={
                         'Authorization': 'Bearer test-client-key'})
                     response = conn.getresponse()
@@ -279,7 +286,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_old_job_journal_migrates_without_inventing_timing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -357,13 +364,14 @@ class JobLifecycleTests(unittest.TestCase):
                             'output': {'message': {'role': 'assistant', 'content': 'READY'}}}
                 raise AssertionError(url)
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', upstream):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'qwen38-27b', 'messages': [{'role': 'user', 'content': 'hello'}]}),
                         {'Authorization': 'Bearer test-client-key', 'Content-Type': 'application/json',
@@ -377,7 +385,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_queue_poll_rejects_another_jobs_completion(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -395,13 +403,14 @@ class JobLifecycleTests(unittest.TestCase):
                             'output': {'message': {'role': 'assistant', 'content': 'READY'}}}
                 raise AssertionError(url)
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', upstream):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'qwen38-27b', 'messages': [{'role': 'user', 'content': 'hello'}]}),
                         {'Authorization': 'Bearer test-client-key', 'Content-Type': 'application/json',
@@ -415,7 +424,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_runpod_rejections_keep_auth_rate_limit_and_ambiguous_errors_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,6 +445,7 @@ class JobLifecycleTests(unittest.TestCase):
                                              io.BytesIO(b'private response body'))
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -449,7 +459,7 @@ class JobLifecycleTests(unittest.TestCase):
                                 (429, 429, 'rate_limit_error'),
                                 (503, 409, 'reconciliation_required')):
                             status[0] = upstream_status
-                            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                             conn.request('POST', '/v1/chat/completions', json.dumps({
                                 'model': model,
                                 'messages': [{'role': 'user', 'content': 'synthetic ' + str(upstream_status)}]}),
@@ -468,7 +478,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_qwen_tool_choice_none_omits_tools_and_required_fails_before_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -488,6 +498,7 @@ class JobLifecycleTests(unittest.TestCase):
                 raise AssertionError('unexpected Runpod call')
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -497,7 +508,7 @@ class JobLifecycleTests(unittest.TestCase):
                     for choice, expected in (('none', 200), ('required', 400),
                                              ({'type': 'function', 'function': {'name': 'Read'}}, 400),
                                              ('auto', 200)):
-                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                         conn.request('POST', '/v1/chat/completions', json.dumps({
                             'model': 'qwen38-27b',
                             'messages': [{'role': 'user', 'content': 'synthetic request'}],
@@ -517,7 +528,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_unmatched_tool_results_are_bad_requests_without_a_paid_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -526,6 +537,7 @@ class JobLifecycleTests(unittest.TestCase):
                 'base_url': 'https://api.runpod.ai/v2/endpoint', 'max_output_tokens': 128}}))
             journal_path = pathlib.Path(tmp) / 'jobs.sqlite3'
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -539,7 +551,7 @@ class JobLifecycleTests(unittest.TestCase):
                          {'role': 'user', 'content': 'skip the missing result'}],
                     ):
                         with self.subTest(messages=messages):
-                            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                            conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                             conn.request('POST', '/v1/chat/completions', json.dumps({
                                 'model': 'qwen38-27b', 'messages': messages}),
                                 {'Authorization': 'Bearer test-client-key',
@@ -552,7 +564,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_malformed_worker_tool_call_never_becomes_an_executable_gateway_reply(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -573,13 +585,14 @@ class JobLifecycleTests(unittest.TestCase):
                 raise AssertionError('unexpected Runpod call')
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', upstream):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'qwen38-27b', 'messages': [{'role': 'user',
                         'content': 'synthetic request'}]}),
@@ -595,7 +608,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_glm_load_balancer_request_caps_output_before_upstream(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -627,13 +640,14 @@ class JobLifecycleTests(unittest.TestCase):
                 return Upstream()
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'request', upstream):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'glm-5.3-flash', 'messages': [{'role': 'user', 'content': 'hello'}],
                         'max_completion_tokens': 64000}),
@@ -648,7 +662,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_load_balancer_stream_failure_does_not_append_a_second_http_response(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -676,13 +690,14 @@ class JobLifecycleTests(unittest.TestCase):
                     raise TimeoutError('synthetic stream interruption')
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 with mock.patch.object(module, 'ROUTES', routes), \
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'request', return_value=Upstream()):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/chat/completions', json.dumps({
                         'model': 'glm-5.3-flash', 'stream': True,
                         'messages': [{'role': 'user', 'content': 'synthetic request'}]}),
@@ -697,7 +712,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_existing_journal_rows_survive_endpoint_column_migration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -751,6 +766,7 @@ class JobLifecycleTests(unittest.TestCase):
             journal.start('request-1', 'qwen38-27b', 'queue', 'https://old-endpoint.test')
             journal.submitted('request-1', 'job-1')
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -759,7 +775,7 @@ class JobLifecycleTests(unittest.TestCase):
                     return {'id': 'job-1', 'status': 'COMPLETED'}
                 with mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', completed):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/jobs/request-1/reconcile', '',
                                  {'Authorization': 'Bearer test-client-key'})
                     response = conn.getresponse()
@@ -770,7 +786,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_authenticated_cancel_confirms_queue_job_and_marks_load_balancer_unsupported(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -787,6 +803,7 @@ class JobLifecycleTests(unittest.TestCase):
                 upstream.append((url, payload))
                 return {'id': 'job-1', 'status': 'CANCELLED'}
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -796,7 +813,7 @@ class JobLifecycleTests(unittest.TestCase):
                             ('queue-request', 200, 'CANCELLED'),
                             ('lb-request', 202, 'CANCELLATION_UNSUPPORTED'),
                             ('unknown-request', 202, 'CANCELLATION_UNKNOWN')):
-                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                         conn.request('POST', f'/v1/jobs/{request_id}/cancel', '',
                                      {'Authorization': 'Bearer test-client-key'})
                         response = conn.getresponse()
@@ -813,7 +830,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_cancel_during_submission_captures_job_id_and_cancels_it_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -834,6 +851,7 @@ class JobLifecycleTests(unittest.TestCase):
                     return {'id': 'job-1', 'status': 'CANCELLED'}
                 raise AssertionError('cancelled job must not be polled')
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             result = []
@@ -854,7 +872,7 @@ class JobLifecycleTests(unittest.TestCase):
                      mock.patch.object(module, 'rpc', upstream):
                     sender.start()
                     self.assertTrue(entered.wait(timeout=2))
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('POST', '/v1/jobs/turn-1/cancel', '',
                                  {'Authorization': 'Bearer test-client-key'})
                     response = conn.getresponse()
@@ -874,7 +892,7 @@ class JobLifecycleTests(unittest.TestCase):
                 sender.join(timeout=5)
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_journal_refuses_a_shared_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -963,6 +981,7 @@ class JobLifecycleTests(unittest.TestCase):
                 raise TimeoutError('Runpod may have accepted the job')
 
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -970,7 +989,7 @@ class JobLifecycleTests(unittest.TestCase):
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', lost_response):
                     for _ in range(2):
-                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                         conn.request('POST', '/v1/chat/completions', json.dumps({
                             'model': 'qwen38-27b', 'messages': [
                                 {'role': 'user', 'content': 'hello'}]}),
@@ -986,7 +1005,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_cancel_acknowledgement_must_name_job_and_confirm_cancelled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1030,6 +1049,7 @@ class JobLifecycleTests(unittest.TestCase):
                 calls.append(url)
                 raise TimeoutError('Runpod accepted the job but response was lost')
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -1037,7 +1057,7 @@ class JobLifecycleTests(unittest.TestCase):
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'rpc', lost_response):
                     for expected in (409, 409):
-                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                         conn.request('POST', '/v1/chat/completions',
                                      json.dumps({'model': 'qwen38-27b', 'messages': [
                                          {'role': 'user', 'content': 'hello'}]}),
@@ -1053,7 +1073,7 @@ class JobLifecycleTests(unittest.TestCase):
                 self.assertEqual(module.JobJournal(journal_path).get('one-logical-turn')['state'],
                                  'SUBMISSION_UNKNOWN')
                 with mock.patch.object(module, 'JOURNAL', journal_path):
-                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                    conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                     conn.request('GET', '/v1/jobs/one-logical-turn', headers={
                         'Authorization': 'Bearer test-client-key'})
                     response = conn.getresponse()
@@ -1063,7 +1083,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_load_balancer_retry_uses_the_same_journal_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1076,6 +1096,7 @@ class JobLifecycleTests(unittest.TestCase):
                 calls.append(url)
                 raise TimeoutError('load balancer may have accepted request')
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -1083,7 +1104,7 @@ class JobLifecycleTests(unittest.TestCase):
                      mock.patch.object(module, 'JOURNAL', journal_path), \
                      mock.patch.object(module, 'request', lost_response):
                     for expected in (409, 409):
-                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                        conn = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=CLIENT_TIMEOUT)
                         conn.request('POST', '/v1/chat/completions',
                                      json.dumps({'model': 'glm-5.3-flash', 'messages': [
                                          {'role': 'user', 'content': 'hello'}]}),
@@ -1100,7 +1121,7 @@ class JobLifecycleTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
     def test_busy_adapter_rejects_an_extra_paid_request_before_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1117,6 +1138,7 @@ class JobLifecycleTests(unittest.TestCase):
                 release.wait(timeout=2)
                 raise TimeoutError('upstream uncertain')
             server = module.http.server.ThreadingHTTPServer(('127.0.0.1', 0), module.Handler)
+            server.daemon_threads = False
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             first_status = []
@@ -1151,7 +1173,7 @@ class JobLifecycleTests(unittest.TestCase):
                 release.set()
                 server.shutdown()
                 server.server_close()
-                worker.join(timeout=2)
+                worker.join(timeout=CLIENT_TIMEOUT)
 
 
 if __name__ == '__main__':
