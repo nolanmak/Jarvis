@@ -1,5 +1,9 @@
 """The one launch module (spec D1): every guest boots through sandbox_backend."""
 import importlib.util
+import json
+import os
+import shutil
+import subprocess
 from pathlib import Path
 import stat
 import tempfile
@@ -176,6 +180,76 @@ class SandboxBackendTests(unittest.TestCase):
                 with self.assertRaises(sandbox.Unavailable):
                     sandbox.sandbox_uid()  # not root-owned
             self.assertIsNone(sandbox.trusted_owners({'memory_mb': 512}), 'v1 must not read the launcher config')
+
+
+class SmokeTests(unittest.TestCase):
+    """D8 readiness smoke: one tiny bundle through the root launcher (fake runsc here)."""
+    PASS = {'p1': True, 'p4': True, 'loopback': True}
+
+    def setUp(self):
+        self.sandbox = load('sandbox_backend_smoke', 'sandbox_backend.py')
+        self.launcher = load('jarvis_runsc_launcher_smoke', 'jarvis-runsc-launcher.py')
+        # The launcher refuses any symlinked path component, so resolve the temp root.
+        self.home = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.runtime = self.home / 'runtime.json'
+        self.write_runtime({'version': 2, 'gvisor_dir': '/opt/gvisor', 'gvisor_manifest': {'runsc': '0' * 64},
+                            'launcher_sha256': '1' * 64, 'memory_mb': 1024})
+
+    def write_runtime(self, config):
+        self.runtime.write_text(json.dumps(config))
+        self.runtime.chmod(0o600)
+
+    def fake_runsc(self, stdout, code=0):
+        """Stands in for `sudo -n jarvis-runsc`: checks the bundle with the real launcher's schema."""
+        calls, seen = [], {}
+
+        def run(argv, **kwargs):
+            calls.append(list(argv))
+            if argv[3] == 'run':
+                bundle = Path(argv[4])
+                config = json.loads((bundle / 'config.json').read_text())
+                self.assertEqual(stat.S_IMODE((bundle / 'config.json').stat().st_mode), 0o600)
+                seen['config'] = self.launcher.build_config(str(bundle), config, os.getuid(), argv[5], 4096, 512,
+                                                            lambda info: info.st_uid)
+                seen['probe'] = (bundle / 'rootfs' / 'smoke-probe.py').read_text()
+                return subprocess.CompletedProcess(argv, code, stdout=stdout)
+            return subprocess.CompletedProcess(argv, 0, stdout=b'')
+        return run, calls, seen
+
+    def test_smoke_mode_checks_p1_p4_and_loopback(self):
+        prefix = ['sudo', '-n', '/usr/local/libexec/jarvis-runsc']
+        run, calls, seen = self.fake_runsc(json.dumps(self.PASS).encode() + b'\n')
+        self.assertTrue(self.sandbox.smoke(self.runtime, run=run, home=self.home))
+        self.assertEqual(calls[0][:4], prefix + ['run'])
+        bundle, ident = calls[0][4], calls[0][5]
+        self.assertRegex(ident, r'\A[0-9a-f]{16}\Z')
+        self.assertTrue(bundle.startswith(str(self.home / '.local/state/augmentagent/sandbox') + '/'))
+        self.assertEqual(calls[-1], prefix + ['delete', ident])
+        self.assertFalse(Path(bundle).exists(), 'smoke bundle left behind')
+        self.assertEqual(seen['probe'], self.sandbox.SMOKE_PROBE)
+        process = seen['config']['process']
+        self.assertEqual(process['args'], ['/usr/bin/python3', '-I', '/smoke-probe.py', str(os.getuid()), str(os.getgid())])
+        self.assertIn({'destination': '/usr', 'type': 'bind', 'source': '/usr', 'options': ['ro', 'nosuid', 'nodev', 'bind']},
+                      seen['config']['mounts'])
+        for check in ('p1', 'p4', 'loopback'):
+            self.assertIn(check, self.sandbox.SMOKE_PROBE)
+            with self.subTest(failing=check):
+                run, calls, _ = self.fake_runsc(json.dumps({**self.PASS, check: False}).encode())
+                self.assertFalse(self.sandbox.smoke(self.runtime, run=run, home=self.home))
+                self.assertEqual(calls[-1][3], 'delete')
+        for stdout, code in ((json.dumps(self.PASS).encode(), 1), (b'not json', 0), (b'{"p1": true}', 0),
+                             (json.dumps({**self.PASS, 'p1': 1}).encode(), 0)):
+            with self.subTest(stdout=stdout, code=code):
+                run, calls, _ = self.fake_runsc(stdout, code)
+                self.assertFalse(self.sandbox.smoke(self.runtime, run=run, home=self.home))
+                self.assertEqual(calls[-1][3], 'delete')
+        # The smoke never runs for a v1 (QEMU) config: version alone selects the path.
+        self.write_runtime({'qemu': '/usr/bin/qemu', 'memory_mb': 1024})
+        run, calls, _ = self.fake_runsc(json.dumps(self.PASS).encode())
+        self.assertFalse(self.sandbox.smoke(self.runtime, run=run, home=self.home))
+        self.assertEqual(calls, [])
+        self.assertEqual(self.sandbox.main(['--smoke']), 2)
 
 
 if __name__ == '__main__':
