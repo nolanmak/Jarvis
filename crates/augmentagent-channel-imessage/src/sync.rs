@@ -12,7 +12,8 @@ use anyhow::Result;
 use augmentagent_channel_core::dm_alert::{self, DmAlertPolicy, DmEvent};
 use augmentagent_store::{PhoneIdentity, Store};
 use augmentagent_wiki::{
-    merge_person_page, slug_from_email, IdentityIndex, PersonPatch, WikiLayout,
+    get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
+    WikiLayout,
 };
 use chrono::DateTime;
 use serde::Serialize;
@@ -56,7 +57,7 @@ pub struct ImessageSyncer<'a> {
 
 impl ImessageSyncer<'_> {
     pub fn run(&self) -> Result<ImessageReport> {
-        let index = IdentityIndex::build(self.layout)?;
+        let mut index = IdentityIndex::build(self.layout)?;
         let mut report = ImessageReport {
             applied: self.apply,
             ..Default::default()
@@ -86,6 +87,18 @@ impl ImessageSyncer<'_> {
                 .unwrap_or_else(|| conv.identifier.clone());
 
             let title = clean_title(&conv.title);
+            let mut patch = PersonPatch::new()
+                .with_display_name(title.clone())
+                .identity("imessage", &handle)
+                .source(format!(
+                    "iMessage history: {} messages through {} ({})",
+                    entries.len(),
+                    last_date.unwrap_or("unknown"),
+                    conv.service
+                ));
+            if handle.starts_with('+') {
+                patch = patch.identity("phone", &handle);
+            }
             let (slug, existing_path) = match self.resolve(&index, &handle) {
                 Some(hit) => hit,
                 None => {
@@ -113,30 +126,21 @@ impl ImessageSyncer<'_> {
                     // people pages carried a phone, so without this step
                     // every texter with an email-only page got a duplicate
                     // `<name>_at_contact.md` stub.
-                    if let Some(hit) = self.resolve_by_name(&title) {
+                    let by_name = self.resolve_by_name(&title).map(|(slug, _)| slug);
+                    let new_slug = by_name
+                        .clone()
+                        .unwrap_or_else(|| slug_from_email(&format!("{title}@contact")));
+                    // #3183: the one creation point. It also remembers this
+                    // handle for the rest of the run.
+                    let target = get_or_create_person(self.layout, &mut index, &patch, &new_slug);
+                    if by_name.as_ref() == Some(&target.slug) {
                         report.resolved_by_name += 1;
-                        hit
-                    } else {
-                        let slug = slug_from_email(&format!("{title}@contact"));
-                        let path = self.layout.people_dir().join(format!("{slug}.md"));
-                        (slug, path)
                     }
+                    (target.slug, target.path)
                 }
             };
 
             let existing = std::fs::read_to_string(&existing_path).ok();
-            let mut patch = PersonPatch::new()
-                .with_display_name(title.clone())
-                .identity("imessage", &handle)
-                .source(format!(
-                    "iMessage history: {} messages through {} ({})",
-                    entries.len(),
-                    last_date.unwrap_or("unknown"),
-                    conv.service
-                ));
-            if handle.starts_with('+') {
-                patch = patch.identity("phone", &handle);
-            }
             let merged = merge_person_page(existing.as_deref(), &patch);
 
             // Stamp `updated:` with the last message date on the merged
@@ -692,6 +696,27 @@ mod tests {
                 .person_slug,
             "derek-meegan"
         );
+    }
+
+    /// #3183: the page holds the number in another format (as LLM ingest
+    /// wrote it); the iMessage handle must land there, not on a stub.
+    #[test]
+    fn backfill_resolves_a_differently_formatted_phone_instead_of_stubbing() {
+        let (dir, layout, store) = fresh_env();
+        std::fs::write(
+            layout.people_dir().join("14155550123.md"),
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n---\n\n# 14155550123\n",
+        )
+        .unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[("+14155550123", "John_Smith", "John Smith", DM_MD)],
+        );
+        let syncer = ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true };
+        let report = syncer.run().unwrap();
+        assert_eq!(report.pages_created, 0, "{:?}", report.diffs);
+        assert_eq!(report.diffs[0].slug.as_deref(), Some("14155550123"));
+        assert_eq!(std::fs::read_dir(layout.people_dir()).unwrap().count(), 1);
     }
 
     #[test]

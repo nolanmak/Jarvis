@@ -86,7 +86,7 @@ class OciBundleTests(unittest.TestCase):
                             bind('/native', str(self.root / 'provider'), RO)]
         else:
             args = ['/usr/bin/python3', '-I', '-S', '/guest.py']
-            mounts = tmp + [bind('/usr', '/usr', RO), bind('/ort-cache', str(self.root / 'ort'), RO)]
+            mounts = self.compute_tmpfs() + [bind('/usr', '/usr', RO), bind('/ort-cache', str(self.root / 'ort'), RO)]
         return {'ociVersion': '1.0.2',
                 'process': {'terminal': False, 'user': {'uid': 0, 'gid': 0}, 'args': args,
                             'env': ['PATH=/usr/bin:/bin', 'LANG=C.UTF-8'], 'cwd': '/',
@@ -96,6 +96,46 @@ class OciBundleTests(unittest.TestCase):
                 'mounts': [{'destination': '/proc', 'type': 'proc', 'source': 'proc'}] + mounts,
                 'linux': {'namespaces': [{'type': name} for name in ('pid', 'ipc', 'uts', 'mount', 'network')],
                           'resources': D6}}
+
+    @staticmethod
+    def compute_tmpfs():
+        """#3135: the KVM compute guest's tmpfs sizes."""
+        tmpfs = lambda destination, *options: {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs',
+                                               'options': ['nosuid', 'nodev', *options]}
+        return [tmpfs('/tmp', 'size=128m', 'mode=1777'), tmpfs('/home/worker', 'size=16m'),
+                tmpfs('/work', 'size=256m', 'mode=0700'), tmpfs('/outputs', 'size=64m', 'mode=0700')]
+
+    def test_compute_tmpfs_rows_are_sized_like_kvm(self):
+        config = sandbox.bundle_config(self.mounts('compute'), 'compute', 1024)
+        self.assertEqual([m for m in config['mounts'] if m['type'] == 'tmpfs'], self.compute_tmpfs())
+        for mode in ('build', 'native'):
+            with self.subTest(mode=mode):
+                tmpfs = [m for m in sandbox.bundle_config(self.mounts(mode), mode, 1024)['mounts'] if m['type'] == 'tmpfs']
+                self.assertFalse({'/work', '/outputs'} & {m['destination'] for m in tmpfs})
+                self.assertFalse(any(o.startswith('size=') for m in tmpfs for o in m['options']))
+
+    def test_compute_prepare_rows_only_in_compute_mode(self):
+        """#3135: preparation adds a writable /cache and a noexec /root/control, together and only in compute."""
+        prepare = [('/usr', '/usr', True), ('/cache', self.source('staging'), False),
+                   ('/root/control', self.source('control'), False)]
+        config = sandbox.bundle_config(prepare, 'compute', 1024)
+        sandbox.check_bundle_config(config, 'compute', 1024)
+        binds = {m['destination']: m['options'] for m in config['mounts'] if m['type'] == 'bind'}
+        self.assertEqual(binds, {'/usr': RO, '/cache': RW, '/root/control': ['rw', 'nosuid', 'nodev', 'noexec', 'bind']})
+        refused = {
+            'writable cache in execution': [('/usr', '/usr', True), ('/cache', self.source('staging'), False)],
+            'control without a cache': [('/usr', '/usr', True), ('/root/control', self.source('control'), False)],
+            'read-only cache': [prepare[0], ('/cache', self.source('staging'), True), prepare[2]],
+            'cache next to the execution cache': prepare + [('/ort-cache', self.source('ort'), True)],
+            'writable execution cache': [('/usr', '/usr', True), ('/ort-cache', self.source('ort'), False)],
+            'cache in build': self.mounts('build') + [('/cache', self.source('staging'), False)],
+            'cache in native': self.mounts('native') + [('/cache', self.source('staging'), False)],
+            'control in native': self.mounts('native') + [('/root/control', self.source('control'), False)],
+        }
+        for name, mounts in refused.items():
+            mode = 'build' if 'build' in name else 'native' if 'native' in name else 'compute'
+            with self.subTest(name), self.assertRaises(sandbox.Unavailable):
+                sandbox.bundle_config(mounts, mode, 1024)
 
     def test_config_json_is_exact_per_mode(self):
         for mode in ('build', 'native', 'compute'):
@@ -153,6 +193,28 @@ class OciBundleTests(unittest.TestCase):
                 config = copy.deepcopy(good); mutate(config)
                 with self.assertRaises(sandbox.Unavailable):
                     sandbox.check_bundle_config(config, 'build', 1024)
+
+    def test_npm_workspace_path_with_inner_spaces(self):
+        """#3143: the same widened pattern as the launcher, which stays the only authority."""
+        launcher_spec = importlib.util.spec_from_file_location(
+            'jarvis_runsc_launcher_oci', Path(__file__).parents[1] / 'jarvis-runsc-launcher.py')
+        launcher = importlib.util.module_from_spec(launcher_spec)
+        launcher_spec.loader.exec_module(launcher)
+        self.assertEqual(sandbox.NODE_MODULES.pattern, launcher.NODE_MODULES.pattern)
+        spaced = '/workspace/packages/worker space/node_modules'
+        config_path, _ = sandbox.oci_bundle(entries(), self.mounts('build') + [(spaced, self.source('spaced'), True)],
+                                            'build', private_dir=self.private, memory_mb=1024)
+        written = json.loads(config_path.read_text())
+        self.assertIn({'destination': spaced, 'type': 'bind', 'source': str(self.root / 'spaced'), 'options': RO},
+                      written['mounts'])
+        launcher.validate_mounts(written['mounts'], os.getuid(), lambda st: st.st_uid)
+        for destination in ('/workspace/../node_modules', '/workspace/ worker/node_modules',
+                            '/workspace/worker /node_modules', '/workspace/worker  space/node_modules',
+                            '/workspace/worker\tspace/node_modules', '/workspace/worker\nspace/node_modules',
+                            '/workspace/worker\x00space/node_modules'):
+            with self.subTest(destination=destination), self.assertRaises(sandbox.Unavailable):
+                rows = self.mounts('build') + [(destination, self.source('spaced'), True)]
+                sandbox.bundle_config(rows, 'build', 1024)
 
     def test_dropped_entries_absent_from_rootfs(self):
         config_path, rootfs = sandbox.oci_bundle(entries(), self.mounts('build'), 'build',

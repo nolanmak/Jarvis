@@ -574,6 +574,65 @@ async fn web_failures_are_classified_by_store_probe() {
     assert!(reply(&store, "p1").is_none(), "failures are not messages");
 }
 
+/// Stand-in for the model loop parser (#2817).
+struct GrammarParser;
+#[async_trait::async_trait]
+impl augmentagent_approval_discord::LoopCommandParser for GrammarParser {
+    async fn parse(
+        &self,
+        raw: &str,
+        _model: Option<&str>,
+    ) -> std::result::Result<augmentagent_approval_discord::ParsedLoop, String> {
+        augmentagent_approval_discord::parse_create_args(raw)
+    }
+}
+
+#[tokio::test]
+async fn web_loop_commands_are_answered_before_the_model() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_loop_commands_are_answered_before_the_model",
+        "WEB_TURN_LOOP_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let handler = querier(&root, &provider);
+    let store = handler.conversation_store.clone().unwrap();
+    let commands = crate::web_loop_commands::WebLoopCommands::new(
+        Arc::clone(&store),
+        Arc::new(GrammarParser),
+        "owner-2817".into(),
+    );
+    let runner = WebTurnRunner::with_commands(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+        vec![Arc::new(commands)],
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+
+    runner.submit(&thread, "c1", "loop 5m say hi").unwrap();
+    assert_eq!(terminal(&store, "c1").await.status, WebTurnStatus::Done);
+    assert!(reply(&store, "c1").unwrap().contains("created"));
+    runner
+        .submit(&thread, "c2", "remind me in 2 minutes to [Jarvis QA] check")
+        .unwrap();
+    assert_eq!(terminal(&store, "c2").await.status, WebTurnStatus::Done);
+    assert!(reply(&store, "c2").unwrap().contains("remind you in 2m"));
+    runner.submit(&thread, "c3", "loop list").unwrap();
+    assert_eq!(terminal(&store, "c3").await.status, WebTurnStatus::Done);
+    let loops = store.list_user_loops("owner-2817").unwrap();
+    assert_eq!(loops.len(), 2);
+    assert!(loops
+        .iter()
+        .all(|l| l.channel == "web" && l.channel_ref == format!("web:{thread}")));
+    assert!(provider.calls().is_empty(), "commands never reach the model");
+
+    runner.submit(&thread, "c4", "hello there").unwrap();
+    assert_eq!(terminal(&store, "c4").await.status, WebTurnStatus::Done);
+    assert_eq!(provider.calls().len(), 1, "plain chat still goes to the model");
+}
+
 struct PromptCapture(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
@@ -709,4 +768,69 @@ async fn web_turn_end_ends_the_turns_tabagent_session() {
             (Some(format!("web:{thread}:done-1")), Some("web:done-1".into()), bearer),
         ]
     );
+}
+
+fn owner_message(store: &Store, turn_id: &str) -> String {
+    store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT text FROM web_chat_messages WHERE turn_id = ?1 AND role = 'owner'",
+                [turn_id],
+                |r| r.get(0),
+            )
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn web_turns_hand_composer_attachments_to_the_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_turns_hand_composer_attachments_to_the_model",
+        "WEB_TURN_ATTACH_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let handler = querier(&root, &provider);
+    let store = handler.conversation_store.clone().unwrap();
+    let uploads = root.join("web-uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    for (name, bytes) in [
+        (id.to_string(), b"png".to_vec()),
+        (format!("{id}.json"), br#"{"name":"shot.png","mime":"image/png","size":3}"#.to_vec()),
+    ] {
+        let path = uploads.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let runner = WebTurnRunner::with_uploads(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+        Some(uploads.clone()),
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+    let turn_id = "0193a000-0000-7000-8000-0000000000a1";
+
+    assert!(matches!(
+        runner.submit_with(&thread, turn_id, "", &["not-an-id".to_string()]),
+        Err(WebChatError::BadRequest(_))
+    ));
+    let submitted = runner.submit_with(&thread, turn_id, "", &[id.to_string()]).unwrap();
+    assert!(submitted.fresh);
+    assert_eq!(owner_message(&store, turn_id), "\u{1F4CE} shot.png");
+    let done = terminal(&store, turn_id).await;
+    assert_eq!(done.status, WebTurnStatus::Done, "{done:?}");
+
+    let seq = crate::web_attachments::turn_seq(turn_id);
+    let image = format!("/tmp/aa-img-{seq}-0.png");
+    let prompt = provider.calls().last().unwrap().prompt.clone();
+    assert!(prompt.contains(&format!("IMAGE: {image}")), "{prompt}");
+    assert!(!Path::new(&image).exists(), "the turn's copy is deleted when it ends");
+    assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0, "the staged upload is consumed");
+
+    let replay = runner.submit_with(&thread, turn_id, "", &[id.to_string()]).unwrap();
+    assert_eq!((replay.fresh, replay.status), (false, WebTurnStatus::Done), "a replay runs nothing");
 }

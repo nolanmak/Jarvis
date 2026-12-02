@@ -84,6 +84,11 @@ pub use loops::{
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
     validate_tz, LoopCommandParser, LoopPoster, LoopRunner, LoopScheduler, ParsedLoop,
 };
+// #2817 — loops and reminders in Jarvis Dashboard threads.
+pub use loops::{
+    handle_loop_command_on, handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref,
+    resolve_web_reminder, web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
+};
 // #1292 — Slack's loop command reuses the deterministic grammar and checks.
 pub use loops::{parse_create_args, validate_parsed};
 // #2246 — loop findings emailed to allowlisted owner addresses.
