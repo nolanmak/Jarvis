@@ -912,16 +912,25 @@ impl EventHandler for Handler {
             let mut downloaded_txts = download_text_files(&text_files, msg_id.get()).await;
             let signable_root = signable_root(wiki_root.as_deref(), allowed_user_id);
             let extracted_docs = extract_doc_attachments(&docs, msg_id.get(), signable_root).await;
-            downloaded_txts.extend(extracted_docs.text.iter().cloned());
-
-            // #2914 — the owner's own images are archived to S3 (a silent
-            // no-op without a bucket); yolo and relayed turns have none here.
+            // #2914/#995 — the owner's own files (images, text files and
+            // document originals, not the extractions) are archived to S3 and
+            // indexed (a silent no-op without a bucket); yolo and relayed
+            // turns have none here.
             let archived = if allowed_user_id.is_some() && !relayed && !yolo_thread {
                 let today = chrono::Utc::now().with_timezone(&crate::timeparse::owner_zone()).date_naive();
-                crate::owner_images::archive_turn_images(&downloaded_imgs, msg_id.get(), today).await
+                let conversation = channel_id.get().to_string();
+                let source = crate::owner_images::TurnSource {
+                    surface: "discord",
+                    conversation: &conversation,
+                    turn: msg_id.get(),
+                    date: today,
+                };
+                let files = owner_files(&downloaded_imgs, &downloaded_txts, &extracted_docs);
+                crate::owner_images::archive_owner_files(&source, &files).await
             } else {
                 Vec::new()
             };
+            downloaded_txts.extend(extracted_docs.text.iter().cloned());
             let mut current = build_owner_prompt(&user_text, &downloaded_imgs, &downloaded_txts, &archived);
             if yolo_thread && had_attachments {
                 current.push_str("\n[attachments are not available in a yolo thread]");
@@ -3084,12 +3093,28 @@ fn original_doc_path(att: &Attachment, msg_id: u64) -> Option<PathBuf> {
 }
 
 fn original_doc_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    original_doc_history_note_in(att, msg_id, crate::owner_images::archive_index())
+}
+
+/// #995 — once the `/tmp` original has expired, point at the archived copy
+/// when the index has one.
+fn original_doc_history_note_in(att: &Attachment, msg_id: u64, index: Option<&Path>) -> Option<String> {
     let path = original_doc_path(att, msg_id)?;
-    Some(if path.is_file() {
-        format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id)
-    } else {
-        format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename)
+    if path.is_file() {
+        return Some(format!("Owner-supplied original {:?}: {} (Discord drop {msg_id}, attachment {}). Attach directly; prefer the newest drop for revisions.", att.filename, path.display(), att.id));
+    }
+    let archived = index.and_then(|index| crate::owner_images::find_archived(index, "discord", msg_id, &att.filename));
+    Some(match archived {
+        Some(uri) => format!("Owner-supplied original {:?} from Discord drop {msg_id} is archived at {uri}. Run `augmentagent uploads fetch {uri}` and use the printed path; prefer the newest drop for revisions.", att.filename),
+        None => format!("Original {:?} from Discord drop {msg_id} unavailable or expired; request another upload, never silently reconstruct it.", att.filename),
     })
+}
+
+/// #995 — a saved copy of an earlier image or text file, for the history.
+fn archived_history_note(att: &Attachment, msg_id: u64) -> Option<String> {
+    let index = crate::owner_images::archive_index()?;
+    let uri = crate::owner_images::find_archived(index, "discord", msg_id, &att.filename)?;
+    Some(format!("{:?} is archived at {uri} (`augmentagent uploads fetch {uri}` to open it again).", att.filename))
 }
 
 // The task owns one reference through the history window; an active answer owns
@@ -3246,7 +3271,29 @@ fn build_prompt(
     inbound::build_prompt(user_text, images, text_files)
 }
 
-/// #2914 — [`build_prompt`] plus an `ARCHIVED: s3://…` line after each archived image.
+/// #995 — this turn's owner files for the archive, each with the name the owner gave it.
+fn owner_files(
+    images: &[PathBuf],
+    text_files: &[DownloadedTextFile],
+    docs: &DownloadedDocs,
+) -> Vec<crate::owner_images::OwnerFile> {
+    use crate::owner_images::{FileKind, OwnerFile};
+    let named = |path: &Path, kind| OwnerFile {
+        path: path.to_path_buf(),
+        name: inbound::recorded_original_name(path).unwrap_or_else(|| {
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        }),
+        kind,
+    };
+    images
+        .iter()
+        .map(|p| named(p, FileKind::Image))
+        .chain(text_files.iter().map(|t| named(&t.path, FileKind::Text)))
+        .chain(docs.originals.iter().map(|o| named(&***o, FileKind::Document)))
+        .collect()
+}
+
+/// #2914/#995 — [`build_prompt`] plus an `ARCHIVED: s3://…` line for each archived file.
 fn build_owner_prompt(
     user_text: &str,
     images: &[PathBuf],
@@ -3411,7 +3458,9 @@ pub async fn fetch_owner_history(
             body.push_str(attachment_kind_label(&m.attachments));
             if role == "user" {
                 for attachment in &m.attachments {
-                    if let Some(note) = original_doc_history_note(attachment, m.id.get()) {
+                    let note = original_doc_history_note(attachment, m.id.get())
+                        .or_else(|| archived_history_note(attachment, m.id.get()));
+                    if let Some(note) = note {
                         body.push('\n');
                         body.push_str(&note);
                     }
@@ -4579,6 +4628,22 @@ mod tests {
         assert!(original_doc_history_note(&first, id.wrapping_add(2))
             .unwrap()
             .contains("unavailable or expired"));
+        // #995 — an expired original that was archived points at its S3 copy.
+        let index_dir = tempfile::tempdir().unwrap();
+        let index = index_dir.path().join("owner-uploads.jsonl");
+        crate::owner_images::append_records(&index, &[crate::owner_images::UploadRecord {
+            at: 1,
+            surface: "discord".into(),
+            conversation: "c".into(),
+            turn: id.wrapping_add(2).to_string(),
+            kind: crate::owner_images::FileKind::Document,
+            name: first.filename.clone(),
+            size: 1,
+            uri: "s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf".into(),
+        }]);
+        let note = original_doc_history_note_in(&first, id.wrapping_add(2), Some(&index)).unwrap();
+        assert!(note.contains("archived at s3://owner-bucket/owner-uploads/discord/2026-11-29/x.pdf"), "{note}");
+        assert!(note.contains("augmentagent uploads fetch") && !note.contains("expired"), "{note}");
         assert!(old.text.is_empty());
         assert!(old
             .notices

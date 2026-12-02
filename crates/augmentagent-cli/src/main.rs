@@ -33,6 +33,7 @@ mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod conversation_sources;
 mod web_attachments;
+mod uploads_cmd;
 mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
@@ -517,6 +518,12 @@ enum Cmd {
     AppleNotes {
         #[command(subcommand)]
         op: apple_notes::Op,
+    },
+    /// Files the owner sent on Discord or the Jarvis Dashboard, archived to
+    /// S3 (#995): list them, or fetch one back for the ask agent.
+    Uploads {
+        #[command(subcommand)]
+        op: uploads_cmd::Op,
     },
     /// The wiki CRM (#2790): `crm mcp` serves it to other agents (#2798);
     /// `crm tags` classifies contacts into category tags (#2793).
@@ -5586,6 +5593,7 @@ async fn main() -> Result<()> {
         Cmd::Embeddings { op } => embeddings_cmd::run(store, op).await,
         Cmd::TriageCalibration { op } => self_improve::triage_calibration::run(store, op).await,
         Cmd::TriagePrefilter { op } => triage_prefilter_cmd::run(store, op).await,
+        Cmd::Uploads { op } => uploads_cmd::run(op).await,
         Cmd::AppleNotes { op } => match op {
             apple_notes::Op::PollOnce { dry_run } => apple_notes::poll_command(store, dry_run).await,
             apple_notes::Op::FetchAttachment { s3_uri } => {
@@ -18688,18 +18696,23 @@ async fn run_fetch_attachment(
     Ok(())
 }
 
-/// #2914 — owner Discord images are archived through the shared S3 signer; the Discord crate
-/// sits below channel-journal, so the daemon hands it the upload. No bucket configured
-/// installs nothing, and archiving is a silent no-op.
+/// #2914/#995 — owner files (Discord and the Jarvis Dashboard) are archived through the
+/// shared S3 signer and indexed for `augmentagent uploads`; the Discord crate sits below
+/// channel-journal, so the daemon hands it the upload. No bucket configured installs
+/// nothing, and archiving is a silent no-op.
 fn install_owner_image_archive() {
     use augmentagent_channel_journal::s3;
     let Ok(source) = s3::AttachmentSource::from_owner_upload_env() else { return };
-    info!(bucket = source.bucket(), "owner Discord images are archived to S3");
+    let index = uploads_cmd::index_path();
+    info!(bucket = source.bucket(), index = %index.display(), "owner files are archived to S3");
     let source = Arc::new(source);
-    augmentagent_approval_discord::owner_images::set_owner_image_uploader(Box::new(move |key, body, content_type| {
-        let source = Arc::clone(&source);
-        Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
-    }));
+    augmentagent_approval_discord::owner_images::set_owner_upload_archive(
+        Box::new(move |key, body, content_type| {
+            let source = Arc::clone(&source);
+            Box::pin(async move { source.put(&key, body, content_type).await.map_err(|e| e.to_string()) })
+        }),
+        Some(index),
+    );
 }
 
 /// #888 — the ask agent cannot delete what it fetched (`rm` is off its Bash allowlist, `/tmp`

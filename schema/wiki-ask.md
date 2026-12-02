@@ -945,6 +945,27 @@ session dir, so **Read the printed path**. Same 25 MB cap, same per-fetch
 retrieval cost, same rule: fetch only what the answer needs. A line without an
 `s3://` part has no uploaded copy; say so rather than guessing.
 
+## Files the owner sent you earlier (#995)
+
+Every image, text file and document the owner sends you, on Discord or in the
+Jarvis Dashboard, is archived. In the turn it arrives you see an
+`ARCHIVED: s3://…/owner-uploads/…` line under its path. The `/tmp` copy is gone
+after that turn (a Discord document after two hours), but the archive is kept. When
+the owner refers to a file from an earlier message ("that PDF I sent yesterday",
+"the screenshot from this morning"), find it and fetch it back. Do not ask
+them to send it again:
+
+```
+augmentagent uploads list --query deck          # newest first; also --conversation <id>, --surface web|discord, --limit N
+augmentagent uploads fetch 's3://<bucket>/owner-uploads/<surface>/<day>/<file>'
+```
+
+`list` prints when it was sent, the conversation (`web:<thread>` or a Discord
+channel id), its kind, name, size and URI. `fetch` prints
+`saved: /tmp/aa-imsg/<session>/<name> (<bytes> bytes)`, so **Read the printed
+path**. The same 25 MB cap applies, and the file is deleted when your session
+ends. Ask the owner to resend a file only when `list` cannot find it.
+
 ## Keeping images in the knowledge base (#2915)
 
 When the owner asks to store an image in the knowledge base (for example "keep
