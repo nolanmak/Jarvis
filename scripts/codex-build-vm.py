@@ -303,7 +303,20 @@ def worker():
     os.umask(0o022)
 if GVISOR: own_rootfs()
 try:
-    if job.get('build_cache'):
+    if job.get('build_cache') and GVISOR:
+        # The cache is host-backed: only the worker writes it, so the host
+        # sees the service user's files, never the sandbox uid's (D3, D10).
+        import errno
+        seeder=os.fork()
+        if seeder==0:
+            try: worker(); seed_build_cache(); os._exit(0)
+            except OSError as error:
+                full=error.errno in (errno.ENOSPC,errno.EDQUOT) or 'No space left on device' in str(error)
+                os._exit(28 if full else 1)
+            except BaseException: os._exit(1)
+        code=os.waitstatus_to_exitcode(os.waitpid(seeder,0)[1])
+        if code: raise OSError(errno.ENOSPC if code==28 else errno.EIO,'build cache seeding failed')
+    elif job.get('build_cache'):
         seed_build_cache()
     process=subprocess.Popen(job['argv'],cwd='/workspace',env=environment,
         stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -387,9 +400,9 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
     """Execute argv in a disposable source snapshot; return after verified VM exit.
 
     `scratch_dir` holds the VM's private control files (default temp dir when
-    omitted). `build_cache` is an ext4 image, owned by the caller, that outlives
-    this command: its target directory and Cargo home make later builds
-    incremental.
+    omitted). `build_cache` outlives this command, owned by the caller: its
+    target directory and Cargo home make later builds incremental. Under KVM
+    (v1) it is an ext4 image; under gVisor (v2) a private directory (D10).
     """
     workspace = Path(workspace)
     if os.getuid() == 0:
@@ -407,13 +420,18 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
         scratch = Path(scratch_dir)
         if not scratch.is_absolute() or scratch.is_symlink() or not scratch.is_dir():
             raise Unavailable('VM scratch directory must be an absolute directory')
+    cache_directory = sandbox.version(getattr(runtime, 'config', None) or {}) == sandbox.GVISOR
     if build_cache is not None:
         cache = Path(build_cache)
         try:
             info = cache.lstat()
         except OSError:
             info = None
-        if (not cache.is_absolute() or info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        if cache_directory:
+            if (not cache.is_absolute() or info is None or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise Unavailable('invalid build cache directory')
+        elif (not cache.is_absolute() or info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise Unavailable('invalid build cache image')
     validate_snapshot_links(workspace)
@@ -553,6 +571,8 @@ poweroff -f
         destinations.update({f'node_{index}': str(Path('/workspace') / relative) for index, (relative, _) in enumerate(node_mounts)})
         guest_mounts = [(destinations[tag], str(path), readonly) for tag, path, readonly in shares]
         guest_mounts.insert(1, ('/etc/alternatives', '/etc/alternatives', True))
+        if gvisor and build_cache is not None:
+            guest_mounts.append(('/build-cache', str(build_cache), False))
         owners = sandbox.trusted_owners(config)
         host_environment = {'PATH': os.defpath}
         supervisor = Path(__file__).with_name('provider-supervisor.py')
@@ -564,13 +584,12 @@ poweroff -f
             host_environment["JARVIS_STORAGE_LEASE_FDS"] = ','.join(str(fd) for fd in getattr(storage_lease,'fds',[storage_lease.fd]))
         with tempfile.TemporaryFile(dir=private) as log, ExitStack() as owned:
             if gvisor:
-                if build_cache is not None:
-                    raise Unavailable('gVisor builds take a cache directory, not an image')
                 # The bundle dir outlives an unverified cleanup, like the private dir.
                 bundle_dir = owned.enter_context(command_paths(sandbox.new_private_dir('build')))
             launch = sandbox.prepare(sandbox.Spec(runtime=config, mode='build', entries=entries,
                 mounts=guest_mounts if gvisor else shares,
-                memory_mb=config['memory_mb'], private_dir=bundle_dir if gvisor else private, archive=initrd, qemu_argv=qemu_command, build_cache=build_cache,
+                memory_mb=config['memory_mb'], private_dir=bundle_dir if gvisor else private, archive=initrd, qemu_argv=qemu_command,
+                build_cache=None if gvisor else build_cache,
                 prefix=[sys.executable, '-I', str(supervisor), str(cleanup)], environment=host_environment,
                 stdio={'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': log, 'start_new_session': True,
                        'pass_fds': () if storage_lease is None else tuple(getattr(storage_lease,'fds',[storage_lease.fd]))}))
