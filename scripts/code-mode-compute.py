@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import stat
 import subprocess
 import sys
@@ -197,6 +198,11 @@ def validate_request(value, maximum_timeout=600):
             'code': value['code'], 'inputs': inputs, 'outputs': outputs, 'timeoutSecs': timeout}
 
 
+SUPERVISOR = Path(__file__).with_name('provider-supervisor.py')
+# gVisor (D12): the compute guest's read-only environment cache mount (§6).
+GVISOR_CACHE = '/ort-cache'
+
+
 def vm_module():
     spec = importlib.util.spec_from_file_location('compute_build_vm', Path(__file__).with_name('codex-build-vm.py'))
     module = importlib.util.module_from_spec(spec)
@@ -219,8 +225,10 @@ def run_execution(runtime_path, private, request, timeout=600, *, cache=None, en
                      environment_id=environment_id, input_data=input_data)
 
 
-def cleanup_vm_phase(process, receipt):
-    """Finish one bounded shutdown even if cancellation interrupts timeout cleanup."""
+def cleanup_vm_phase(process, receipt, launch=None, sandbox=None):
+    """Finish one bounded shutdown even if cancellation interrupts timeout cleanup.
+
+    Under gVisor the wrapper's sandbox-proof must hold as well as SUP's receipt (D7)."""
     deadline = time.monotonic() + 5
     interrupted = None
     if process.poll() is None:
@@ -250,6 +258,12 @@ def cleanup_vm_phase(process, receipt):
     process.stdout.close()
     if process.poll() is None or not receipt.is_file() or receipt.read_text() != 'all-descendants-reaped\n':
         deny('cleanup_unverified', 'Compute descendant cleanup was not verified.', runner='vm')
+    if launch is not None:
+        # Kill path (timeout, cancellation): SUP's killpg can stop the wrapper before
+        # its delete, so delete by the recorded sandbox id (B3) before judging.
+        sandbox.recover(launch)
+        if not sandbox.cleanup_proven(launch):
+            deny('cleanup_unverified', 'Compute sandbox cleanup was not verified.', runner='vm')
     if interrupted is not None:
         interrupted.runner = 'vm'
         raise interrupted
@@ -268,34 +282,49 @@ def run_phase(runtime_path, private, request, timeout, *, cache=None, environmen
         deny('sandbox_unavailable', 'Invalid environment identity.')
     if (cache is None) != (environment_id is None):
         deny('sandbox_unavailable', 'Missing environment storage.')
-    if cache is not None:
-        descriptor = open_absolute(cache)
-        info = os.fstat(descriptor)
-        os.close(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            deny('sandbox_unavailable', 'Untrusted environment image.')
     deadline = time.monotonic() + timeout
     vm = vm_module()
     runtime = vm.Runtime.load(runtime_path)
     config = runtime.config
+    sandbox = vm.sandbox
+    gvisor = sandbox.version(config) == sandbox.GVISOR
+    if gvisor and prepare:
+        # No gVisor shape for a writable cache and the proxy mailbox yet (#3135).
+        deny('sandbox_unavailable', 'Compute dependency preparation is not available on this sandbox.')
+    if cache is not None:
+        # gVisor binds a cache directory read-only; QEMU attaches an ext4 image.
+        try:
+            descriptor = open_absolute(cache, directory=gvisor)
+        except ComputeError:
+            if not gvisor:
+                raise
+            deny('sandbox_unavailable', 'Untrusted environment image.')
+        info = os.fstat(descriptor)
+        os.close(descriptor)
+        kind = stat.S_ISDIR(info.st_mode) if gvisor else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not kind or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            deny('sandbox_unavailable', 'Untrusted environment image.')
     if os.getuid() == 0:
         deny('sandbox_unavailable', 'Compute requires an unprivileged host account.')
     with tempfile.TemporaryDirectory(prefix='compute-execution-', dir=private) as temporary:
         root = Path(temporary)
         entries = []
-        for name in ('bootstrap', 'dev', 'proc', 'sys', 'tmp', 'modules', 'usr', 'etc',
-                     'home', 'home/worker', 'work', 'outputs', 'inputs', 'cache'):
+        # Under gVisor there is no kernel boot (D5): no console, busybox, modules
+        # or /init. gVisor mounts /proc itself and the bundle adds the tmpfs rows.
+        directories = ('dev', 'proc', 'sys', 'tmp', 'usr', 'etc', 'home', 'home/worker', 'work', 'outputs', 'inputs')
+        directories += ('ort-cache',) if gvisor and cache is not None else () if gvisor else ('bootstrap', 'modules', 'cache')
+        for name in directories:
             entries.append((name, stat.S_IFDIR | 0o755, b'', 0, 0))
         entries.append(('root', stat.S_IFDIR | 0o700, b'', 0, 0))
-        entries.append(('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1))
-        entries.append(('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']).read_bytes(), 0, 0))
-        for name in ('sh', 'mount', 'insmod', 'poweroff', 'ip', 'sync', 'umount'):
-            entries.append(('bootstrap/' + name, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
+        if not gvisor:
+            entries.append(('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1))
+            entries.append(('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']).read_bytes(), 0, 0))
+            for name in ('sh', 'mount', 'insmod', 'poweroff', 'ip', 'sync', 'umount'):
+                entries.append(('bootstrap/' + name, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
         for name in ('bin', 'sbin', 'lib', 'lib64'):
             entries.append((name, stat.S_IFLNK | 0o777, ('usr/' + name).encode(), 0, 0))
         commands = []
-        for i, path in enumerate(config['modules']):
+        for i, path in enumerate([] if gvisor else config['modules']):
             name = f'modules/{i}.ko'
             entries.append((name, stat.S_IFREG | 0o400, Path(path).read_bytes(), 0, 0))
             commands.append(f'insmod /{name} || poweroff -f')
@@ -354,42 +383,65 @@ poweroff -f
 """
         job = {'uid': os.getuid(), 'gid': os.getgid(), 'memory_mb': config['memory_mb'],
                'outputs': request['outputs'], 'prepare': prepare, 'environmentId': environment_id}
+        if gvisor:
+            # D12: the result channel is the guest's own stdout; the cache is /ort-cache.
+            job.update(transport='stdio', cacheRoot=GVISOR_CACHE)
         guest = Path(__file__).with_name('code-mode-compute-guest.py').read_bytes()
         if prepare:
             guest = vm.dependency_proxy.GUEST_PROXY.encode() + b'\n' + guest
-        entries.extend([('init', stat.S_IFREG | 0o700, boot.encode(), 0, 0),
-                        ('guest.py', stat.S_IFREG | 0o400, guest, 0, 0),
+        entries.extend([('guest.py', stat.S_IFREG | 0o400, guest, 0, 0),
                         ('program.py', stat.S_IFREG | 0o444, request['code'].encode(), 0, 0),
                         ('job.json', stat.S_IFREG | 0o400, json.dumps(job).encode(), 0, 0)])
-        image = root / 'initrd.gz'
-        image.write_bytes(vm.initrd(entries))
-        command = vm.qemu_command(config, image, shares, cache)
-        # The UART console is far too slow for bounded multi-MiB logs/exports.
-        # A root-only virtio port feeds the same bounded host pipe; no writable
-        # host share, file, socket listener, or workload RPC channel is added.
-        command[command.index('-serial') + 1] = 'null'
-        command.extend(['-device', 'virtio-serial-pci',
-                        '-chardev', 'stdio,id=compute-result,signal=off',
-                        '-device', 'virtserialport,chardev=compute-result,name=org.jarvis.compute.result'])
-        if cache is not None and not prepare:
-            index = command.index('-drive') + 1
-            command[index] += ',readonly=on'
-        environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir'],
-                       'JARVIS_SUPERVISOR_PARENT_PID': str(os.getpid())}
+        if not gvisor:
+            entries.append(('init', stat.S_IFREG | 0o700, boot.encode(), 0, 0))
         cleanup = root / 'cleanup-complete'
-        supervisor = Path(__file__).with_name('provider-supervisor.py')
+        prefix = [sys.executable, '-I', str(SUPERVISOR), str(cleanup)]
+        launch = None
+        if gvisor:
+            # compute -> SUP -> wrapper -> launcher -> runsc. Limits are the D6
+            # linux.resources oci_bundle writes; compute adds no runsc flag.
+            mounts = [('/usr', Path('/usr'), True)]
+            if cache is not None:
+                mounts.append((GVISOR_CACHE, Path(cache), True))
+            launch = sandbox.prepare(sandbox.Spec(
+                runtime=config, mode='compute', entries=entries, mounts=mounts, memory_mb=config['memory_mb'],
+                private_dir=sandbox.new_private_dir('compute'), prefix=prefix,
+                stdio={'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL,
+                       'start_new_session': True},
+                environment={'PATH': os.defpath, 'JARVIS_SUPERVISOR_PARENT_PID': str(os.getpid())}))
+        else:
+            image = root / 'initrd.gz'
+            image.write_bytes(vm.initrd(entries))
+            command = vm.qemu_command(config, image, shares, cache)
+            # The UART console is far too slow for bounded multi-MiB logs/exports.
+            # A root-only virtio port feeds the same bounded host pipe; no writable
+            # host share, file, socket listener, or workload RPC channel is added.
+            command[command.index('-serial') + 1] = 'null'
+            command.extend(['-device', 'virtio-serial-pci',
+                            '-chardev', 'stdio,id=compute-result,signal=off',
+                            '-device', 'virtserialport,chardev=compute-result,name=org.jarvis.compute.result'])
+            if cache is not None and not prepare:
+                index = command.index('-drive') + 1
+                command[index] += ',readonly=on'
+            environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir'],
+                           'JARVIS_SUPERVISOR_PARENT_PID': str(os.getpid())}
         # Keep the unused input pipe open until shutdown: /dev/null sends EOF
         # immediately and makes QEMU disconnect its bidirectional virtio port.
         # No host command or data is ever written to this pipe.
         with GuestTransfer(root) as transfer:
-            process = subprocess.Popen([sys.executable, '-I', str(supervisor), str(cleanup), *command],
-                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                start_new_session=True)
+            if gvisor:
+                process = sandbox.start(launch)
+                stream, _unused_input = sandbox.channel(launch, process)
+            else:
+                process = subprocess.Popen([*prefix, *command],
+                    env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    start_new_session=True)
+                stream = process.stdout
             failure = None
             cleanup_verified = False
             try:
                 with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
+                    selector.register(stream, selectors.EVENT_READ)
                     while selector.get_map():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -405,14 +457,19 @@ poweroff -f
                 status = process.wait(timeout=max(0.001, deadline - time.monotonic()))
                 if status or not cleanup.is_file() or cleanup.read_text() != 'all-descendants-reaped\n':
                     deny('cleanup_unverified', 'Compute cleanup could not be verified.')
+                if launch is not None and not sandbox.cleanup_proven(launch):
+                    deny('cleanup_unverified', 'Compute sandbox cleanup could not be verified.')
             except BaseException as error:
                 failure = error
                 error.runner = 'vm'
                 raise
             finally:
                 try:
-                    cleanup_vm_phase(process, cleanup)
+                    cleanup_vm_phase(process, cleanup, launch, sandbox)
                     cleanup_verified = True
+                    if launch is not None:
+                        # Proven deleted: the bundle (program, inputs, job) can go.
+                        shutil.rmtree(launch.sandbox_dir)
                 except BaseException as error:
                     failure = error
                     error.runner = 'vm'
@@ -934,7 +991,12 @@ class VMBackend:
             deny('sandbox_unavailable', 'Compute VM runtime is unavailable.')
         digest = hashlib.sha256(json.dumps(config, sort_keys=True).encode())
         # Hash actual executable/runtime bytes, not just a mutable path name.
-        for raw in ['/usr/bin/python3', config['kernel'], config['qemu'], *config['modules']]:
+        # A v2 config pins every gVisor file by digest already (D9); add runsc's bytes.
+        if vm.sandbox.version(config) == vm.sandbox.GVISOR:
+            executables = ['/usr/bin/python3', str(Path(config['gvisor_dir']) / 'runsc')]
+        else:
+            executables = ['/usr/bin/python3', config['kernel'], config['qemu'], *config['modules']]
+        for raw in executables:
             with open(raw, 'rb') as stream:
                 for chunk in iter(lambda: stream.read(1024 * 1024), b''):
                     digest.update(chunk)
