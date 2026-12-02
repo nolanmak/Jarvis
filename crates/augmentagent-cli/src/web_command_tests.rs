@@ -236,6 +236,59 @@ async fn web_journal_done_composes_from_the_thread_history() {
     assert_eq!(reply, "saved a calm day");
 }
 
+/// #2886 — a command turn cancelled while it was queued runs nothing: the
+/// command is recognized, the `queued → running` claim fails, and so no
+/// journal entry is saved and no yolo thread is opened, with no reply
+/// recorded for the turn. A still-queued turn is claimed and answered.
+#[tokio::test]
+async fn web_command_cancelled_while_queued_runs_nothing() {
+    let Some(root) = isolated(
+        "web_command_tests::web_command_cancelled_while_queued_runs_nothing",
+        "WEB_COMMAND_CANCELLED_ROOT",
+    ) else {
+        return;
+    };
+    let web = web(&root);
+    for (turn, text) in [("journal", "!journal a calm day"), ("yolo", "/yolo")] {
+        web.store.web_submit_turn(&web.thread, turn, text).unwrap();
+        assert_eq!(
+            web.store.web_cancel_queued_turn(turn).unwrap(),
+            WebTurnStatus::Cancelled
+        );
+        let reply = crate::web_commands::run(&web.discord, &web.thread, turn, text).await;
+        assert!(reply.is_none(), "{text} ran for a cancelled turn: {reply:?}");
+        assert_eq!(
+            web.store.web_turn(turn).unwrap().status,
+            WebTurnStatus::Cancelled,
+            "{text}"
+        );
+        let answer: Option<String> = web
+            .store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT text FROM web_chat_messages WHERE turn_id = ?1 AND role = 'jarvis'",
+                    [turn],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .unwrap();
+        assert!(answer.is_none(), "{text} was answered: {answer:?}");
+    }
+    assert_eq!(web.store.web_threads().unwrap().len(), 1, "a thread was opened");
+    // The same path on a queued turn claims it and answers.
+    web.store.web_submit_turn(&web.thread, "queued", "!journal").unwrap();
+    assert_eq!(
+        crate::web_commands::run(&web.discord, &web.thread, "queued", "!journal").await,
+        Some(augmentagent_approval_discord::JOURNAL_USAGE.to_string())
+    );
+    assert_eq!(
+        web.store.web_turn("queued").unwrap().status,
+        WebTurnStatus::Running
+    );
+    web.no_model_call();
+}
+
 /// Autoship workflows are bound to the owner's verified Discord DM; a web
 /// thread is refused with that reason and nothing reaches the model.
 #[tokio::test]

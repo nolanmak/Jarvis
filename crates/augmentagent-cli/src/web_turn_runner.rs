@@ -7,7 +7,8 @@
 //! it; inside the answer closure a global semaphore caps concurrent web
 //! turns, then `queued → running` is compared-and-swapped (a failed swap
 //! means the turn was cancelled). Exactly one terminal write follows. An
-//! owner command (#2874) is answered before all of this, with no model call.
+//! owner command (#2874) is answered before all of this, with no model call;
+//! its handler takes the same swap before it runs the command (#2886).
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,9 +132,13 @@ impl WebTurnRunner {
     }
 
     async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
-        // #2874 — an owner command is answered without a model call.
+        // #2874 — an owner command is answered without a model call. The
+        // handler claims the turn (`queued → running`) before it runs the
+        // command, so a reply here always belongs to a live turn: a turn
+        // cancelled while it was queued runs nothing and is answered with
+        // nothing (#2886).
         if let Some(reply) = self.handler.web_owner_command(thread_id, turn_id, text).await {
-            return self.answer_command(turn_id, &reply);
+            return self.end(turn_id, WebTurnEnd::Done(&reply));
         }
         // A yolo thread's turns go only to the unfiltered model. An
         // unreadable binding runs nothing rather than a normal turn.
@@ -233,21 +238,6 @@ impl WebTurnRunner {
                 tracing::warn!(turn_id, error = %format!("{error:#}"), "web yolo turn failed");
                 let text: String = format!("{error:#}").chars().take(MAX_ERROR_CHARS).collect();
                 self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::ProviderError, &text));
-            }
-        }
-    }
-
-    /// Record a command reply as the turn's answer. A turn cancelled while
-    /// queued stays cancelled and gets no reply.
-    fn answer_command(&self, turn_id: &str, reply: &str) {
-        match self.store.web_start_turn(turn_id) {
-            Ok(true) => self.end(turn_id, WebTurnEnd::Done(reply)),
-            Ok(false) => {
-                self.registry().remove(turn_id);
-            }
-            Err(error) => {
-                let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
-                self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
             }
         }
     }

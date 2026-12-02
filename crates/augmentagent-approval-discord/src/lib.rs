@@ -625,6 +625,11 @@ pub trait QueryHandler: Send + Sync {
     /// `thread_id` as turn `turn_id`, asked before any model call. `Some`
     /// is the reply, stored as the turn's answer; `None` sends the text to
     /// the model.
+    ///
+    /// An implementation must claim the turn (`queued → running`) once it
+    /// recognizes a command and before running it, and answer `None` when
+    /// that claim fails, so a turn cancelled while it was queued performs
+    /// none of the command's side effects (#2886).
     async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }

@@ -6,6 +6,10 @@
 //! thread's conversation scope `web:<thread_id>`, so a reply reads exactly
 //! as it does on Discord. The dashboard is owner-authenticated, which is
 //! what Discord's owner allowlist guard stands for.
+//!
+//! Recognition comes first and runs nothing: a recognized command claims
+//! the turn (`queued → running`) before it runs, so cancelling a queued
+//! command turn leaves the command unrun and unanswered (#2886).
 
 use augmentagent_approval_discord::owner_commands::OWNER_COMMANDS;
 use augmentagent_approval_discord::{JournalCmd, JournalOps};
@@ -39,16 +43,68 @@ pub(crate) async fn run(
     text: &str,
 ) -> Option<String> {
     let text = text.trim();
-    let scope = format!("web:{thread_id}");
-    let first = text.split_whitespace().next();
     let Some(store) = querier.conversation_store.as_deref() else {
         return None;
     };
     // #2219 — a yolo thread runs only `/yolo`, `/search` and yolo turns.
     let yolo_thread = match store.web_is_yolo_thread(thread_id) {
         Ok(yolo_thread) => yolo_thread,
-        Err(error) => return Some(format!("Thread lookup failed ({error}); nothing was run.")),
+        // Without the thread's mark nothing is run, command or not.
+        Err(error) => {
+            return claim(store, turn_id)
+                .then(|| format!("Thread lookup failed ({error}); nothing was run."))
+        }
     };
+    if !recognizes(text, yolo_thread) || !claim(store, turn_id) {
+        return None;
+    }
+    // Recognition is settled above, so every branch answers. A form the
+    // dispatch leaves unanswered gets the command list rather than leaving
+    // the claimed turn without a reply.
+    Some(
+        dispatch(querier, store, thread_id, turn_id, text, yolo_thread)
+            .await
+            .unwrap_or_else(help),
+    )
+}
+
+/// The turn's `queued → running` claim, taken once the text is recognized
+/// as a command and before the command runs, so a turn cancelled while it
+/// was queued performs none of the command's side effects (#2886). False
+/// means the turn is no longer queued and the command must not run; `run`
+/// then answers nothing and the runner's ordinary path, whose own swap
+/// fails the same way, ends the turn without a model call.
+fn claim(store: &Store, turn_id: &str) -> bool {
+    matches!(store.web_start_turn(turn_id), Ok(true))
+}
+
+/// Whether `text` is a command this surface answers, decided without
+/// running any of it. In a yolo thread that is every `/` or `!` word
+/// (#2219), answered there or refused.
+fn recognizes(text: &str, yolo_thread: bool) -> bool {
+    let first = text.split_whitespace().next();
+    if yolo_thread {
+        return first.is_some_and(|first| first.starts_with('/') || first.starts_with('!'));
+    }
+    is_help(text)
+        || matches!(first, Some("/yolo" | "/model" | "model" | "/search"))
+        || text == "!loops"
+        || text.starts_with("!loops ")
+        || augmentagent_approval_discord::parse_journal_command(text).is_some()
+        || augmentagent_approval_discord::autoship::recognizes(text)
+}
+
+/// Run the command the turn has already been claimed for.
+async fn dispatch(
+    querier: &crate::WikiQuerier,
+    store: &Store,
+    thread_id: &str,
+    turn_id: &str,
+    text: &str,
+    yolo_thread: bool,
+) -> Option<String> {
+    let scope = format!("web:{thread_id}");
+    let first = text.split_whitespace().next();
     if first == Some("/yolo") {
         return yolo(store, thread_id, text, &crate::yolo_turn::facts());
     }
@@ -56,9 +112,7 @@ pub(crate) async fn run(
         return search(text, &scope);
     }
     if yolo_thread {
-        return first
-            .is_some_and(|first| first.starts_with('/') || first.starts_with('!'))
-            .then(|| augmentagent_approval_discord::owner_text::NOT_IN_YOLO_THREAD.to_string());
+        return Some(augmentagent_approval_discord::owner_text::NOT_IN_YOLO_THREAD.to_string());
     }
     if is_help(text) {
         return Some(help());
