@@ -37,6 +37,7 @@ mod web_surface;
 mod web_fill_ask;
 mod web_surface_transport;
 mod web_turn_runner;
+mod web_commands;
 mod discord_phone;
 mod computer_tool;
 mod tabagent_handoff;
@@ -55,6 +56,8 @@ mod whatsapp_phone_session_tests;
 mod surface_conformance_tests;
 #[cfg(test)]
 mod web_turn_runner_tests;
+#[cfg(test)]
+mod web_command_tests;
 #[cfg(test)]
 mod web_surface_action_tests;
 #[cfg(test)]
@@ -12603,6 +12606,14 @@ impl QueryHandler for WikiQuerier {
             augmentagent_store::yolo_threads::mark(cx.channel_id),
             &yolo_turn::facts(),
         )
+    }
+
+    fn is_web_owner_command(&self, text: &str) -> bool {
+        web_commands::is_command(text)
+    }
+
+    async fn web_owner_command(&self, thread_id: &str, turn_id: &str, text: &str) -> Option<String> {
+        web_commands::run(self, thread_id, turn_id, text).await
     }
 
     fn yolo_tag(&self) -> String {
