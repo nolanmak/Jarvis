@@ -45,7 +45,8 @@ BIND_RW = {'/workspace': True, '/root/control': True, '/ci-runtime': True, '/bui
            '/usr': False, '/etc/alternatives': False, '/toolchain': False, '/cargo/registry': False,
            '/cargo/git': False, '/ort-cache': False, '/ci-git-objects': False, '/native': False}
 SYSTEM_RO = {'/usr', '/etc/alternatives'}
-NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
+# A workspace segment may hold single inner spaces (#3143): never leading, trailing or doubled.
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*( [A-Za-z0-9@+._-]+)*)*/node_modules\Z')
 TMPFS = {'/tmp', '/home/worker', '/workspace'}
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND = 1, 2, 4, 8, 32, 4096
 TMPFS_OPT = re.compile(r'(nosuid|nodev|noexec|rw|mode=[0-7]{3,4}|size=[0-9]+[kmg]?)\Z')
