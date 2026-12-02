@@ -388,6 +388,8 @@ fn web_message_keeps_the_link_clickable_and_the_fields_inert() {
         expires_at: None,
     };
     let text = web_message(&start);
+    assert!(text.contains("Tap **Done** in the browser"), "{text}");
+    assert!(text.contains("Jarvis resumes this request automatically."), "{text}");
     assert!(
         text.contains("[Take over in browser](https://100.101.102.103/handoff/h1?t=a%28b%29c)"),
         "{text}"

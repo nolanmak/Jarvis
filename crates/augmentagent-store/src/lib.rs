@@ -74,7 +74,7 @@ pub use store::{
     NativeConversation, NewComposeQueueEntry, PendingActionRow, whatsapp_default_coverable, MANUAL_SEND_PENDING,
     MANUAL_SEND_UNCONFIRMED, PendingNudge, RetryableReply, RevisionRecord, Store,
     StoreError, StoreResult, SurfaceTurnResolution, SurfaceTurnState, SurfaceTurnStatus,
-    NUDGE_INTERVAL_MS,
+    NUDGE_INTERVAL_MS, WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS,
 };
 
 /// Re-exported so extension crates (`augmentagent-proactive`, …) can write
