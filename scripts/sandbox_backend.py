@@ -356,7 +356,8 @@ BIND_ROWS = {
 COMPUTE_PREPARE = {'/cache', '/root/control'}
 REQUIRED_BINDS = {'build': {'/usr', '/etc/alternatives', '/workspace', '/root/control'},
                   'native': {'/usr', '/native'}, 'compute': {'/usr'}}
-NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
+# A workspace segment may hold single inner spaces (#3143): never leading, trailing or doubled.
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*( [A-Za-z0-9@+._-]+)*)*/node_modules\Z')
 TMPFS_ROWS = {'build': ['/tmp', '/home/worker'], 'native': ['/tmp', '/home/worker', '/workspace'],
               'compute': ['/tmp', '/home/worker', '/work', '/outputs']}
 # #3135: compute's tmpfs rows are capped like the KVM compute guest's.

@@ -51,7 +51,8 @@ COMPUTE_ONLY = {'/work', '/outputs', '/cache'}
 COMPUTE_SHAPE = {'/proc', '/tmp', '/home/worker', '/work', '/outputs', '/usr', '/ort-cache', '/cache', '/root/control'}
 COMPUTE_PREPARE = {'/cache', '/root/control'}
 SIZED_TMPFS = {'/work': {'size=256m', 'mode=0700'}, '/outputs': {'size=64m', 'mode=0700'}}
-NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
+# A workspace segment may hold single inner spaces (#3143): never leading, trailing or doubled.
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*( [A-Za-z0-9@+._-]+)*)*/node_modules\Z')
 TMPFS = {'/tmp', '/home/worker', '/workspace', '/work', '/outputs'}
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND = 1, 2, 4, 8, 32, 4096
 TMPFS_OPT = re.compile(r'(nosuid|nodev|noexec|rw|mode=[0-7]{3,4}|size=[0-9]+[kmg]?)\Z')
