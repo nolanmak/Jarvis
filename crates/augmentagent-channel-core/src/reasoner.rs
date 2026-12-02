@@ -2310,6 +2310,7 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 ///   `calendar` list-events/create-event/rsvp/reschedule; `loop`; `loops`; `meetup events`;
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `imessage fetch-attachment`, `imessage compose`,
+///   `uploads list`/`uploads fetch` (#995),
 ///   `whatsapp compose`,
 ///   and read-only `imessage allowlist`) and
 ///   `aa-gh issue` create/list/view/comment.
@@ -2449,6 +2450,15 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // #1061 — the same for the Apple Notes bundle, into the same session dir.
     let bash_notes_fetch_abs = format!("Bash({} apple-notes fetch-attachment *)", bin.display());
     let bash_notes_fetch_bare = "Bash(augmentagent apple-notes fetch-attachment *)".to_string();
+    // #995 — `uploads list` reads the daemon's index of archived owner files (read-only);
+    // `uploads fetch <s3-uri>` downloads one into the same session dir, confined to the
+    // `owner-uploads/` prefix and 25 MB cap in the CLI. Nothing else under `uploads`.
+    let bash_uploads_list_abs = format!("Bash({} uploads list *)", bin.display());
+    let bash_uploads_list_bare = "Bash(augmentagent uploads list *)".to_string();
+    let bash_uploads_list_abs_noargs = format!("Bash({} uploads list)", bin.display());
+    let bash_uploads_list_bare_noargs = "Bash(augmentagent uploads list)".to_string();
+    let bash_uploads_fetch_abs = format!("Bash({} uploads fetch *)", bin.display());
+    let bash_uploads_fetch_bare = "Bash(augmentagent uploads fetch *)".to_string();
     // The sub-CLI inherits our cwd = wiki_root, so its default `data.db`
     // lookup would fail. Ship an absolute `AUGMENTAGENT_DB` so `main.rs`
     // resolves the db regardless of cwd.
@@ -2585,13 +2595,17 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // (no keys leak where the feature is off). Both verbs download into one session dir: the
     // guard admits Reads only there; the call site deletes exactly it.
     let bucket_set = |k: &str| std::env::var(k).is_ok_and(|b| !b.trim().is_empty());
+    // #995 — `uploads fetch` reads the owner-upload bucket (`AUGMENTAGENT_OWNER_IMAGE_S3_*`,
+    // else the iMessage one) the same way.
     if bucket_set("AUGMENTAGENT_IMESSAGE_S3_BUCKET")
         || bucket_set("AUGMENTAGENT_APPLE_NOTES_S3_BUCKET")
+        || bucket_set("AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET")
     {
         for (k, v) in std::env::vars() {
             if (k.starts_with("AWS_")
                 || k.starts_with("AUGMENTAGENT_IMESSAGE_S3_")
-                || k.starts_with("AUGMENTAGENT_APPLE_NOTES_S3_"))
+                || k.starts_with("AUGMENTAGENT_APPLE_NOTES_S3_")
+                || k.starts_with("AUGMENTAGENT_OWNER_IMAGE_S3_"))
                 && !v.trim().is_empty()
             {
                 env.push((k, v));
@@ -2722,6 +2736,12 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             "Bash(augmentagent imessage alerts priority *)".into(),
             bash_notes_fetch_abs,
             bash_notes_fetch_bare,
+            bash_uploads_list_abs,
+            bash_uploads_list_bare,
+            bash_uploads_list_abs_noargs,
+            bash_uploads_list_bare_noargs,
+            bash_uploads_fetch_abs,
+            bash_uploads_fetch_bare,
             format!("Bash({} issue create *)", aa_gh.display()),
             format!("Bash({} issue list *)", aa_gh.display()),
             format!("Bash({} issue view *)", aa_gh.display()),
@@ -4263,6 +4283,37 @@ mod tests {
         let off = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
         assert_eq!(env(&off, "AUGMENTAGENT_IMESSAGE_TMP_DIR"), None);
         assert_eq!(env(&off, "AUGMENTAGENT_APPLE_NOTES_S3_BUCKET"), None);
+    }
+
+    /// #995 — `uploads list` and `uploads fetch` in both Bash forms, never `uploads *`; the
+    /// owner-upload bucket alone mints the session dir and forwards its config.
+    #[test]
+    fn ask_opts_allows_owner_upload_recall_on_the_owner_bucket_alone() {
+        let repo = tempfile::tempdir().expect("repo tmpdir");
+        let wiki = tempfile::tempdir().expect("wiki tmpdir");
+        std::fs::write(repo.path().join("data.db"), b"").unwrap();
+        let _owner = EnvGuard::set("AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET", "owner-bucket");
+        std::env::remove_var("AUGMENTAGENT_IMESSAGE_S3_BUCKET");
+        std::env::remove_var("AUGMENTAGENT_APPLE_NOTES_S3_BUCKET");
+
+        let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let env = |o: &ReasonerOpts, k: &str| {
+            o.env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
+        };
+        let bin = repo.path().join("target/release/augmentagent");
+        let joined = opts.allowed_tools.join("\n");
+        for needle in [
+            "Bash(augmentagent uploads list *)".to_string(),
+            "Bash(augmentagent uploads list)".to_string(),
+            "Bash(augmentagent uploads fetch *)".to_string(),
+            format!("Bash({} uploads list *)", bin.display()),
+            format!("Bash({} uploads fetch *)", bin.display()),
+        ] {
+            assert!(opts.allowed_tools.contains(&needle), "missing {needle}; got:\n{joined}");
+        }
+        assert!(!joined.contains("uploads *"), "no uploads wildcard: {joined}");
+        assert_eq!(env(&opts, "AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET").as_deref(), Some("owner-bucket"));
+        assert!(env(&opts, "AUGMENTAGENT_IMESSAGE_TMP_DIR").is_some_and(|d| d.starts_with("/tmp/aa-imsg/")));
     }
 
     /// #888 — the session-dir Read carve-out's cases live in `scripts/tests/aa-wiki-scope-guard.test.sh` (needs jq).
