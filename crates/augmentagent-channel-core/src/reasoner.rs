@@ -1189,6 +1189,24 @@ pub(crate) fn release_refused_lease(lease: Option<crate::native_session::Lease>,
     }
 }
 
+/// #2802 — the quota refusal behind a failed `claude` exit, wherever the CLI
+/// put it. The result text is consulted first (the live weekly wall arrives
+/// there, with `is_error`), then each stderr line. Both are checked before the
+/// generic non-zero exit errors, so unrelated stderr — a Node deprecation
+/// warning, a partial result block — can never mask the refusal and leave the
+/// chain latching `Unavailable` instead of failing over.
+fn quota_refusal_message(final_text: &str, stderr: &str) -> Option<String> {
+    let result = final_text.trim();
+    if is_rate_limited(result) {
+        return Some(result.to_string());
+    }
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| is_rate_limited(line))
+        .map(str::to_string)
+}
+
 /// Build the typed rate-limit error, parsing the reset hint once so both the
 /// first-attempt and post-recovery paths stamp the same shape.
 fn rate_limited_error(provider: &str, message: String) -> anyhow::Error {
@@ -1831,28 +1849,30 @@ impl ClaudeCliReasoner {
                     tools_ran,
                 });
             }
+            // #141 — Detect the "~/.claude.json corrupted" pattern and
+            // surface a typed error so the outer wrapper can attempt one-shot
+            // auto-recovery from the backup the CLI itself wrote.
+            if final_text.is_empty() && is_claude_config_corrupted(&stderr_buf) {
+                return Err(CallError::ConfigCorrupted { stderr: stderr_buf });
+            }
+            // #2802 — the quota wall, whether the CLI reported it as its
+            // result or printed it on stderr: still a quota refusal, not an
+            // outage. Typed here, ahead of every generic non-zero error below,
+            // so neither unrelated stderr nor unrelated result text can turn
+            // the refusal into an `Other` the chain won't fail over from.
+            if let Some(message) = quota_refusal_message(&final_text, &stderr_buf) {
+                release_refused_lease(native_lease, tools_ran);
+                return Err(CallError::RateLimited { message });
+            }
             if final_text.is_empty() {
-                // #141 — Detect the "~/.claude.json corrupted" pattern and
-                // surface a typed error so the outer wrapper can attempt
-                // one-shot auto-recovery from the backup the CLI itself
-                // wrote.
-                if is_claude_config_corrupted(&stderr_buf) {
-                    return Err(CallError::ConfigCorrupted { stderr: stderr_buf });
-                }
-                // #2802 — the quota wall printed on stderr instead of as
-                // the result: still a quota refusal, not an outage.
-                if let Some(line) = stderr_buf.lines().map(str::trim).find(|line| is_rate_limited(line)) {
-                    release_refused_lease(native_lease, tools_ran);
-                    return Err(CallError::RateLimited { message: line.to_string() });
-                }
                 return Err(CallError::Other(anyhow::anyhow!(
                     "claude exited non-zero: {status:?}: {stderr_buf}"
                 )));
             }
             // #1499 — a failed exit is never an answer, whatever its result
-            // text says. Quota and auth refusals fall through to their typed
-            // errors below.
-            if !is_rate_limited(&final_text) && !is_auth_refusal(&final_text) {
+            // text says. The quota refusal is already typed above; an auth
+            // refusal falls through to its typed error below.
+            if !is_auth_refusal(&final_text) {
                 let first_line: String =
                     final_text.trim().lines().next().unwrap_or_default().chars().take(200).collect();
                 return Err(CallError::Other(anyhow::anyhow!(
@@ -6662,6 +6682,29 @@ exit 1
         let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
         let err = reasoner.call(&dummy_opts(), "hey").await.expect_err("refusal");
         assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::RateLimited { .. })), "{err:#}");
+    }
+
+    /// #2802 — the wall on stderr while the turn had also emitted text (or
+    /// any unrelated stderr beside it): result-text and stderr quota
+    /// detection both run before the generic non-zero exit error, so the
+    /// refusal is still typed `RateLimited` and the chain can reach Codex.
+    #[tokio::test]
+    async fn stderr_quota_refusal_is_typed_even_with_unrelated_result_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = stub_cli(&dir, "fake-claude-weekly-stderr-and-text", r#"
+cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"Let me look at that."}]}}'
+echo "You've hit your weekly limit · resets Nov 30, 10am (America/New_York) · out of usage credits" >&2
+exit 1
+"#);
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = reasoner.call(&dummy_opts(), "hey").await.expect_err("refusal");
+        match ReasonerError::find_in(&err) {
+            Some(ReasonerError::RateLimited { message, .. }) => {
+                assert!(message.contains("weekly limit"), "{message}");
+            }
+            other => panic!("expected RateLimited, got {other:?} (err: {err:#})"),
+        }
     }
 
     /// #2802 — a refusal after a tool already ran keeps the inspect-first
