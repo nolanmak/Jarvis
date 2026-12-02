@@ -51,7 +51,12 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
             finished_at INTEGER NULL);
         CREATE INDEX IF NOT EXISTS web_turns_updated ON web_turns(updated_at);
         CREATE INDEX IF NOT EXISTS web_turns_thread ON web_turns(thread_id, status);
-        CREATE INDEX IF NOT EXISTS web_chat_messages_thread ON web_chat_messages(thread_id, seq);",
+        CREATE INDEX IF NOT EXISTS web_chat_messages_thread ON web_chat_messages(thread_id, seq);
+        CREATE TABLE IF NOT EXISTS web_loop_controls (
+            turn_id TEXT PRIMARY KEY REFERENCES web_turns(turn_id),
+            loop_id TEXT NOT NULL,
+            cycle_ms INTEGER NOT NULL,
+            resolution TEXT NULL CHECK(resolution IN ('acknowledged','dismissed','expired')));",
     )?;
     Ok(())
 }
@@ -196,6 +201,45 @@ pub enum WebTurnEnd<'a> {
     Cancelled,
 }
 
+/// How a web reminder's Acknowledge / Dismiss controls were closed (#2817).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebLoopResolution {
+    Acknowledged,
+    Dismissed,
+    /// The cycle was already closed elsewhere or the loop stopped.
+    Expired,
+}
+
+impl WebLoopResolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Dismissed => "dismissed",
+            Self::Expired => "expired",
+        }
+    }
+
+    fn parse(value: &str) -> rusqlite::Result<Self> {
+        Ok(match value {
+            "acknowledged" => Self::Acknowledged,
+            "dismissed" => Self::Dismissed,
+            "expired" => Self::Expired,
+            other => return Err(bad_column(format!("unknown loop resolution {other}"))),
+        })
+    }
+}
+
+/// The reminder controls on one loop post (#2817): the nag cycle its
+/// Acknowledge / Dismiss buttons resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebLoopControl {
+    pub turn_id: String,
+    pub thread_id: String,
+    pub loop_id: String,
+    pub cycle_ms: i64,
+    pub resolution: Option<WebLoopResolution>,
+}
+
 const OPEN: &[WebTurnStatus] = &[WebTurnStatus::Queued, WebTurnStatus::Running];
 
 /// `turn.submit` result. `fresh` is false for an idempotent replay, which
@@ -300,6 +344,21 @@ fn load_thread(conn: &Connection, id: &str) -> WebChatResult<WebThread> {
     )
     .optional()?
     .ok_or(WebChatError::ThreadNotFound)
+}
+
+/// Bump a loop post's turn and thread so the page's change watcher refreshes
+/// it after its reminder controls changed.
+fn refresh_loop_control_turn(conn: &Connection, turn_id: &str, now: i64) -> WebChatResult<()> {
+    let thread_id: String = conn.query_row(
+        "UPDATE web_turns SET updated_at = ?2 WHERE turn_id = ?1 RETURNING thread_id",
+        params![turn_id, now],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
+        params![thread_id, now],
+    )?;
+    Ok(())
 }
 
 fn load_turn(conn: &Connection, turn_id: &str) -> WebChatResult<WebTurn> {
@@ -666,6 +725,117 @@ impl Store {
         }
         selected.reverse();
         Ok(selected.join("\n"))
+    }
+
+    /// A loop result posted into a thread (#2817): a finished turn with only
+    /// a `jarvis` message, so the page's change watcher (keyed on
+    /// `web_turns.updated_at`) refreshes the thread. `control` is the
+    /// `(loop_id, cycle_ms)` a reminder's Acknowledge / Dismiss resolve.
+    /// Returns the new turn id.
+    pub fn web_post_loop_message(
+        &self,
+        thread_id: &str,
+        text: &str,
+        control: Option<(&str, i64)>,
+    ) -> WebChatResult<String> {
+        let now = now_millis();
+        let turn_id = format!("loop-{}", uuid_v7(now));
+        self.web_tx(|conn| {
+            load_thread(conn, thread_id)?;
+            conn.execute(
+                "INSERT INTO web_turns (turn_id, thread_id, text_sha256, status, created_at,
+                 updated_at, finished_at) VALUES (?1, ?2, ?3, 'done', ?4, ?4, ?4)",
+                params![turn_id, thread_id, sha256_hex(text), now],
+            )?;
+            conn.execute(
+                "INSERT INTO web_chat_messages (thread_id, turn_id, role, text, created_at)
+                 VALUES (?1, ?2, 'jarvis', ?3, ?4)",
+                params![thread_id, turn_id, text, now],
+            )?;
+            if let Some((loop_id, cycle_ms)) = control {
+                conn.execute(
+                    "INSERT INTO web_loop_controls (turn_id, loop_id, cycle_ms) VALUES (?1, ?2, ?3)",
+                    params![turn_id, loop_id, cycle_ms],
+                )?;
+            }
+            conn.execute(
+                "UPDATE web_threads SET updated_at = ?2, changed_at = ?2 WHERE id = ?1",
+                params![thread_id, now],
+            )?;
+            Ok(turn_id.clone())
+        })
+    }
+
+    /// The reminder controls on a loop post; `TurnNotFound` when it has none.
+    pub fn web_loop_control(&self, turn_id: &str) -> WebChatResult<WebLoopControl> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        guard
+            .query_row(
+                "SELECT c.turn_id, t.thread_id, c.loop_id, c.cycle_ms, c.resolution
+                 FROM web_loop_controls c JOIN web_turns t ON t.turn_id = c.turn_id
+                 WHERE c.turn_id = ?1",
+                [turn_id],
+                |r| {
+                    Ok(WebLoopControl {
+                        turn_id: r.get(0)?,
+                        thread_id: r.get(1)?,
+                        loop_id: r.get(2)?,
+                        cycle_ms: r.get(3)?,
+                        resolution: r
+                            .get::<_, Option<String>>(4)?
+                            .as_deref()
+                            .map(WebLoopResolution::parse)
+                            .transpose()?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(WebChatError::TurnNotFound)
+    }
+
+    /// Close a reminder's controls once and bump its turn so the page
+    /// refreshes. False when they were already closed. The compare-and-set
+    /// also elects the single caller allowed to resolve the post, so two
+    /// concurrent Acknowledge / Dismiss requests cannot each decide it.
+    pub fn web_close_loop_control(
+        &self,
+        turn_id: &str,
+        resolution: WebLoopResolution,
+    ) -> WebChatResult<bool> {
+        let now = now_millis();
+        self.web_tx(|conn| {
+            let closed = conn.execute(
+                "UPDATE web_loop_controls SET resolution = ?2 WHERE turn_id = ?1 AND resolution IS NULL",
+                params![turn_id, resolution.as_str()],
+            )?;
+            if closed == 0 {
+                return Ok(false);
+            }
+            refresh_loop_control_turn(conn, turn_id, now)?;
+            Ok(true)
+        })
+    }
+
+    /// Overwrite controls this caller already closed with
+    /// [`Self::web_close_loop_control`]: `Some(resolution)` corrects what was
+    /// recorded (the nag cycle turned out to be closed elsewhere), `None`
+    /// reopens them (closing the cycle itself failed). Unconditional, because
+    /// only that caller reaches here — the compare-and-set locked everyone
+    /// else out of the row.
+    pub fn web_amend_loop_control(
+        &self,
+        turn_id: &str,
+        resolution: Option<WebLoopResolution>,
+    ) -> WebChatResult<()> {
+        let now = now_millis();
+        self.web_tx(|conn| {
+            conn.execute(
+                "UPDATE web_loop_controls SET resolution = ?2 WHERE turn_id = ?1",
+                params![turn_id, resolution.map(WebLoopResolution::as_str)],
+            )?;
+            refresh_loop_control_turn(conn, turn_id, now)?;
+            Ok(())
+        })
     }
 
     /// Daemon start, before the socket opens: every unfinished turn fails as

@@ -299,6 +299,8 @@ pub static PRODUCERS: &[Producer] = &[
     // -- Loops (#1292) --------------------------------------------------------
     act(p("loop_output_slack", "crates/augmentagent-channel-slack/src/commands/loops.rs", "impl LoopPoster for", 2, LOOP, "loop results and reminders on Slack")),
     act(p("loop_output_discord", CLI, "impl LoopPoster for", 1, LOOP, "loop results and reminders on Discord")),
+    // #2817: web loops post into the Jarvis Dashboard thread they came from.
+    act(p("loop_output_web", "crates/augmentagent-approval-discord/src/web_loops.rs", "impl LoopPoster for", 1, LOOP, "loop results and reminders in Jarvis Dashboard threads")),
     // -- Replies, interaction responses and Discord-only posts ---------------
     // #1396's interrupted-turn notice stays `REPLY`: it posts in the owner
     // channel the dead turn came from, referencing the owner's own message.

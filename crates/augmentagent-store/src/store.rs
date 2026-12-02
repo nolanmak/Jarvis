@@ -7518,6 +7518,19 @@ impl Store {
         Ok(())
     }
 
+    /// #2817 — hold a new loop's first run until `anchor_ms + interval`
+    /// (a one-time "remind me in 2 minutes"), instead of the next tick.
+    /// Only a loop that has never run is moved; returns true when it was.
+    pub fn delay_first_user_loop_run(&self, id: &str, anchor_ms: i64) -> StoreResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        let n = guard.execute(
+            "UPDATE user_loops SET last_run_ms = ?2, updated_at_ms = ?3 \
+              WHERE id = ?1 AND last_run_ms IS NULL",
+            params![id, anchor_ms, now_millis()],
+        )?;
+        Ok(n == 1)
+    }
+
     /// #1135 — open a nag cycle for a reminder loop. Stamps `nag_cycle_ms`
     /// with the cycle's due time so the scheduler re-fires daily until the
     /// user acknowledges or dismisses. Guarded by `nag_cycle_ms IS NULL` so a
