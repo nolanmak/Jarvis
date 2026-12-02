@@ -11,7 +11,7 @@ use crate::handles::{self, ME};
 
 /// Bump when extraction output changes; `enqueue_stale` re-extracts rows
 /// indexed by an older version.
-pub const EXTRACTOR_VERSION: i64 = 2;
+pub const EXTRACTOR_VERSION: i64 = 3;
 
 /// The columns of an `emails` row the extractor reads.
 #[derive(Debug, Clone, Default)]
@@ -220,8 +220,8 @@ fn imessage(row: &EmailRowView, f: &mut IndexFields) {
         .as_deref()
         .and_then(|t| t.strip_prefix("imessage:"))
         .unwrap_or("");
-    // Group chats carry a `chat…` identifier; rows store them as kind=dm.
-    let group = ident.starts_with("chat");
+    // Older group rows may still carry a legacy `chat…` identifier.
+    let group = row.kind == "group" || ident.starts_with("chat");
     f.conv_kind = if group { "group" } else { "dm" }.into();
     let title = row
         .subject
@@ -412,6 +412,20 @@ mod tests {
         );
         assert_eq!(f.conv_kind, "group");
         assert_eq!(f.counterpart_handle, None);
+    }
+
+    #[test]
+    fn imessage_group_detected_from_explicit_kind_with_opaque_identifier() {
+        let message = row(
+            "imessage",
+            "+14155550123",
+            "imessage:fixture-group",
+            "iMessage: Test group",
+            "group",
+        );
+        let f = extract(&message, &OwnerHandles::default());
+        assert_eq!(f.conv_kind, "group");
+        assert!(f.counterpart_handle.is_none());
     }
 
     #[test]
