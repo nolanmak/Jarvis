@@ -1000,4 +1000,138 @@ mod tests {
             .unwrap()
             .contains("Already resolved"));
     }
+
+    #[derive(Default)]
+    struct CapturingBroker(std::sync::Mutex<Vec<AlertNotice>>);
+    impl CapturingBroker {
+        fn notices(&self) -> Vec<AlertNotice> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    #[async_trait::async_trait]
+    impl ApprovalBroker for CapturingBroker {
+        async fn post_approval(
+            &self,
+            _: &str,
+            _: &augmentagent_store::Email,
+            _: &str,
+        ) -> Result<(), crate::ApprovalError> {
+            panic!("a critical alert must bypass the approval carousel")
+        }
+        async fn post_flag_notice(
+            &self,
+            _: &augmentagent_store::Email,
+            _: &str,
+        ) -> Result<(), crate::ApprovalError> {
+            panic!("a critical alert must bypass the flag digest")
+        }
+        async fn post_owner_alert(
+            &self,
+            notice: &AlertNotice,
+        ) -> Result<String, crate::ApprovalError> {
+            self.0.lock().unwrap().push(notice.clone());
+            Ok("https://discord.com/channels/1/2/3".into())
+        }
+    }
+
+    /// Offline acceptance check for the posted critical-alert format: a
+    /// previous-day email needing preparation for a next-morning meeting. The
+    /// live owner phone-visibility check is a separate manual follow-up
+    /// recorded in `docs/OWNER_ALERTS.md`.
+    #[tokio::test]
+    async fn posted_critical_alert_states_action_deadline_in_owner_timezone_and_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).unwrap();
+        let arrived = ms("2026-11-18T15:00:00Z"); // 10:00 the previous morning
+        let meeting = ms("2026-11-19T14:00:00Z"); // 09:00 the next morning
+        store
+            .insert_owner_alert(
+                &augmentagent_store::owner_alerts::NewOwnerAlert {
+                    id: "gmail:prep",
+                    sender: "Colleague <colleague@example.test>",
+                    action: "Review the attached brief and send three talking points",
+                    reason: "The sender asked for input before tomorrow's review",
+                    urgency: Urgency::Critical,
+                    source_url: "https://mail.google.com/mail/u/0/#all/prep-thread",
+                    due_at_ms: Some(meeting),
+                    timezone: "America/New_York",
+                    meeting_id: Some("m1"),
+                    expires_at_ms: meeting,
+                    text_after_ms: arrived + 600_000,
+                },
+                arrived,
+            )
+            .unwrap();
+        store
+            .attach_owner_alert_details(
+                "gmail:prep",
+                &augmentagent_store::alert_schedule::AlertDetails {
+                    message_id: "prep-message".into(),
+                    thread_id: Some("prep-thread".into()),
+                    account_id: Some("account".into()),
+                    subject: "Quarterly review prep".into(),
+                    evidence: "can you pull together talking points".into(),
+                    deadline_kind: "inferred_preparation".into(),
+                    meeting_start_ms: Some(meeting),
+                    meeting_url: Some("https://calendar.google.com/calendar/event?eid=m1".into()),
+                    reply_resolves: false,
+                },
+                arrived,
+            )
+            .unwrap();
+
+        // One evaluation cycle after arrival, with no approval card involved.
+        let broker = CapturingBroker::default();
+        assert_eq!(tick(&store, &broker, arrived + 15_000).await.unwrap(), 1);
+        let notices = broker.notices();
+        assert_eq!(notices.len(), 1);
+        let json = serde_json::to_value(message(
+            &notices[0],
+            UserId::new(42),
+            arrived + 15_000,
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(json["content"], "<@42> 🚨 CRITICAL — action required");
+        assert_eq!(json["allowed_mentions"]["users"], serde_json::json!(["42"]));
+        assert_eq!(json["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(json["embeds"][0]["title"], "Quarterly review prep");
+        let description = json["embeds"][0]["description"].as_str().unwrap();
+        for expected in [
+            "**Action:** Review the attached brief and send three talking points",
+            "**Due:** Thu Nov 19, 09:00 EST",
+            &format!("<t:{}:R>", meeting / 1000),
+            "**Why now:** The sender asked for input before tomorrow's review",
+            "Deadline is an inferred preparation cutoff",
+            "[Open source](https://mail.google.com/mail/u/0/#all/prep-thread)",
+            "[Open meeting](https://calendar.google.com/calendar/event?eid=m1)",
+        ] {
+            assert!(description.contains(expected), "missing {expected}: {description}");
+        }
+        assert!(description.contains("Colleague"), "{description}");
+        assert!(
+            !description.contains("colleague@example.test"),
+            "the sender must not render as a live mention: {description}"
+        );
+        let buttons: Vec<(&str, &str)> = json["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["label"].as_str().unwrap(),
+                    b["custom_id"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            buttons,
+            vec![
+                ("Mark as seen", "oa:ack:gmail:prep"),
+                ("Snooze 10 min", "oa:snooze:gmail:prep"),
+                ("Mark done / stop reminders", "oa:resolve:gmail:prep"),
+            ]
+        );
+    }
 }
