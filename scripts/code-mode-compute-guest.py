@@ -119,6 +119,12 @@ def seal_environment(root):
     return value
 
 
+def registry_mode(job):
+    """The proxy mailbox's file mode. Under gVisor sandbox root writes it as the B2 sandbox uid, so the
+    host broker (the service user) reads it only at 0644, as in build mode; KVM keeps 0600."""
+    return 0o644 if job.get('transport') == 'stdio' else 0o600
+
+
 def result_channel(job=None):
     if job is not None and job.get('transport') == 'stdio':
         # gVisor (D12): the result channel is this init's own stdout. Move it to a
@@ -202,7 +208,7 @@ def main():
             target.mkdir(mode=0o700)
             os.chown(target, uid, gid)
         # Under gVisor the host made envs/<id> worker-owned: root writes nothing on a host mount (#3135).
-        registry = make_proxy('/root/control', python=True)
+        registry = make_proxy('/root/control', python=True, mode=registry_mode(job))
         program = '/prepare.py'
     elif job.get('environmentId'):
         site_path = job.get('cacheRoot', '/cache') + '/envs/' + job['environmentId'] + '/site'

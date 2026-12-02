@@ -324,6 +324,19 @@ def seal_environment(staging, target, budget=None):
     return locked
 
 
+def restore_owner_write(root):
+    """Give the owner write bit back to every directory under root, so sealed (0555) environments
+    can be removed. Files keep their modes; no symlink is followed or chmodded."""
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    for base, _directories, _files in os.walk(root, followlinks=False):
+        # os.walk never descends through a link, so every base here is a real directory.
+        mode = stat.S_IMODE(os.lstat(base).st_mode)
+        if not mode & stat.S_IWUSR:
+            os.chmod(base, mode | stat.S_IWUSR, follow_symlinks=False)
+
+
 def run_phase(runtime_path, private, request, timeout, *, cache=None, environment_id=None,
               input_data=None, pip_runtime=None, cache_bytes=None):
     """Run a dependency-free workload through the compute VM profile.
@@ -1144,7 +1157,7 @@ class VMBackend:
             budget = self.scratch.cache_bytes - used
         result = run_preparation(self.runtime_path, self.scratch.tmp, self.scratch.cache,
                                  self.pip_runtime, requirements, environment_id, remaining, cache_bytes=budget)
-        if self.scratch.directory_mode and result['ok'] and self.scratch.reset_cache_if_over_budget():
+        if self.scratch.directory_mode and result['ok'] and self.reset_cache_if_over_budget():
             deny('resource_limit', 'Compute environment cache was reset after exceeding its budget.')
         if not result['ok']:
             deny(result['error'], 'Dependency preparation failed; inspect the private execution record.',
@@ -1160,8 +1173,19 @@ class VMBackend:
                              cache=self.scratch.cache if environment_id else None,
                              environment_id=environment_id, input_data=selected)
 
+    def reset_cache_if_over_budget(self):
+        """D10's reset for a cache dir that may hold sealed environments: unseal only to remove."""
+        used = self.scratch.cache_usage()
+        if used is not None and used <= self.scratch.cache_bytes:
+            self.scratch._record_usage(used)
+            return False
+        restore_owner_write(self.scratch.cache)
+        return self.scratch.reset_cache_if_over_budget()
+
     def close(self):
         session = self.scratch.session
+        if session is not None and self.scratch.directory_mode and os.path.lexists(self.scratch.cache):
+            restore_owner_write(self.scratch.cache)
         self.scratch.close()
         if session is not None and session.exists():
             deny('cleanup_unverified', 'Compute scratch cleanup failed.')
