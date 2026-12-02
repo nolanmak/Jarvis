@@ -235,6 +235,12 @@ class BuildScratch:
     SESSION_PREFIX = 'jarvis-vm-session-'
     COMPUTE_SESSION_PREFIX = 'jarvis-vm-session-compute-'
     IMAGE_NAME = 'build-cache.img'
+    # gVisor (D10): a per-session directory with the same budgets, checked by a
+    # bounded walk. Hitting either bound counts as over budget.
+    CACHE_DIR_NAME = 'build-cache'
+    USAGE_NAME = 'build-cache.usage'
+    WALK_ENTRIES = 2_000_000
+    WALK_SECONDS = 30
     CLEANUP_MARKER = 'cleanup-pending'
     # One checkout's debug target for a couple of workspace crates is ~9-10 GiB
     # (the burn-down target holding channel-core and cli test builds is 9.4 GiB),
@@ -265,6 +271,7 @@ class BuildScratch:
         self.limits_error = self._seed_limits(limits) if limits is not None else None
         self.statvfs = os.statvfs
         self.session = None
+        self.directory_mode = False
 
     @staticmethod
     def _private_bytes(directory, name, limit):
@@ -514,6 +521,15 @@ class BuildScratch:
             try:
                 info = os.stat(f'{name}/{self.IMAGE_NAME}', dir_fd=root_fd, follow_symlinks=False)
             except OSError:
+                # A directory cache counts its last walked usage and may grow to its cap.
+                try:
+                    directory = os.stat(f'{name}/{self.CACHE_DIR_NAME}', dir_fd=root_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(directory.st_mode):
+                    used = self._read_usage(root_fd, name)
+                    allocated += used
+                    outstanding += max(self.cache_bytes - used, 0)
                 continue
             if stat.S_ISREG(info.st_mode):
                 used = info.st_blocks * 512
@@ -576,7 +592,7 @@ class BuildScratch:
         try:
             if self.session is not None:
                 self._check_cleanup(root_fd)
-                if not self.cache.is_file():
+                if not (self.cache.is_dir() if self.directory_mode else self.cache.is_file()) or self.cache.is_symlink():
                     raise Readiness('build_scratch_unavailable', self.session)
                 return self.session
             import fcntl
@@ -598,16 +614,20 @@ class BuildScratch:
                     with os.fdopen(owner, 'w') as stream:
                         json.dump({'pid': os.getpid(), 'start_time': process_start_time(os.getpid())}, stream)
                     os.mkdir('tmp', 0o700, dir_fd=session_fd)
-                    image = os.open(self.IMAGE_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
-                                    dir_fd=session_fd)
-                    try:
-                        os.ftruncate(image, self.cache_bytes)
-                    finally:
-                        os.close(image)
+                    if self.directory_mode:
+                        # Normal modes: the worker is the service user and owns what it writes (D3).
+                        os.mkdir(self.CACHE_DIR_NAME, 0o700, dir_fd=session_fd)
+                    else:
+                        image = os.open(self.IMAGE_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600,
+                                        dir_fd=session_fd)
+                        try:
+                            os.ftruncate(image, self.cache_bytes)
+                        finally:
+                            os.close(image)
                 finally:
                     os.close(session_fd)
                 # Compute owns its deadline-bound supervised formatter.
-                if not self.compute_profile:
+                if not self.compute_profile and not self.directory_mode:
                     mke2fs = shutil.which('mke2fs', path='/usr/sbin:/sbin:/usr/bin:/bin')
                     if not mke2fs:
                         raise Denied('build cache filesystem tool (mke2fs) is not installed')
@@ -635,7 +655,72 @@ class BuildScratch:
 
     @property
     def cache(self):
-        return self.session / self.IMAGE_NAME
+        return self.session / (self.CACHE_DIR_NAME if self.directory_mode else self.IMAGE_NAME)
+
+    def cache_usage(self):
+        """Bytes under the cache directory, or None when the walk hit a bound. Follows no symlinks."""
+        import time
+        deadline = time.monotonic() + self.WALK_SECONDS
+        entries = used = 0
+        stack = [str(self.cache)]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as listing:
+                    for entry in listing:
+                        entries += 1
+                        if entries > self.WALK_ENTRIES or time.monotonic() > deadline:
+                            return None
+                        info = entry.stat(follow_symlinks=False)
+                        used += info.st_blocks * 512
+                        if stat.S_ISDIR(info.st_mode):
+                            stack.append(entry.path)
+            except FileNotFoundError:
+                continue
+        return used
+
+    def _read_usage(self, root_fd, name):
+        try:
+            data = self._private_bytes_at(root_fd, f'{name}/{self.USAGE_NAME}')
+            used = int(data)
+            return used if used >= 0 else self.cache_bytes
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return self.cache_bytes
+
+    def _private_bytes_at(self, root_fd, relative):
+        session_name, name = relative.split('/')
+        session = os.open(session_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=root_fd)
+        try:
+            return self._private_bytes(session, name, 64)
+        finally:
+            os.close(session)
+
+    def _record_usage(self, used):
+        temporary = self.session / (self.USAGE_NAME + '.tmp')
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(str(self.cache_bytes if used is None else used))
+        os.replace(temporary, self.session / self.USAGE_NAME)
+
+    def check_cache_budget(self):
+        """Before a launch: a directory cache over budget (or too big to walk) refuses the build."""
+        used = self.cache_usage()
+        self._record_usage(used)
+        if used is None or used > self.cache_bytes:
+            raise Readiness('build_cache_full', self.cache, 'the session build cache directory is over budget')
+
+    def reset_cache_if_over_budget(self):
+        """After a run: reset only this session's own directory when it ended over budget."""
+        import shutil
+        used = self.cache_usage()
+        if used is not None and used <= self.cache_bytes:
+            self._record_usage(used)
+            return False
+        shutil.rmtree(self.cache)
+        os.mkdir(self.cache, 0o700)
+        self._record_usage(0)
+        return True
 
     @property
     def tmp(self):
@@ -2423,12 +2508,20 @@ class Policy:
         import tempfile
         # Refused before any process starts: never fall back to /tmp or the host.
         scratch = self._scratch
-        scratch.open()
         vm = self._vm_helper()
+        # The runtime version alone picks the session cache: an image (KVM) or a directory (gVisor).
+        try:
+            scratch.directory_mode = vm.sandbox.version(vm.private_json(Path(self.build_vm_config))) == vm.sandbox.GVISOR
+        except (OSError, ValueError, AttributeError):
+            scratch.directory_mode = False
+        scratch.open()
         try:
             runtime = vm.Runtime.load(Path(self.build_vm_config))
-            artifacts = [runtime.config[key] for key in ('qemu', 'kernel', 'busybox', 'firmware',
-                'data_dir', 'library_dir', 'module_dir')] + runtime.config['modules']
+            if runtime.config.get('version', 1) == 2:  # gVisor pins its dir, not QEMU's artifacts
+                artifacts = [runtime.config['gvisor_dir']]
+            else:
+                artifacts = [runtime.config[key] for key in ('qemu', 'kernel', 'busybox', 'firmware',
+                    'data_dir', 'library_dir', 'module_dir')] + runtime.config['modules']
             if any(Path(path).resolve() == root or root in Path(path).resolve().parents
                    for path in artifacts for root in self.write_roots):
                 raise Denied('VM runtime artifacts must be outside model-writable scopes')
@@ -2478,6 +2571,8 @@ class Policy:
                     # once per session) and the target directory across its
                     # commands, so later builds are incremental.
                     build_cache = str(scratch.cache)
+                    if scratch.directory_mode:
+                        scratch.check_cache_budget()
                     build_environment = {
                         'CARGO_NET_OFFLINE': 'true' if {'--offline', '--frozen'} & set(guest) else 'false'}
                 downloads = {}
@@ -2497,9 +2592,14 @@ class Policy:
                     # Every actual post-launch exit of vm.run requires proof;
                     # other failures are either pre-launch or already reaped.
                     scratch.command_cleanup()
+                    if build_cache is not None and scratch.directory_mode:
+                        try:scratch.reset_cache_if_over_budget()
+                        except OSError:pass  # The next launch's walk still refuses an over-budget cache.
                     raise
                 else:
                     scratch.command_cleanup()
+                    if build_cache is not None and scratch.directory_mode:
+                        scratch.reset_cache_if_over_budget()
                 if initial_manifests is not None and initial_manifests != self.node_manifest_state():
                     raise Denied('dependency manifests changed during build; retry before syncing sources')
                 snapshot.sync()
