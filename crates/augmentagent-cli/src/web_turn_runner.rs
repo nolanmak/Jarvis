@@ -71,6 +71,15 @@ pub fn web_thread_scope() -> Option<String> {
     WEB_THREAD.try_with(|thread| format!("web:{thread}")).ok()
 }
 
+/// A command typed in a web thread that is answered without the model, as
+/// Discord answers `loop …` (#2817). The runner asks each in order; the first
+/// reply ends the turn.
+#[async_trait::async_trait]
+pub trait WebCommand: Send + Sync {
+    /// The reply to `text` in thread `thread_id`, or `None` for the model.
+    async fn reply(&self, thread_id: &str, text: &str) -> Option<String>;
+}
+
 /// End the turn's TabAgent session once the turn is over, so its browser
 /// recording closes and uploads even when the tabagent-tool child was killed
 /// before it could end the session itself (#2845).
@@ -82,6 +91,7 @@ pub struct WebTurnRunner {
     store: Arc<Store>,
     handler: Arc<dyn QueryHandler>,
     cwd: String,
+    commands: Vec<Arc<dyn WebCommand>>,
     permits: Semaphore,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     /// Where the dashboard stages composer uploads; `None` refuses them.
@@ -89,21 +99,48 @@ pub struct WebTurnRunner {
 }
 
 impl WebTurnRunner {
+    /// A runner with no pre-model commands and no uploads (tests).
+    #[cfg(test)]
     pub fn new(store: Arc<Store>, handler: Arc<dyn QueryHandler>, cwd: String) -> Arc<Self> {
-        Self::with_uploads(store, handler, cwd, None)
+        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), None)
     }
 
-    /// A runner that accepts composer attachments staged in `uploads`.
+    /// A runner that answers `commands` before the model (tests).
+    #[cfg(test)]
+    pub fn with_commands(
+        store: Arc<Store>,
+        handler: Arc<dyn QueryHandler>,
+        cwd: String,
+        commands: Vec<Arc<dyn WebCommand>>,
+    ) -> Arc<Self> {
+        Self::with_commands_and_uploads(store, handler, cwd, commands, None)
+    }
+
+    /// A runner that accepts composer attachments staged in `uploads` (tests).
+    #[cfg(test)]
     pub fn with_uploads(
         store: Arc<Store>,
         handler: Arc<dyn QueryHandler>,
         cwd: String,
         uploads: Option<PathBuf>,
     ) -> Arc<Self> {
+        Self::with_commands_and_uploads(store, handler, cwd, Vec::new(), uploads)
+    }
+
+    /// A runner that answers `commands` before the model and accepts composer
+    /// attachments staged in `uploads`.
+    pub fn with_commands_and_uploads(
+        store: Arc<Store>,
+        handler: Arc<dyn QueryHandler>,
+        cwd: String,
+        commands: Vec<Arc<dyn WebCommand>>,
+        uploads: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             handler,
             cwd,
+            commands,
             permits: Semaphore::new(WEB_TURN_PERMITS),
             cancels: Mutex::default(),
             uploads,
@@ -176,6 +213,15 @@ impl WebTurnRunner {
         self.cancels.lock().expect("web cancel registry poisoned")
     }
 
+    async fn command_reply(&self, thread_id: &str, text: &str) -> Option<String> {
+        for command in &self.commands {
+            if let Some(reply) = command.reply(thread_id, text).await {
+                return Some(reply);
+            }
+        }
+        None
+    }
+
     async fn run(
         &self,
         thread_id: &str,
@@ -188,6 +234,13 @@ impl WebTurnRunner {
         // the same claim, so a cancelled turn runs no command.
         if attachments.is_empty() && self.handler.is_web_owner_command(text) {
             return self.run_command(thread_id, turn_id, text).await;
+        }
+        // #2817 — a registered command (`loop …`, "remind me …") is answered
+        // without a model call too.
+        if attachments.is_empty() {
+            if let Some(reply) = self.command_reply(thread_id, text).await {
+                return self.answer_command(turn_id, &reply);
+            }
         }
         // The turn's attachment files, deleted once the model call returns.
         let prepared = match (&self.uploads, attachments.is_empty()) {
@@ -292,6 +345,21 @@ impl WebTurnRunner {
                     turn_id,
                     WebTurnEnd::Failed(WebTurnErrorCode::Internal, "owner command gave no reply"),
                 );
+            }
+        }
+    }
+
+    /// Record a command reply as the turn's answer. A turn cancelled while
+    /// queued stays cancelled and gets no reply.
+    fn answer_command(&self, turn_id: &str, reply: &str) {
+        match self.store.web_start_turn(turn_id) {
+            Ok(true) => self.end(turn_id, WebTurnEnd::Done(reply)),
+            Ok(false) => {
+                self.registry().remove(turn_id);
+            }
+            Err(error) => {
+                let text: String = error.to_string().chars().take(MAX_ERROR_CHARS).collect();
+                self.end(turn_id, WebTurnEnd::Failed(WebTurnErrorCode::Internal, &text));
             }
         }
     }

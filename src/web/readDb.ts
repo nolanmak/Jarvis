@@ -27,6 +27,12 @@ export interface WebTurn {
   finished_at: number | null;
 }
 
+/** A nag reminder's Acknowledge / Dismiss state on a loop post (#2817). */
+export interface LoopControl {
+  turn_id: string;
+  resolution: "acknowledged" | "dismissed" | "expired" | null;
+}
+
 export interface ThreadLog {
   messages: WebMessage[];
   turns: WebTurn[];
@@ -112,6 +118,18 @@ export class ReadDb {
         .all(threadId, JSON.stringify(turnIds)) as WebTurn[];
       return { messages, turns };
     });
+  }
+
+  /** Reminder controls on the given loop posts; none before the daemon has migrated. */
+  loopControls(turnIds: string[]): LoopControl[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT turn_id, resolution FROM web_loop_controls
+           WHERE turn_id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(JSON.stringify(turnIds)) as LoopControl[],
+    );
   }
 
   /** Watcher query: every web_turns row updated at or after `cursor`. */

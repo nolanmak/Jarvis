@@ -58,6 +58,19 @@ person/thread/about page, cite the `shadownote:<id>:<version>` messageId.
 - When a later message arrives from the same person on a different platform (e.g. a Discord DM whose user's known email is already on a page), append that platform's ID to the existing page's `identities:` block. Update `updated:` accordingly. Do not create a new page.
 - When in doubt whether two identities belong to the same person, keep them on separate pages — wrongly merging is harder to undo than leaving duplicates.
 
+**Resolve before create (#3183).** Never create a person page before checking that the person has none:
+- Search `people/` for every identity you have, in normalized form (below). Any match means that page is the person: add the new identity and facts to it, fill-blanks only.
+- When the ingest message carries a `<known_person>` block, the daemon already resolved the sender: update that page and do not create another one.
+- A name alone is never a match. "Matt Elder" and "Matthew Elder" with no shared identity stay on separate pages; `augmentagent person duplicates` lists them as a suggestion for the owner, and merging is done explicitly with `augmentagent person merge`.
+- Never name a page after a phone number or other raw identifier (`14155550123.md`, `phone-14155550123.md`). Use the person's name.
+
+**Identity normalization.** Write identities in the form the daemon matches on (`normalize_identity` in `augmentagent-wiki`):
+- `phone`: E.164. A 10-digit number, or an 11-digit number starting with 1, is US: `+1` plus the 10 digits. A number written with `+` keeps its country code. Short codes (`29694`) are not person identities.
+- `email`: lowercase, no display name.
+- `twitter`, `instagram`, `telegram` handles: no leading `@`, lowercase.
+- `whatsapp`: keep the JID. `<number>@s.whatsapp.net` is matched as that phone number, so also put the number in `phone`. A `@lid` JID does not reveal the number and matches only itself.
+- `imessage`: an E.164 phone or a lowercase Apple-ID email.
+
 Sections (create only the ones you have content for):
 
 - `## Identity` — name, role, organization, how you know them (inferred from email signatures, domain, or prior interactions)
@@ -126,6 +139,7 @@ When asked to lint, scan the wiki and report:
 3. **Stale claims**: sources older than 90 days that have no updates since.
 4. **Missing pages**: entities/projects mentioned in several places but lacking their own page.
 5. **Broken links**: `[text](path)` where the path doesn't exist.
+6. **Duplicate people**: include the output of `augmentagent person duplicates` (pages sharing a normalized identity are strong; nickname plus surname matches are suggestions).
 
 Output a markdown report listing each finding with file paths and suggested action. Do NOT automatically fix — the report is for the user to review.
 

@@ -43,10 +43,17 @@ CAPS = {'CAP_CHOWN', 'CAP_DAC_OVERRIDE', 'CAP_FOWNER', 'CAP_FSETID', 'CAP_KILL',
 # §6: destination -> may it be writable. /usr and /etc/alternatives may also come from the host.
 BIND_RW = {'/workspace': True, '/root/control': True, '/ci-runtime': True, '/build-cache': True,
            '/usr': False, '/etc/alternatives': False, '/toolchain': False, '/cargo/registry': False,
-           '/cargo/git': False, '/ort-cache': False, '/ci-git-objects': False, '/native': False}
+           '/cargo/git': False, '/ort-cache': False, '/ci-git-objects': False, '/native': False, '/cache': True}
 SYSTEM_RO = {'/usr', '/etc/alternatives'}
-NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*)*/node_modules\Z')
-TMPFS = {'/tmp', '/home/worker', '/workspace'}
+# #3135: compute's rows. A bundle with any compute-only row must be a compute bundle, and its
+# writable /cache (preparation) comes only with /root/control and never with /ort-cache.
+COMPUTE_ONLY = {'/work', '/outputs', '/cache'}
+COMPUTE_SHAPE = {'/proc', '/tmp', '/home/worker', '/work', '/outputs', '/usr', '/ort-cache', '/cache', '/root/control'}
+COMPUTE_PREPARE = {'/cache', '/root/control'}
+SIZED_TMPFS = {'/work': {'size=256m', 'mode=0700'}, '/outputs': {'size=64m', 'mode=0700'}}
+# A workspace segment may hold single inner spaces (#3143): never leading, trailing or doubled.
+NODE_MODULES = re.compile(r'/workspace(/[A-Za-z0-9@+_-][A-Za-z0-9@+._-]*( [A-Za-z0-9@+._-]+)*)*/node_modules\Z')
+TMPFS = {'/tmp', '/home/worker', '/workspace', '/work', '/outputs'}
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REMOUNT, MS_BIND = 1, 2, 4, 8, 32, 4096
 TMPFS_OPT = re.compile(r'(nosuid|nodev|noexec|rw|mode=[0-7]{3,4}|size=[0-9]+[kmg]?)\Z')
 ID_RE = re.compile(r'[0-9a-f]{16}\Z')
@@ -170,6 +177,7 @@ def validate_mounts(mounts, uid, uid_of):
         if kind == 'tmpfs':
             check(dst in TMPFS and src == 'tmpfs' and all(TMPFS_OPT.match(o) for o in opts), 'tmpfs mount')
             extra = [o for o in opts if o not in ('nosuid', 'nodev', 'rw')]
+            check(dst not in SIZED_TMPFS or (set(extra) == SIZED_TMPFS[dst] and len(extra) == 2), 'tmpfs mount')
             out.append({'destination': dst, 'type': 'tmpfs', 'source': 'tmpfs', 'options': ['nosuid', 'nodev'] + extra})
             continue
         check(kind == 'bind' and 'bind' in opts and set(opts) <= {'bind', 'ro', 'rw', 'nosuid', 'nodev', 'noexec'}
@@ -187,6 +195,9 @@ def validate_mounts(mounts, uid, uid_of):
             check_source(src, uid, uid_of)
         opts_out = ['rw' if writable else 'ro', 'nosuid', 'nodev'] + (['noexec'] if 'noexec' in opts else []) + ['bind']
         out.append({'destination': dst, 'type': 'bind', 'source': src, 'options': opts_out})
+    if seen & COMPUTE_ONLY:
+        check(seen <= COMPUTE_SHAPE and (not seen & COMPUTE_PREPARE or (COMPUTE_PREPARE <= seen
+              and '/ort-cache' not in seen)), 'compute mounts')
     return out
 
 
