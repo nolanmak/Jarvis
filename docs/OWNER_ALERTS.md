@@ -203,6 +203,18 @@ claim of mobile visibility. The iMessage transport acceptance and its separate
 phone check are documented in PR #1394. After deployment, exercise controls through
 the running gateway and record acknowledgment/state cancellation separately.
 
+The live owner phone-notification check remains an open **manual owner follow-up**
+and does not block the feature: it needs the owner's own device with the settings
+above, so it cannot be automated or asserted here. The offline substitute is
+`posted_critical_alert_states_action_deadline_in_owner_timezone_and_controls` in
+`crates/augmentagent-approval-discord/src/owner_alerts.rs`, which pins the posted
+format for a previous-day email due at a next-morning meeting: the real owner
+mention with mentions otherwise restricted, the critical heading, subject/sender,
+the required action, the deadline in the owner's timezone with a countdown, the
+inferred-cutoff disclosure, working source/meeting links, and the three controls.
+When the owner runs the check, record ingestion, detection, posting,
+acknowledgment and escalation timestamps only — never message contents.
+
 ## Reported missed-email trace (redacted)
 
 Two relevant emails arrived on 2026-10-04 at 13:27:47 and 13:32:10 UTC. They were
