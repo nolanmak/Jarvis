@@ -172,11 +172,11 @@ pub fn turn_seq(turn_id: &str) -> u64 {
 
 async fn write_owned(prepared: &mut Prepared, path: &Path, bytes: &[u8], original: &str) -> std::io::Result<()> {
     inbound::write_private_attachment(path, bytes).await?;
-    prepared.files.push(tempfile::TempPath::from_path(path));
+    prepared.files.push(tempfile::TempPath::try_from_path(path)?);
     if inbound::record_original_name(path, original).await.is_ok() {
         let sidecar = inbound::original_name_sidecar(path);
         if sidecar.exists() {
-            prepared.files.push(tempfile::TempPath::from_path(sidecar));
+            prepared.files.push(tempfile::TempPath::try_from_path(sidecar)?);
         }
     }
     Ok(())

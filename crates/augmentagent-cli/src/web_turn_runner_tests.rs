@@ -767,7 +767,7 @@ async fn web_turns_hand_composer_attachments_to_the_model() {
 
     let seq = crate::web_attachments::turn_seq(turn_id);
     let image = format!("/tmp/aa-img-{seq}-0.png");
-    let prompt = &provider.calls().last().unwrap().prompt;
+    let prompt = provider.calls().last().unwrap().prompt.clone();
     assert!(prompt.contains(&format!("IMAGE: {image}")), "{prompt}");
     assert!(!Path::new(&image).exists(), "the turn's copy is deleted when it ends");
     assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0, "the staged upload is consumed");
