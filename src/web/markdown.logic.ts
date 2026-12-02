@@ -16,6 +16,8 @@ const FENCE_CLOSE = /^```\s*$/;
 const UNORDERED_ITEM = /^\s*[-*+]\s+(.*)$/;
 const ORDERED_ITEM = /^\s*\d+[.)]\s+(.*)$/;
 const SAFE_URL = /^https?:\/\/\S+$/i;
+/** A Jarvis Dashboard thread (#2874 `/yolo`): opens in place. */
+const THREAD_URL = /^\/\?thread=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // `#` to `####`; rendered two levels down (h3 to h6) so they stay small in a bubble.
 const HEADING = /^(#{1,4})\s+(.+?)(?:\s+#+)?\s*$/;
 const TABLE_DELIMITER_CELL = /^:?-{3,}:?$/;
@@ -141,7 +143,9 @@ function renderInline(escaped: string): string {
       .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label: string, url: string) =>
         SAFE_URL.test(url)
           ? hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(label)}</a>`)
-          : match,
+          : THREAD_URL.test(url)
+            ? hold(`<a href="${url}">${emphasis(label)}</a>`)
+            : match,
       ),
   );
   // A link label may hold a code-span token, so restore until none remain.

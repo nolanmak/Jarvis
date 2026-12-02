@@ -46,6 +46,14 @@ test('http(s) links get rel and target; everything else is plain text', () => {
   assert.equal(renderMarkdown('[x](mailto:a@example.com)'), '<p>[x](mailto:a@example.com)</p>');
 });
 
+test('a dashboard thread link opens in place; other relative links stay text', () => {
+  const id = '019aa1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b';
+  assert.equal(renderMarkdown(`Opened: [Yolo thread](/?thread=${id})`),
+    `<p>Opened: <a href="/?thread=${id}">Yolo thread</a></p>`);
+  assert.equal(renderMarkdown('[x](/?thread=nope)'), '<p>[x](/?thread=nope)</p>');
+  assert.equal(renderMarkdown(`[x](/?thread=${id}&a=1)`), `<p>[x](/?thread=${id}&amp;a=1)</p>`);
+});
+
 test('ATTACH lines render as a Discord pointer and never leak the path', () => {
   assert.equal(renderMarkdown('ATTACH: /home/owner/secret.pdf'), ATTACHMENT);
   assert.equal(renderMarkdown('here:\nATTACH:/tmp/a.png\nbye'), `<p>here:</p>\n${ATTACHMENT}\n<p>bye</p>`);

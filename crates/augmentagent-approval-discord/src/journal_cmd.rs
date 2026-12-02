@@ -50,6 +50,43 @@ pub fn parse_journal_command(text: &str) -> Option<JournalCmd> {
     })
 }
 
+/// `!journal done` with no readable conversation to compose from.
+pub const JOURNAL_NO_HISTORY: &str = "I couldn't read any recent conversation to compose from — \
+     write the entry directly with `!journal <text>`.";
+
+/// #2874 — run a parsed `!journal` command and return the reply. Shared by
+/// Discord and Jarvis Dashboard threads; each passes `ops` (`None` when
+/// write-back is not configured) and how to read its own recent
+/// conversation, which is read only for `done`.
+pub async fn execute<F, Fut>(
+    ops: Option<&dyn crate::JournalOps>,
+    cmd: JournalCmd,
+    history: F,
+) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    match (ops, cmd) {
+        (_, JournalCmd::Usage) => JOURNAL_USAGE.to_string(),
+        (None, _) => JOURNAL_NOT_CONFIGURED.to_string(),
+        (Some(ops), JournalCmd::Text(text)) => ops
+            .save_text(None, &text)
+            .await
+            .unwrap_or_else(|user_facing_err| user_facing_err),
+        (Some(ops), JournalCmd::Done { title }) => {
+            let history = history().await;
+            if history.trim().is_empty() {
+                JOURNAL_NO_HISTORY.to_string()
+            } else {
+                ops.compose_and_save(&history, title)
+                    .await
+                    .unwrap_or_else(|user_facing_err| user_facing_err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +136,49 @@ mod tests {
         assert_eq!(
             parse_journal_command("!journal today was calm and productive"),
             Some(JournalCmd::Text("today was calm and productive".into()))
+        );
+    }
+
+    /// Records every call; answers with what it was asked to do.
+    #[derive(Default)]
+    struct FakeOps(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::JournalOps for FakeOps {
+        async fn save_text(&self, _title: Option<String>, text: &str) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("text:{text}"));
+            Ok(format!("saved {text}"))
+        }
+        async fn compose_and_save(&self, history: &str, title: Option<String>) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("done:{history}:{title:?}"));
+            Err(format!("compose failed for {history}"))
+        }
+    }
+
+    async fn run(ops: Option<&FakeOps>, text: &str, history: &str) -> String {
+        let ops = ops.map(|ops| ops as &dyn crate::JournalOps);
+        let history = history.to_string();
+        execute(ops, parse_journal_command(text).unwrap(), || async move { history }).await
+    }
+
+    /// #2874 — the one executor Discord and web threads share. The replies
+    /// are the strings Discord has always posted.
+    #[tokio::test]
+    async fn execute_answers_every_journal_command() {
+        let ops = FakeOps::default();
+        assert_eq!(run(Some(&ops), "!journal", "h").await, JOURNAL_USAGE);
+        assert_eq!(run(None, "!journal help", "h").await, JOURNAL_USAGE);
+        assert_eq!(run(None, "!journal hi", "h").await, JOURNAL_NOT_CONFIGURED);
+        assert_eq!(run(None, "!journal done", "h").await, JOURNAL_NOT_CONFIGURED);
+        assert_eq!(run(Some(&ops), "!journal calm day", "h").await, "saved calm day");
+        assert_eq!(
+            run(Some(&ops), "!journal done", "  \n").await,
+            "I couldn't read any recent conversation to compose from — write the entry directly with `!journal <text>`."
+        );
+        assert_eq!(run(Some(&ops), "!journal done Fri", "Owner: hi").await, "compose failed for Owner: hi");
+        assert_eq!(
+            *ops.0.lock().unwrap(),
+            vec!["text:calm day".to_string(), "done:Owner: hi:Some(\"Fri\")".to_string()]
         );
     }
 

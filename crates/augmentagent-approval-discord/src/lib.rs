@@ -61,7 +61,10 @@ pub use conversation_card::{dashboard_public_base, ConversationReader, Conversat
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
-pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
+pub use journal_cmd::{
+    execute as execute_journal_command, parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED,
+    JOURNAL_USAGE,
+};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
 // re-exported for the channel/test surface.
@@ -620,17 +623,22 @@ pub trait QueryHandler: Send + Sync {
 
     /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
     /// this handler's owner commands. Must be pure: the runner asks this
-    /// before it claims the turn, and runs the command only once the claim
-    /// proves the turn was not cancelled while queued.
+    /// before it hands the text to [`Self::web_owner_command`], and no
+    /// command runs until the turn is claimed.
     fn is_web_owner_command(&self, _text: &str) -> bool {
         false
     }
 
     /// #2874 — run an owner command typed in Jarvis Dashboard thread
     /// `thread_id` as turn `turn_id`, with no model call. Called only for
-    /// text [`Self::is_web_owner_command`] accepted, and only after the
-    /// turn was claimed, because a command may change state. `Some` is the
-    /// reply, stored as the turn's answer.
+    /// text [`Self::is_web_owner_command`] accepted. `Some` is the reply,
+    /// stored as the turn's answer.
+    ///
+    /// Because a command may change state, an implementation must claim the
+    /// turn (`queued → running`) once it recognizes one and before running
+    /// it, and answer `None` when that claim fails, so a turn cancelled
+    /// while it was queued performs none of the command's side effects
+    /// (#2886).
     async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }

@@ -76,12 +76,16 @@ impl crate::WikiQuerier {
                 return Ok(format!("not available: {}", cause.sentence()));
             }
         }
-        let channel = ctx
-            .channel_id
-            .context("a yolo turn needs a Discord thread")?;
+        // A Discord thread, or (#2874) a Jarvis Dashboard yolo thread.
+        let thread = match ctx.channel_id {
+            Some(channel) => channel.get().to_string(),
+            None => crate::web_turn_runner::web_thread_scope()
+                .context("a yolo turn needs a Discord or web thread")?
+                .replace(':', "-"),
+        };
         let workspace = match fixture_state {
-            Some(state) => state.join("yolo-workspaces").join(channel.get().to_string()),
-            None => yolo_preset::workspace_dir(channel.get())
+            Some(state) => state.join("yolo-workspaces").join(&thread),
+            None => yolo_preset::workspace_dir(&thread)
                 .context("no state directory for the yolo workspace")?,
         };
         yolo_preset::ensure_workspace(&workspace)?;

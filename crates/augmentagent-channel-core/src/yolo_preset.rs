@@ -108,11 +108,12 @@ fn command_tools(repo_root: &Path) -> Vec<String> {
 
 /// Where one yolo thread keeps its files: under the state directory, which
 /// no other preset can read. `None` when there is no state directory.
-pub fn workspace_dir(thread_id: u64) -> Option<PathBuf> {
+/// `thread` is a Discord thread id or (#2874) `web-<thread uuid>`.
+pub fn workspace_dir(thread: &str) -> Option<PathBuf> {
     Some(
         crate::state_dir::state_dir()?
             .join("yolo-workspaces")
-            .join(thread_id.to_string()),
+            .join(thread),
     )
 }
 

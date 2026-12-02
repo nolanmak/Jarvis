@@ -17,6 +17,7 @@ const MAX_TURN_ID_BYTES: usize = 128;
 const HISTORY_MESSAGES: i64 = 50;
 const HISTORY_BYTES: usize = 16 * 1024;
 const DEFAULT_TITLE: &str = "New thread";
+const YOLO_TITLE: &str = "Yolo thread";
 /// Turn id prefix of a notice Jarvis posts outside any turn (#2876).
 const NOTICE_PREFIX: &str = "notice:";
 
@@ -51,7 +52,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
             finished_at INTEGER NULL);
         CREATE INDEX IF NOT EXISTS web_turns_updated ON web_turns(updated_at);
         CREATE INDEX IF NOT EXISTS web_turns_thread ON web_turns(thread_id, status);
-        CREATE INDEX IF NOT EXISTS web_chat_messages_thread ON web_chat_messages(thread_id, seq);",
+        CREATE INDEX IF NOT EXISTS web_chat_messages_thread ON web_chat_messages(thread_id, seq);
+        CREATE TABLE IF NOT EXISTS web_yolo_threads (
+            thread_id TEXT PRIMARY KEY REFERENCES web_threads(id),
+            created_at INTEGER NOT NULL);",
     )?;
     Ok(())
 }
@@ -372,6 +376,35 @@ impl Store {
             )?;
             load_thread(conn, &id)
         })
+    }
+
+    /// #2874 — `/yolo`: a new thread, titled as one, whose turns are all
+    /// answered by the unfiltered model. The binding never changes.
+    pub fn web_create_yolo_thread(&self) -> WebChatResult<WebThread> {
+        let now = now_millis();
+        let id = uuid_v7(now);
+        self.web_tx(|conn| {
+            conn.execute(
+                "INSERT INTO web_threads (id, title, title_set, created_at, updated_at, changed_at)
+                 VALUES (?1, ?2, 1, ?3, ?3, ?3)",
+                params![id, YOLO_TITLE, now],
+            )?;
+            conn.execute(
+                "INSERT INTO web_yolo_threads (thread_id, created_at) VALUES (?1, ?2)",
+                params![id, now],
+            )?;
+            load_thread(conn, &id)
+        })
+    }
+
+    /// Whether thread `id` is a yolo thread.
+    pub fn web_is_yolo_thread(&self, id: &str) -> WebChatResult<bool> {
+        let guard = self.conn.lock().expect("store mutex poisoned");
+        load_thread(&guard, id)?;
+        Ok(guard
+            .query_row("SELECT 1 FROM web_yolo_threads WHERE thread_id = ?1", [id], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     pub fn web_rename_thread(&self, id: &str, title: &str) -> WebChatResult<WebThread> {
