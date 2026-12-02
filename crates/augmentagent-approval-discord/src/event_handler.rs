@@ -1742,6 +1742,26 @@ impl EventHandler for Handler {
                             }
                         });
                     }
+                    Verb::ShowConversation => {
+                        // #3108 — read-only and owner-only (checked above):
+                        // the answer is ephemeral, never a channel post.
+                        if let Err(e) = defer_ephemeral(&ctx, &comp).await {
+                            warn!("failed to defer Show conversation: {e}");
+                            return;
+                        }
+                        let reader = self.state.conversations.clone();
+                        let action_id = cid.action_id.clone();
+                        let ctx_clone = ctx.clone();
+                        let comp_clone = comp.clone();
+                        tokio::spawn(async move {
+                            let text = show_conversation_text(reader.as_deref(), &action_id).await;
+                            if let Err(e) = owner_component_followup(&ctx_clone, &comp_clone,
+                                show_conversation_followup(&text)).await
+                            {
+                                warn!(%action_id, "failed to send conversation view: {e}");
+                            }
+                        });
+                    }
                     Verb::ReviseModal | Verb::FillAskModal | Verb::ScheduleModal => {
                         debug!("unexpected modal verb on component interaction");
                     }
@@ -2304,6 +2324,39 @@ fn log_resolved(
     );
 }
 
+/// #3108 — the text of the ephemeral "Show conversation" answer for
+/// `action_id`. Every failure is a short sentence for the owner, never an
+/// error surfaced in the channel.
+async fn show_conversation_text(
+    reader: Option<&dyn crate::conversation_card::ConversationReader>,
+    action_id: &str,
+) -> String {
+    let Some(reader) = reader else {
+        return "Conversation view is not available on this daemon.".into();
+    };
+    match reader.recent(action_id, crate::conversation_card::SHOW_LIMIT).await {
+        Ok(Some(snapshot)) => {
+            let link = crate::conversation_card::dashboard_public_base()
+                .map(|base| crate::conversation_card::conversation_url(&base, action_id));
+            crate::conversation_card::format_conversation(&snapshot, link.as_deref())
+        }
+        Ok(None) => "This approval no longer exists.".into(),
+        Err(e) => {
+            warn!(%action_id, "conversation view failed: {e}");
+            "Could not load the conversation. Try again, or open it in the dashboard.".into()
+        }
+    }
+}
+
+/// #3108 — the followup carrying the conversation: ephemeral, and with every
+/// mention disabled so a quoted `@everyone` stays text.
+fn show_conversation_followup(text: &str) -> CreateInteractionResponseFollowup {
+    CreateInteractionResponseFollowup::new()
+        .content(text)
+        .ephemeral(true)
+        .allowed_mentions(serenity::all::CreateAllowedMentions::new())
+}
+
 /// Non-deferred immediate ephemeral ack — used only for the authorization
 /// rejection path, where we have no slow work to do.
 async fn ack_ephemeral(
@@ -2654,7 +2707,10 @@ fn classify_custom_id(raw: &str) -> Option<(String, SweptKind)> {
         | Verb::LoopDismiss
         // #1224 — an auto-accept notice records a completed RSVP; it is
         // informational and must survive restarts with its Decline button.
-        | Verb::CalendarDecline => return None,
+        | Verb::CalendarDecline
+        // #3108 — a read-only view control; the card's Approve button
+        // already classifies it.
+        | Verb::ShowConversation => return None,
     };
     Some((parsed.action_id, kind))
 }

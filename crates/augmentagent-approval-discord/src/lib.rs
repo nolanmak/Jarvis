@@ -14,6 +14,7 @@ pub mod imessage_owner;
 pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
+pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 #[cfg(test)]
@@ -55,6 +56,7 @@ pub mod sync;
 pub mod timeparse;
 
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
+pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};

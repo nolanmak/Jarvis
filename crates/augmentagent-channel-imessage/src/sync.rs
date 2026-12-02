@@ -309,6 +309,7 @@ pub(crate) fn name_slug(title: &str) -> Option<String> {
 pub struct PollStats {
     pub conversations_with_new: usize,
     pub emails_inserted: usize,
+    pub messages_reclassified: usize,
 }
 
 /// New entries of one conversation since the stored cursor. `first_run`
@@ -387,6 +388,23 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
         c.query_row("SELECT MAX(firstSeenAt) FROM emails WHERE platform='imessage'", [], |r| r.get(0))
     })?;
     let conversations = bundle.conversations()?;
+    let group_threads: Vec<_> = conversations
+        .iter()
+        .filter(|conv| conv.is_group())
+        .map(|conv| format!("imessage:{}", conv.identifier))
+        .collect();
+    if !group_threads.is_empty() {
+        // The old writer marked every iMessage as a DM. Update the source
+        // rows even if the cursor is current. The kind update queues reindexing.
+        let threads = serde_json::to_string(&group_threads)?;
+        stats.messages_reclassified = store.with_conn(|c| {
+            c.execute(
+                "UPDATE emails SET kind = 'group' WHERE platform = 'imessage' AND kind = 'dm'
+                 AND threadId IN (SELECT value FROM json_each(?1))",
+                [&threads],
+            )
+        })?;
+    }
     store.set_archive_newest_entry(
         "imessage",
         crate::bundle::newest_entry_of(
@@ -494,7 +512,7 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
             .unwrap_or_default(),
         account_entity_id: Some("imessage".into()),
         platform: "imessage".into(),
-        kind: "dm".into(),
+        kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
 }
 
@@ -938,6 +956,52 @@ mod tests {
         let (stats2, deltas2) = poll_once(&bundle, &store).unwrap();
         assert_eq!(stats2.emails_inserted, 0);
         assert!(deltas2.is_empty());
+    }
+
+    #[test]
+    fn poll_reclassifies_old_uuid_group_rows_without_new_messages() {
+        let (dir, _layout, store) = fresh_env();
+        let group_id = "00000000-0000-4000-8000-000000000001";
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[
+                (group_id, "group", "Synthetic group", DM_MD),
+                ("+14155550123", "direct", "Synthetic DM", DM_MD),
+            ],
+        );
+        let index_path = dir.path().join("conversations/index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        index[group_id]["chat_guid"] = serde_json::json!(format!("iMessage;+;{group_id}"));
+        std::fs::write(&index_path, index.to_string()).unwrap();
+
+        let (stats, _) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.emails_inserted, 4);
+        let thread = format!("imessage:{group_id}");
+        let kind_count = |kind| {
+            store.with_conn(|c| c.query_row(
+                "SELECT COUNT(*) FROM emails WHERE platform = 'imessage' AND kind = ?1",
+                [kind],
+                |r| r.get::<_, usize>(0),
+            )).unwrap()
+        };
+        assert_eq!(kind_count("group"), 2, "new UUID-group rows use the source kind");
+        store.with_conn(|c| c.execute(
+            "UPDATE emails SET kind = 'dm' WHERE threadId = ?1", [&thread],
+        )).unwrap();
+        store.with_conn(|c| c.execute("DELETE FROM message_index_queue", [])).unwrap();
+
+        let (stats, deltas) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.messages_reclassified, 2);
+        assert_eq!(stats.emails_inserted, 0);
+        assert!(deltas.is_empty());
+        assert_eq!(kind_count("group"), 2);
+        assert_eq!(kind_count("dm"), 2);
+        let requeued = store.with_conn(|c| c.query_row(
+            "SELECT COUNT(*) FROM message_index_queue", [], |r| r.get::<_, usize>(0),
+        )).unwrap();
+        assert_eq!(requeued, 2);
+        assert_eq!(poll_once(&bundle, &store).unwrap().0.messages_reclassified, 0);
     }
 
     /// #1429 — every bundle reader leaves a freshness cursor behind, `None`
