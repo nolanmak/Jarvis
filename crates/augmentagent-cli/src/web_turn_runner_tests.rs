@@ -574,6 +574,65 @@ async fn web_failures_are_classified_by_store_probe() {
     assert!(reply(&store, "p1").is_none(), "failures are not messages");
 }
 
+/// Stand-in for the model loop parser (#2817).
+struct GrammarParser;
+#[async_trait::async_trait]
+impl augmentagent_approval_discord::LoopCommandParser for GrammarParser {
+    async fn parse(
+        &self,
+        raw: &str,
+        _model: Option<&str>,
+    ) -> std::result::Result<augmentagent_approval_discord::ParsedLoop, String> {
+        augmentagent_approval_discord::parse_create_args(raw)
+    }
+}
+
+#[tokio::test]
+async fn web_loop_commands_are_answered_before_the_model() {
+    let Some(root) = isolated(
+        "web_turn_runner_tests::web_loop_commands_are_answered_before_the_model",
+        "WEB_TURN_LOOP_ROOT",
+    ) else {
+        return;
+    };
+    let provider = Arc::new(RecordingNativeProvider::new(ProviderKind::Claude));
+    let handler = querier(&root, &provider);
+    let store = handler.conversation_store.clone().unwrap();
+    let commands = crate::web_loop_commands::WebLoopCommands::new(
+        Arc::clone(&store),
+        Arc::new(GrammarParser),
+        "owner-2817".into(),
+    );
+    let runner = WebTurnRunner::with_commands(
+        Arc::clone(&store),
+        Arc::new(handler),
+        root.display().to_string(),
+        vec![Arc::new(commands)],
+    );
+    let thread = store.web_create_thread(None).unwrap().id;
+
+    runner.submit(&thread, "c1", "loop 5m say hi").unwrap();
+    assert_eq!(terminal(&store, "c1").await.status, WebTurnStatus::Done);
+    assert!(reply(&store, "c1").unwrap().contains("created"));
+    runner
+        .submit(&thread, "c2", "remind me in 2 minutes to [Jarvis QA] check")
+        .unwrap();
+    assert_eq!(terminal(&store, "c2").await.status, WebTurnStatus::Done);
+    assert!(reply(&store, "c2").unwrap().contains("remind you in 2m"));
+    runner.submit(&thread, "c3", "loop list").unwrap();
+    assert_eq!(terminal(&store, "c3").await.status, WebTurnStatus::Done);
+    let loops = store.list_user_loops("owner-2817").unwrap();
+    assert_eq!(loops.len(), 2);
+    assert!(loops
+        .iter()
+        .all(|l| l.channel == "web" && l.channel_ref == format!("web:{thread}")));
+    assert!(provider.calls().is_empty(), "commands never reach the model");
+
+    runner.submit(&thread, "c4", "hello there").unwrap();
+    assert_eq!(terminal(&store, "c4").await.status, WebTurnStatus::Done);
+    assert_eq!(provider.calls().len(), 1, "plain chat still goes to the model");
+}
+
 struct PromptCapture(Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
