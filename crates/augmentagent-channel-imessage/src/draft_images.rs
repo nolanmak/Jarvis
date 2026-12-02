@@ -9,6 +9,7 @@
 //! Best effort and strictly additive: with no bucket configured, a format the
 //! models cannot open, or a failed download, the prompt is what it was
 //! before. A missing image must never stop a draft.
+use crate::heic;
 use augmentagent_channel_core::images::{PromptImages, IMAGE_EXT_ALLOWLIST};
 use augmentagent_channel_journal::s3::AttachmentSource;
 use augmentagent_store::Email;
@@ -21,7 +22,7 @@ pub const MAX_IMAGES: usize = PromptImages::MAX;
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImageRef {
     pub uri: String,
-    /// Lower-case extension, one the models can open.
+    /// Lower-case source extension, including HEIC/HEIF for conversion.
     pub ext: String,
 }
 
@@ -47,8 +48,7 @@ fn parse(line: &str) -> Option<ImageRef> {
         return None;
     }
     let ext = uri.rsplit_once('.')?.1.to_ascii_lowercase();
-    IMAGE_EXT_ALLOWLIST
-        .contains(&ext.as_str())
+    (IMAGE_EXT_ALLOWLIST.contains(&ext.as_str()) || heic::is_heic(&ext))
         .then(|| ImageRef { uri: uri.to_string(), ext })
 }
 
@@ -73,14 +73,21 @@ pub async fn fetch(email: &Email) -> PromptImages {
         }
     };
     for image in refs {
-        let file = match PromptImages::new_file(&image.ext) {
+        let convert = heic::is_heic(&image.ext);
+        let output_ext = if convert { "jpg" } else { &image.ext };
+        let file = match PromptImages::new_file(output_ext) {
             Ok(file) => file,
             Err(error) => {
                 debug!("image attachment temp file failed: {error}");
                 continue;
             }
         };
-        match source.fetch(&image.uri, file.path()).await {
+        let fetched = if convert {
+            heic::fetch_jpeg(&source, &image.uri, file.path(), PromptImages::MAX_BYTES).await
+        } else {
+            source.fetch(&image.uri, file.path()).await.map_err(anyhow::Error::from)
+        };
+        match fetched {
             Ok(bytes) if bytes > 0 && bytes <= PromptImages::MAX_BYTES => images.push(file),
             Ok(bytes) => debug!("image attachment skipped: {bytes} bytes"),
             Err(error) => debug!("image attachment download failed: {error}"),
@@ -132,7 +139,7 @@ mod tests {
             "[attachment: image/png Screen Shot 1.PNG s3://bucket/conversations/a/attachments/2-screen-shot-1.png]",
             // Not uploaded: nothing to fetch.
             "[attachment: image/jpeg IMG_002.jpeg]",
-            // A format no model here can open.
+            // Converted when downloaded.
             "[attachment: image/heic IMG_003.HEIC s3://bucket/conversations/a/3-IMG_003.HEIC]",
             // Not an image.
             "[attachment: application/pdf plan.pdf s3://bucket/conversations/a/4-plan.pdf]",
@@ -148,6 +155,10 @@ mod tests {
                 ImageRef {
                     uri: "s3://bucket/conversations/a/attachments/2-screen-shot-1.png".into(),
                     ext: "png".into()
+                },
+                ImageRef {
+                    uri: "s3://bucket/conversations/a/3-IMG_003.HEIC".into(),
+                    ext: "heic".into()
                 },
             ]
         );

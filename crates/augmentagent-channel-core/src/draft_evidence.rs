@@ -212,6 +212,7 @@ pub async fn gather_within(
         model_decisions: 0,
         step_timings: Vec::new(),
     };
+    let touch = |e: augmentagent_wiki::TouchEvent| augmentagent_wiki::touch::record(store, e);
     let mut readable: BTreeSet<String> =
         seed.messages.iter().map(|m| m.message_id.clone()).collect();
     let mut cited = readable.clone();
@@ -386,7 +387,12 @@ pub async fn gather_within(
             }
             EvidenceDecision::SearchWiki { query, reason } => {
                 let result = match wiki_root {
-                    Some(root) => match augmentagent_wiki::search::search(root, &query) {
+                    Some(root) => match augmentagent_wiki::search::search_touching(
+                        root,
+                        &query,
+                        DRAFT_TOUCH_ACTOR,
+                        &touch,
+                    ) {
                         Ok(result) => {
                             json!({"paths":result.paths,"incomplete":result.incomplete,"interpreted_as":query})
                         }
@@ -401,7 +407,7 @@ pub async fn gather_within(
                 offset,
                 reason,
             } => {
-                let result = read_wiki(wiki_root, &path, offset);
+                let result = read_wiki(wiki_root, &path, offset, &touch);
                 if result.get("path").is_some() {
                     cited.insert(path);
                 }
@@ -450,7 +456,15 @@ pub(crate) fn read_message(store: &Store, id: &str, offset: usize) -> anyhow::Re
     })?)
 }
 
-pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> Value {
+/// Actor code for wiki touches made while gathering draft evidence (#3094).
+pub(crate) const DRAFT_TOUCH_ACTOR: &str = "draft";
+
+pub(crate) fn read_wiki(
+    root: Option<&Path>,
+    relative: &str,
+    offset: usize,
+    touch: augmentagent_wiki::TouchSink,
+) -> Value {
     let Some(root) = root else {
         return json!({"error":"Wiki unavailable"});
     };
@@ -476,7 +490,7 @@ pub(crate) fn read_wiki(root: Option<&Path>, relative: &str, offset: usize) -> V
         return json!({"error":"Wiki source unavailable"});
     };
     let _ = root;
-    match std::fs::read_to_string(source) {
+    match augmentagent_wiki::reader::read_page(&source, relative, DRAFT_TOUCH_ACTOR, touch) {
         Ok(raw) => {
             use sha2::{Digest, Sha256};
             let visible = raw.as_str();
