@@ -11,6 +11,7 @@
 //! call, but only after the same `queued → running` swap, so a cancelled
 //! command never runs.
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +25,8 @@ use augmentagent_store::web_chat::{
     WebTurnErrorCode, WebTurnStatus,
 };
 use augmentagent_store::{Store, SurfaceTurnStatus};
+
+use crate::web_attachments;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
@@ -81,16 +84,29 @@ pub struct WebTurnRunner {
     cwd: String,
     permits: Semaphore,
     cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Where the dashboard stages composer uploads; `None` refuses them.
+    uploads: Option<PathBuf>,
 }
 
 impl WebTurnRunner {
     pub fn new(store: Arc<Store>, handler: Arc<dyn QueryHandler>, cwd: String) -> Arc<Self> {
+        Self::with_uploads(store, handler, cwd, None)
+    }
+
+    /// A runner that accepts composer attachments staged in `uploads`.
+    pub fn with_uploads(
+        store: Arc<Store>,
+        handler: Arc<dyn QueryHandler>,
+        cwd: String,
+        uploads: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             handler,
             cwd,
             permits: Semaphore::new(WEB_TURN_PERMITS),
             cancels: Mutex::default(),
+            uploads,
         })
     }
 
@@ -102,14 +118,42 @@ impl WebTurnRunner {
         turn_id: &str,
         text: &str,
     ) -> WebChatResult<WebSubmitted> {
-        let submitted = self.store.web_submit_turn(thread_id, turn_id, text)?;
+        self.submit_with(thread_id, turn_id, text, &[])
+    }
+
+    /// [`Self::submit`] with staged composer uploads. The owner message
+    /// records the attached and skipped files; the files reach the model
+    /// only when the turn runs. A replay of a turn with attachments returns
+    /// the stored status, since its uploads were consumed by the first run.
+    pub fn submit_with(
+        self: &Arc<Self>,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+        attachment_ids: &[String],
+    ) -> WebChatResult<WebSubmitted> {
+        if !attachment_ids.is_empty() {
+            if let Ok(turn) = self.store.web_turn(turn_id) {
+                if turn.thread_id != thread_id {
+                    return Err(augmentagent_store::web_chat::WebChatError::TurnConflict);
+                }
+                return Ok(WebSubmitted { status: turn.status, fresh: false });
+            }
+        }
+        let attachments = web_attachments::load(self.uploads.as_deref(), attachment_ids)?;
+        let stored = web_attachments::owner_text(text, &attachments);
+        let submitted = self.store.web_submit_turn(thread_id, turn_id, &stored)?;
         if submitted.fresh {
             let token = CancellationToken::new();
             self.registry().insert(turn_id.to_string(), token.clone());
             let runner = Arc::clone(self);
             let (thread_id, turn_id, text) =
                 (thread_id.to_string(), turn_id.to_string(), text.to_string());
-            tokio::spawn(async move { runner.run(&thread_id, &turn_id, &text, token).await });
+            tokio::spawn(async move {
+                runner
+                    .run(&thread_id, &turn_id, &text, attachments, token)
+                    .await
+            });
         }
         Ok(submitted)
     }
@@ -132,17 +176,39 @@ impl WebTurnRunner {
         self.cancels.lock().expect("web cancel registry poisoned")
     }
 
-    async fn run(&self, thread_id: &str, turn_id: &str, text: &str, token: CancellationToken) {
+    async fn run(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        text: &str,
+        attachments: Vec<web_attachments::WebAttachment>,
+        token: CancellationToken,
+    ) {
         // #2874 — an owner command is answered without a model call, after
         // the same claim, so a cancelled turn runs no command.
-        if self.handler.is_web_owner_command(text) {
+        if attachments.is_empty() && self.handler.is_web_owner_command(text) {
             return self.run_command(thread_id, turn_id, text).await;
         }
+        // The turn's attachment files live until this function returns.
+        let prepared = match (&self.uploads, attachments.is_empty()) {
+            (Some(dir), false) => Some(
+                web_attachments::prepare(
+                    dir,
+                    Path::new("/tmp"),
+                    web_attachments::turn_seq(turn_id),
+                    text,
+                    &attachments,
+                )
+                .await,
+            ),
+            _ => None,
+        };
+        let current = prepared.as_ref().map_or(text, |p| p.prompt.as_str());
         let turn = web_turn_ref(thread_id, turn_id);
         let request = SurfaceTurnRequest {
             turn: &turn,
             history: "",
-            current: text,
+            current,
             cwd: &self.cwd,
         };
         let store = &self.store;
