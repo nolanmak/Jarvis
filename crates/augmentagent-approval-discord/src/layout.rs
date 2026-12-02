@@ -536,6 +536,19 @@ fn approval_embed_and_rows(
     draft: &str,
     redraft_count: i64,
 ) -> (CreateEmbed, Vec<CreateActionRow>) {
+    let public = crate::conversation_card::dashboard_public_base();
+    card_embed_and_rows(action_id, email, draft, redraft_count, public.as_deref())
+}
+
+/// [`approval_embed_and_rows`] with the dashboard origin passed in, so the
+/// conversation link is testable without touching the environment.
+fn card_embed_and_rows(
+    action_id: &str,
+    email: &Email,
+    draft: &str,
+    redraft_count: i64,
+    public_base: Option<&str>,
+) -> (CreateEmbed, Vec<CreateActionRow>) {
     // Strip the needs-input marker BEFORE anything else so the human never
     // sees the raw `<!--aa:needs-input …-->` fence and the draft preview is
     // the real reply text. No marker ⇒ `human == draft`, byte-identical card.
@@ -562,14 +575,25 @@ fn approval_embed_and_rows(
     // the owner started) has no inbound. Its address field is the recipient,
     // so label it To, and show the draft alone instead of an empty quoted
     // message above the separator.
-    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack");
+    let composed = email.kind == "compose" && matches!(email.platform.as_str(), "imessage" | "slack" | "whatsapp");
     let description = if composed {
         truncate_within(&human_draft, MAX_EMBED_DESCRIPTION)
     } else {
-        format_body(&email.body, &human_draft)
+        format_body(&discord_body(&email.body), &human_draft)
     };
     let mut embed = CreateEmbed::new()
-        .title(if composed && email.platform == "imessage" { "New message · iMessage".to_string() } else { truncate(&email.subject, 256) })
+        .title(match (composed, email.platform.as_str()) {
+            // #2283 — an SMS/RCS compose names its service after " · via " in
+            // the To field (`imessage_compose::COMPOSE_SERVICE_SEPARATOR`).
+            (true, "imessage") => match email.from.rsplit_once(" · via ") {
+                Some((_, service)) if !service.trim().is_empty() => {
+                    truncate(&format!("New message · {}", service.trim()), 256)
+                }
+                _ => "New message · iMessage".to_string(),
+            },
+            (true, "whatsapp") => "New message · WhatsApp".to_string(),
+            _ => truncate(&email.subject, 256),
+        })
         .description(description)
         .field(if composed { "To" } else { "From" }, truncate(&email.from, 256), true);
     // #1738/#1764 — a group reply goes to every member; say so.
@@ -620,7 +644,7 @@ fn approval_embed_and_rows(
         return (embed, vec![row]);
     }
 
-    let button_row = CreateActionRow::Buttons(vec![
+    let mut buttons = vec![
         CreateButton::new(CustomId::new(action_id, Verb::Approve).with_revision(draft).to_string())
             .label("Approve & Send")
             .style(ButtonStyle::Success),
@@ -630,9 +654,15 @@ fn approval_embed_and_rows(
         CreateButton::new(CustomId::new(action_id, Verb::Skip).to_string())
             .label("Skip")
             .style(ButtonStyle::Secondary),
-    ]);
+    ];
+    buttons.extend(conversation_buttons(action_id, email, public_base));
 
-    let mut rows = vec![button_row];
+    // Discord allows 5 buttons per row; the verbs plus the conversation
+    // controls fill at most one, and any overflow takes its own row.
+    let mut rows: Vec<CreateActionRow> = buttons
+        .chunks(MAX_BUTTONS_PER_ROW)
+        .map(|chunk| CreateActionRow::Buttons(chunk.to_vec()))
+        .collect();
     // Row 2: the "Provide missing info" button — ONLY when the draft carries
     // unresolved asks. Sits on its own row so the existing quick-refine
     // StringSelect (also row-2-or-later) and the unchanged row-1 buttons are
@@ -658,6 +688,31 @@ fn approval_embed_and_rows(
         rows.push(schedule_row(action_id));
     }
     (embed, rows)
+}
+
+/// Discord's per-row button limit.
+const MAX_BUTTONS_PER_ROW: usize = 5;
+
+/// #3108 — the conversation controls on a reply card: a link into the
+/// dashboard's conversation drawer when a public URL is configured, and the
+/// ephemeral "Show conversation" button. A composed message starts a new
+/// conversation, so it gets the link only.
+fn conversation_buttons(action_id: &str, email: &Email, public_base: Option<&str>) -> Vec<CreateButton> {
+    let mut buttons = Vec::new();
+    if let Some(base) = public_base {
+        buttons.push(
+            CreateButton::new_link(crate::conversation_card::conversation_url(base, action_id))
+                .label("View conversation"),
+        );
+    }
+    if email.kind != "compose" {
+        buttons.push(
+            CreateButton::new(CustomId::new(action_id, Verb::ShowConversation).to_string())
+                .label("Show conversation")
+                .style(ButtonStyle::Secondary),
+        );
+    }
+    buttons
 }
 
 /// #501 — can this card's action ride the scheduled-send pipeline? Only the
@@ -807,28 +862,30 @@ pub const SCHEDULE_CUSTOM_VALUE: &str = "custom";
 /// resolved to epoch-ms at CLICK time by `timeparse::resolve_token`, never at
 /// render time — cards sit for hours/days, and a render-time "in 1 hour"
 /// would be stale by the time it's picked.
-const SCHEDULE_OPTIONS: &[(&str, &str)] = &[
-    ("In 1 hour", "in1h"),
-    ("In 3 hours", "in3h"),
-    ("Tonight 7pm", "tonight-1900"),
-    ("Tomorrow 9am", "tomorrow-0900"),
-    ("Tomorrow 2pm", "tomorrow-1400"),
-    ("Next Monday 9am", "next-monday-0900"),
-    ("Custom…", SCHEDULE_CUSTOM_VALUE),
-];
+///
+/// #2286 — the presets are `timeparse::SCHEDULE_PRESETS`, shared with Slack,
+/// followed by Custom….
+fn schedule_options() -> impl Iterator<Item = (&'static str, &'static str)> {
+    crate::timeparse::SCHEDULE_PRESETS
+        .iter()
+        .copied()
+        .chain(std::iter::once(("Custom…", SCHEDULE_CUSTOM_VALUE)))
+}
 
 /// The "Schedule send…" `StringSelect` action row (#501). Attached to EVERY
 /// approval card (including at-cap re-renders — see `approval_message`).
 fn schedule_row(action_id: &str) -> CreateActionRow {
-    let options: Vec<CreateSelectMenuOption> = SCHEDULE_OPTIONS
-        .iter()
-        .map(|(label, value)| CreateSelectMenuOption::new(*label, *value))
+    let options: Vec<CreateSelectMenuOption> = schedule_options()
+        .map(|(label, value)| CreateSelectMenuOption::new(label, value))
         .collect();
+    // #2286 — say which clock "Next 9am" reads.
+    let zone = crate::timeparse::owner_zone();
+    let abbreviation = crate::timeparse::zone_abbreviation(&zone, chrono::Utc::now().timestamp_millis());
     let menu = CreateSelectMenu::new(
         CustomId::new(action_id, Verb::SchedulePick).to_string(),
         CreateSelectMenuKind::String { options },
     )
-    .placeholder("Schedule send…")
+    .placeholder(format!("Schedule send… (times in {abbreviation})"))
     .min_values(1)
     .max_values(1);
     CreateActionRow::SelectMenu(menu)
@@ -937,7 +994,7 @@ pub fn parse_reminder_action_id(action_id: &str) -> Option<(&str, i64)> {
 pub fn schedule_modal(action_id: &str) -> CreateModal {
     let input = CreateInputText::new(InputTextStyle::Short, "When?", "when")
         .required(true)
-        .placeholder("tomorrow 9am / fri 14:30 / in 3h / 2026-09-01 09:00")
+        .placeholder("9am / 9am et / tomorrow 2pm pt / fri 14:30 / in 8h / 2026-12-01 09:00")
         .max_length(100);
     CreateModal::new(
         CustomId::new(action_id, Verb::ScheduleModal).to_string(),
@@ -958,6 +1015,235 @@ pub fn revise_modal(action_id: &str, previous_feedback: Option<&str>) -> CreateM
         "Revise draft",
     )
     .components(vec![CreateActionRow::InputText(input)])
+}
+
+/// Discord-only projection of a stored inbound body (#2426).
+///
+/// Mail is persisted as the sender transmitted it: a MIME `multipart/*`
+/// container, a whole HTML document, or plain text. Discord renders none of
+/// the first two — the card shows `<head>`/`<style>` noise or raw markup
+/// where the message should be — so every Discord renderer that quotes an
+/// inbound body passes it through here first. The projection is applied ONLY
+/// at this rendering boundary: `Email.body` and every non-Discord consumer
+/// keep the stored bytes, and plain text passes through unchanged so existing
+/// cards render byte-identically.
+///
+/// The argument is the inbound body alone. A renderer that puts its own notice
+/// above the quoted body — the reminder header in [`crate::nudge`] — projects
+/// the body first and prefixes afterwards, so nothing here has to tell a
+/// renderer's prose apart from a sender's MIME headers.
+pub(crate) fn discord_body(email_body: &str) -> String {
+    if let Some(part) = mime_display_part(email_body) {
+        return part;
+    }
+    if looks_like_html(email_body) {
+        return html_display_text(email_body);
+    }
+    email_body.to_string()
+}
+
+/// The displayable part of a MIME `multipart/*` container: the sender's
+/// plain-text alternative when there is one, else its HTML part as text.
+/// `None` for anything that is not a container, which is the passthrough.
+fn mime_display_part(body: &str) -> Option<String> {
+    let (headers, _) = split_mime_headers(body)?;
+    let lowered = headers.to_ascii_lowercase();
+    if !lowered.contains("multipart/") {
+        return None;
+    }
+    let delimiter = format!("--{}", mime_boundary(headers, &lowered)?);
+    let mut html = None;
+    for part in body.split(&delimiter).skip(1) {
+        let Some((part_headers, part_body)) = split_mime_headers(part) else {
+            continue;
+        };
+        let part_type = part_headers.to_ascii_lowercase();
+        if part_type.contains("multipart/") {
+            if let Some(nested) = mime_display_part(part) {
+                return Some(nested);
+            }
+        } else if part_type.contains("text/plain") {
+            return Some(part_body.trim_end_matches(['\r', '\n']).to_string());
+        } else if html.is_none() && part_type.contains("text/html") {
+            html = Some(html_display_text(part_body));
+        }
+    }
+    html
+}
+
+/// Split a MIME entity into its header block and its body at the first blank
+/// line. `None` when there is no blank line, i.e. nothing to split.
+fn split_mime_headers(part: &str) -> Option<(&str, &str)> {
+    let part = part.trim_start_matches(['\r', '\n']);
+    part.find("\r\n\r\n")
+        .map(|at| (&part[..at], &part[at + 4..]))
+        .or_else(|| part.find("\n\n").map(|at| (&part[..at], &part[at + 2..])))
+}
+
+/// The `boundary=` parameter, read out of `headers` (case preserved — the
+/// delimiter is matched literally) using `lowered` only to locate it.
+fn mime_boundary(headers: &str, lowered: &str) -> Option<String> {
+    let at = lowered.find("boundary=")? + "boundary=".len();
+    let value = headers[at..].trim_start();
+    let boundary = match value.strip_prefix(['"', '\'']) {
+        Some(quoted) => quoted.split(['"', '\'']).next()?,
+        None => value.split([';', '\r', '\n']).next()?.trim(),
+    };
+    (!boundary.is_empty()).then(|| boundary.to_string())
+}
+
+/// Does this body look like an HTML document rather than plain text?
+fn looks_like_html(body: &str) -> bool {
+    let head = body.chars().take(4000).collect::<String>().to_ascii_lowercase();
+    ["<html", "<body", "<div", "<table", "<p>", "<p ", "<br", "<span", "</a>"]
+        .iter()
+        .any(|tag| head.contains(tag))
+}
+
+/// Block-level tags whose boundary is a line break in the rendered text.
+const HTML_BLOCK_TAGS: [&str; 11] = [
+    "br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4", "table", "blockquote",
+];
+
+/// Visible text of an HTML document: tags removed, `<head>`/`<title>`/
+/// `<script>`/`<style>` contents dropped, block tags as line breaks, entities
+/// decoded. A hyperlink whose destination differs from its label keeps that
+/// destination in parentheses, so the owner can still see where a link in the
+/// mail actually goes. Tag names and attribute values never reach the output.
+fn html_display_text(html: &str) -> String {
+    let lowered = html.to_ascii_lowercase();
+    let mut out = String::with_capacity(html.len() / 3);
+    let mut link: Option<(usize, String)> = None;
+    let mut i = 0;
+    while i < html.len() {
+        if !html[i..].starts_with('<') {
+            let next = html[i..].find('<').map_or(html.len(), |at| i + at);
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        let Some(rel) = html[i..].find('>') else { break };
+        let tag = &html[i + 1..i + rel];
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .flat_map(char::to_lowercase)
+            .collect();
+        i += rel + 1;
+        if !closing && matches!(name.as_str(), "head" | "title" | "script" | "style") {
+            // Skip the whole element: its text is never shown to a reader.
+            let Some(end) = lowered[i..].find(&format!("</{name}")) else {
+                break;
+            };
+            i += end;
+            if let Some(gt) = html[i..].find('>') {
+                i += gt + 1;
+            }
+            continue;
+        }
+        match (name.as_str(), closing) {
+            ("a", false) => link = tag_href(tag).map(|href| (out.len(), href)),
+            ("a", true) => {
+                if let Some((label_at, href)) = link.take() {
+                    push_link_destination(&mut out, label_at, &href);
+                }
+            }
+            _ => {}
+        }
+        out.push(if HTML_BLOCK_TAGS.contains(&name.as_str()) { '\n' } else { ' ' });
+    }
+    collapse_lines(&decode_entities(&out))
+}
+
+/// `href` of an `<a …>` tag, with its case preserved. Only a whole attribute
+/// name matches, so `data-href=` is not mistaken for the destination.
+fn tag_href(tag: &str) -> Option<String> {
+    let lowered = tag.to_ascii_lowercase();
+    for (at, _) in lowered.match_indices("href") {
+        if at > 0 && !lowered.as_bytes()[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(value) = tag[at + 4..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let href = match value.strip_prefix(['"', '\'']) {
+            Some(quoted) => quoted.split(['"', '\'']).next().unwrap_or_default(),
+            None => value.split_whitespace().next().unwrap_or_default(),
+        };
+        return Some(href.to_string());
+    }
+    None
+}
+
+/// Append ` (destination)` after a link's label when the two differ — the
+/// label alone ("click here") tells the owner nothing about where it goes.
+fn push_link_destination(out: &mut String, label_at: usize, href: &str) {
+    let label = out[label_at..].trim();
+    let destination = href.trim();
+    if destination.is_empty() || destination.starts_with('#') || label.contains(destination) {
+        return;
+    }
+    out.push_str(&format!(" ({destination})"));
+}
+
+/// Decode the HTML entities that appear in mail bodies; anything unrecognised
+/// is left as the literal `&…` the sender wrote.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let Some(semi) = rest.as_bytes().iter().take(12).position(|b| *b == b';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let entity = &rest[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" => Some('\''),
+            "nbsp" | "#160" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Collapse runs of whitespace within each line and drop the empty lines the
+/// tag stripping leaves behind, so an HTML preview spends its embed budget on
+/// text rather than on the sender's layout.
+fn collapse_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            out.push_str(&collapsed);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn format_body(email_body: &str, draft: &str) -> String {
@@ -1639,10 +1925,13 @@ mod tests {
     #[test]
     fn schedule_row_carries_all_symbolic_tokens() {
         let v = json(&approval_message("act-s3", &email(), "d", 0));
-        for (_, value) in SCHEDULE_OPTIONS {
+        let mut count = 0;
+        for (_, value) in schedule_options() {
             assert!(v.contains(value), "missing schedule option value {value}");
+            count += 1;
         }
-        assert!(v.contains("Schedule send…"));
+        assert!(count <= 25, "Discord selects hold at most 25 options");
+        assert!(v.contains("Schedule send… (times in "));
     }
 
     #[test]
@@ -1693,7 +1982,7 @@ mod tests {
         let v = serde_json::to_string(&modal).expect("modal serializes");
         assert!(v.contains("aa:act-s5:schedule_modal"));
         assert!(v.contains("\"when\""));
-        assert!(v.contains("tomorrow 9am"));
+        assert!(v.contains("tomorrow 2pm pt"), "the placeholder shows a zone example");
     }
 
     /// #1203 — the recovery button carries the round-trippable Recompose
@@ -2098,5 +2387,209 @@ mod tests {
             serde_json::from_str(&json(&approval_message("act-r1", &email(), "ok", 0))).unwrap();
         assert_eq!(reply["embeds"][0]["fields"][0]["name"], "From");
         assert!(reply["embeds"][0]["description"].as_str().unwrap().contains("— DRAFT —"));
+    }
+
+    /// #2283 — an SMS/RCS compose shows its service in the title and To.
+    #[test]
+    fn composed_sms_card_names_the_service_before_approval() {
+        let mut e = email();
+        e.kind = "compose".into();
+        e.platform = "imessage".into();
+        e.from = "Sam Lee <+15555550141> · via SMS (Android)".into(); // pii-ok synthetic
+        let v: serde_json::Value =
+            serde_json::from_str(&json(&approval_message("act-c2", &e, "on my way", 0))).unwrap();
+        let embed = &v["embeds"][0];
+        assert_eq!(embed["title"], "New message · SMS (Android)");
+        assert_eq!(embed["fields"][0]["name"], "To");
+        assert!(embed["fields"][0]["value"].as_str().unwrap().ends_with("SMS (Android)"));
+    }
+
+    // ---------------------------------------------------------------------
+    // #2426: every Discord renderer that quotes an inbound body renders the
+    // Discord-only projection, so HTML mail and MIME containers read as text.
+    // ---------------------------------------------------------------------
+
+    /// An HTML-only newsletter-shaped body: suppressed document sections, an
+    /// entity, and a link whose destination differs from its label.
+    const HTML_INBOUND: &str = concat!(
+        "<!doctype html><html><head><title>Title noise</title>",
+        "<style>.brand { color: #fff }</style>",
+        "<script>track('open')</script></head><body><p>Terms &amp; pricing ",
+        r#"are <a href="https://billing.example.test/q4-plan">on the plan page</a>.</p>"#,
+        "</body></html>",
+    );
+
+    /// A `multipart/alternative` body carrying both alternatives.
+    const MULTIPART_INBOUND: &str = concat!(
+        "Content-Type: multipart/alternative; boundary=\"ab-1\"\r\n\r\n",
+        "--ab-1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        "The plain alternative the sender wrote.\r\n",
+        "--ab-1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<p>The derived HTML alternative.</p>\r\n--ab-1--\r\n",
+    );
+
+    /// The edited card's embed description as Discord would receive it.
+    fn edit_description(m: &EditMessage) -> String {
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(m).expect("EditMessage serializes"))
+                .expect("edit json parses");
+        v["embeds"][0]["description"]
+            .as_str()
+            .expect("embed has a description")
+            .to_string()
+    }
+
+    #[test]
+    fn html_only_inbound_reads_as_text_on_the_posted_and_edited_card() {
+        let mut e = email();
+        e.body = HTML_INBOUND.into();
+        let posted = description(&approval_message("act-h1", &e, "Confirmed, thanks.", 0));
+        let edited = edit_description(&approval_edit_message("act-h1", &e, "Confirmed, thanks.", 0));
+        for d in [&posted, &edited] {
+            assert!(d.contains("Terms & pricing"), "entities stay decoded: {d}");
+            assert!(!d.contains('<') && !d.contains('>'), "no markup reaches Discord: {d}");
+            assert!(!d.contains("Title noise"), "<head> content is dropped: {d}");
+            assert!(!d.contains("color:"), "<style> content is dropped: {d}");
+            assert!(!d.contains("track("), "<script> content is dropped: {d}");
+            assert!(
+                d.contains("on the plan page") && d.contains("https://billing.example.test/q4-plan"),
+                "a differing link destination stays readable: {d}"
+            );
+            assert!(d.contains(SEPARATOR), "the draft separator is unchanged: {d}");
+            assert!(d.contains("Confirmed, thanks."));
+            assert!(d.len() <= MAX_EMBED_DESCRIPTION);
+        }
+        assert_eq!(posted, edited, "a redrawn card still matches a fresh one");
+        assert_eq!(e.body, HTML_INBOUND, "the stored body is never rewritten");
+    }
+
+    #[test]
+    fn multipart_inbound_shows_the_plain_text_alternative() {
+        let mut e = email();
+        e.body = MULTIPART_INBOUND.into();
+        let posted = description(&approval_message("act-h2", &e, "Noted.", 0));
+        let edited = edit_description(&approval_edit_message("act-h2", &e, "Noted.", 0));
+        for d in [&posted, &edited] {
+            assert!(
+                d.contains("The plain alternative the sender wrote."),
+                "the sender's plain part is what Discord shows: {d}"
+            );
+            assert!(
+                !d.contains("derived HTML alternative"),
+                "the HTML alternative is not used when plain text exists: {d}"
+            );
+            assert!(!d.contains("Content-Type"), "MIME headers never render: {d}");
+            assert!(!d.contains("ab-1"), "MIME boundaries never render: {d}");
+        }
+        assert_eq!(e.body, MULTIPART_INBOUND, "the stored body is never rewritten");
+    }
+
+    #[test]
+    fn plain_text_inbound_and_truncation_are_untouched_by_the_projection() {
+        // The projection is a no-op for plain text, so the pre-#2426 card is
+        // byte-identical — including the long-chain truncation budget.
+        let mut e = email();
+        assert_eq!(
+            description(&approval_message("act-h3", &e, "ok", 0)),
+            format!("the inbound message{SEPARATOR}ok")
+        );
+        e.body = long_inbound();
+        let draft = long_draft();
+        assert_eq!(
+            description(&approval_message("act-h4", &e, &draft, 0)),
+            format_body(&long_inbound(), &draft)
+        );
+        // An HTML body long enough to overflow still fits the embed.
+        e.body = format!("<p>{}</p>", "overlong html paragraph ".repeat(500));
+        let d = description(&approval_message("act-h5", &e, &draft, 0));
+        assert!(d.len() <= MAX_EMBED_DESCRIPTION, "{} bytes", d.len());
+    }
+
+    /// A MIME container is projected whether the sender transmitted it with
+    /// CRLF or LF line endings.
+    #[test]
+    fn multipart_inbound_is_projected_for_either_line_ending() {
+        let mut e = email();
+        e.body = MULTIPART_INBOUND.replace("\r\n", "\n");
+        let d = description(&approval_message("act-h6", &e, "Noted.", 0));
+        assert!(d.contains("The plain alternative the sender wrote."), "{d}");
+        assert!(!d.contains("Content-Type"), "MIME headers never render: {d}");
+        assert!(!d.contains("ab-1"), "MIME boundaries never render: {d}");
+    }
+
+    // ---------------------------------------------------------------------
+    // #3108: conversation controls on reply cards.
+    // ---------------------------------------------------------------------
+
+    fn card_rows(e: &Email, draft: &str, base: Option<&str>) -> Vec<serde_json::Value> {
+        let (_, rows) = card_embed_and_rows("act-c", e, draft, 0, base);
+        rows.iter().map(|r| serde_json::to_value(r).expect("row serializes")).collect()
+    }
+
+    fn buttons(row: &serde_json::Value) -> Vec<serde_json::Value> {
+        row["components"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn reply_card_links_the_conversation_when_a_public_url_is_set() {
+        let rows = card_rows(&email(), "Sounds good.", Some("https://jarvis.example"));
+        let first = buttons(&rows[0]);
+        let link = first.iter().find(|b| b["label"] == "View conversation").expect("link button");
+        assert_eq!(link["style"], 5, "link style");
+        assert_eq!(link["url"], "https://jarvis.example/web?pane=approvals&action=act-c&view=conversation");
+        assert!(first.iter().any(|b| b["custom_id"] == "aa:act-c:show_conv"));
+        assert_eq!(first.len(), 5);
+    }
+
+    #[test]
+    fn no_public_url_means_no_link_button() {
+        let rows = card_rows(&email(), "Sounds good.", None);
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(!all.contains("View conversation"));
+        assert!(!all.contains("\"url\""));
+        assert!(all.contains("aa:act-c:show_conv"), "the ephemeral button needs no URL");
+    }
+
+    #[test]
+    fn conversation_controls_respect_discord_row_limits_on_the_fullest_card() {
+        // Needs-input + quick refine + schedule: the most rows a card has.
+        let marked = append_needs_input_marker("Hi,\n\nN", &[("share_doc".into(), "the deck".into())]);
+        let rows = card_rows(&email(), &marked, Some("https://jarvis.example"));
+        assert!(rows.len() <= 5, "{} rows", rows.len());
+        for row in &rows {
+            assert!(buttons(row).len() <= MAX_BUTTONS_PER_ROW);
+        }
+        let all = serde_json::to_string(&rows).unwrap();
+        assert!(all.contains("View conversation") && all.contains("aa:act-c:show_conv"));
+    }
+
+    #[test]
+    fn every_reply_platform_gets_the_controls() {
+        for platform in ["gmail", "imessage", "slack", "whatsapp", "instagram", "linkedin", "discord", "telegram"] {
+            let mut e = email();
+            e.platform = platform.into();
+            let all = serde_json::to_string(&card_rows(&e, "ok", Some("https://j.example"))).unwrap();
+            assert!(all.contains("View conversation"), "{platform}");
+            assert!(all.contains("aa:act-c:show_conv"), "{platform}");
+        }
+    }
+
+    #[test]
+    fn compose_card_gets_the_link_but_no_thread_button() {
+        let mut e = email();
+        e.kind = "compose".into();
+        e.platform = "imessage".into();
+        let all = serde_json::to_string(&card_rows(&e, "hey", Some("https://j.example"))).unwrap();
+        assert!(all.contains("View conversation"));
+        assert!(!all.contains("show_conv"));
+    }
+
+    #[test]
+    fn non_reply_cards_keep_their_two_buttons() {
+        let mut e = email();
+        e.kind = "rsvp".into();
+        let rows = card_rows(&e, "{}", Some("https://j.example"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(buttons(&rows[0]).len(), 2);
     }
 }

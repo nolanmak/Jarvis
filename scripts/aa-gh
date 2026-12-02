@@ -42,7 +42,7 @@ esac
 # ambient owner credential mutate a separately configured document source.
 allowed_repo() {
   case "${1,,}" in
-    nolanmak/jarvis|nolanmak/myagentassistant) return 0 ;;
+    nolanmak/jarvis|nolanmak/myagentassistant|ship-systems/jarvis) return 0 ;;
     *) return 1 ;;
   esac
 }

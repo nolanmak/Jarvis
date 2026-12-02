@@ -2,6 +2,7 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use crate::autopr_host_role::HostRole;
 const HELPER: &str = include_str!("../../../scripts/autoship-deployment-readiness.py");
 fn receipts() -> Result<PathBuf> {
     Ok(crate::build_storage::state_dir()?.join("autoship-effective-config"))
@@ -104,6 +105,29 @@ pub struct Report {
     pub expected_executable_sha256: Option<String>,
     #[serde(default)]
     pub selected_policy_sha256: Option<String>,
+    /// #3038 — the role this report was taken for; older helpers omit it.
+    #[serde(default = "combined_role")]
+    pub host_role: String,
+}
+fn combined_role() -> String {
+    HostRole::Combined.as_str().into()
+}
+
+/// A worker-only host runs its pinned build, so it never names the
+/// repository's `target/release` binary, which may not exist there.
+fn helper_args(repo: &Path, config: &Path, receipts: &Path, role: HostRole) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if role != HostRole::WorkerOnly {
+        args.push("--binary".into());
+        args.push(repo.join("target/release/augmentagent").into());
+    }
+    args.push("--selection".into());
+    args.push(config.join("augmentagent/autoship-native.env").into());
+    args.push("--receipts".into());
+    args.push(receipts.into());
+    args.push("--host-role".into());
+    args.push(role.as_str().into());
+    args
 }
 impl Report {
     pub(crate) fn unavailable(status: &str) -> Self {
@@ -116,14 +140,15 @@ impl Report {
             services: serde_json::json!({}),
             expected_executable_sha256: None,
             selected_policy_sha256: None,
+            host_role: combined_role(),
         }
     }
     pub fn preflight(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.matches && self.status == "configuration-matched",
-            "workflow-deployment:{}",
-            self.status
-        );
+        anyhow::ensure!(self.matches && self.status == "configuration-matched", "workflow-deployment:{}",self.status);
+        anyhow::ensure!(self.services["publish"]["status"]=="publish-ready"
+            && self.services["publish"]["permits_attempt"]==true
+            && self.services["publish"]["live_verified"]==false,
+            "workflow-deployment:publish-smoke-unverified");
         Ok(())
     }
 }
@@ -131,6 +156,11 @@ pub async fn inspect(repo: &Path) -> Report {
     if !cfg!(target_os = "linux") {
         return Report::unavailable("platform-unverified");
     }
+    // #3037 — a daemon-only host reports its worker as remote; an invalid
+    // role file fails closed before anything is inspected.
+    let Ok(role) = crate::autopr_host_role::current() else {
+        return Report::unavailable(crate::autopr_host_role::INVALID);
+    };
     let Ok(receipts) = receipts() else {
         return Report::unavailable("state-directory-unavailable");
     };
@@ -143,12 +173,7 @@ pub async fn inspect(repo: &Path) -> Report {
     command
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .arg("--binary")
-        .arg(repo.join("target/release/augmentagent"))
-        .arg("--selection")
-        .arg(config.join("augmentagent/autoship-native.env"))
-        .arg("--receipts")
-        .arg(receipts);
+        .args(helper_args(repo, &config, &receipts, role));
     for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -161,19 +186,44 @@ pub async fn inspect(repo: &Path) -> Report {
             _ => return Report::unavailable("deployment-inspection-unavailable"),
         };
     match serde_json::from_slice::<Report>(&output.stdout) {
-        Ok(report)
+        Ok(mut report)
             if !report.live_verified
-                && (!report.matches || report.status == "configuration-matched") =>
+                && (!report.matches || report.status == "configuration-matched")
+                && (role != HostRole::WorkerOnly || report.host_role == role.as_str()) =>
         {
+            if report.matches {
+                report.services["publish"]=crate::self_improve::deployment_publish_smoke(repo).await;
+                if report.services["publish"]["permits_attempt"]!=true {
+                    report.matches=false;report.status="publish-smoke-unverified".into();
+                }
+            }
             report
         }
         _ => Report::unavailable("deployment-report-invalid"),
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspect_passes_host_role_and_omits_missing_binary_for_worker_only() {
+        let args=|role|helper_args(Path::new("/repo"),Path::new("/config"),Path::new("/receipts"),role)
+            .into_iter().map(|arg|arg.into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!(args(HostRole::Combined),["--binary","/repo/target/release/augmentagent","--selection",
+            "/config/augmentagent/autoship-native.env","--receipts","/receipts","--host-role","combined"]);
+        assert_eq!(args(HostRole::DaemonOnly),["--binary","/repo/target/release/augmentagent","--selection",
+            "/config/augmentagent/autoship-native.env","--receipts","/receipts","--host-role","daemon-only"]);
+        // A worker-only host runs its pinned build; no repository binary is read.
+        assert_eq!(args(HostRole::WorkerOnly),["--selection","/config/augmentagent/autoship-native.env",
+            "--receipts","/receipts","--host-role","worker-only"]);
+        // Reports from a helper without the field remain combined.
+        let report:Report=serde_json::from_value(serde_json::json!({"status":"service-configuration-unverified","matches":false,
+            "live_verified":false,"worker_running":true,"expected_active":true,"services":{}})).unwrap();
+        assert_eq!(report.host_role,"combined");
+        assert_eq!(Report::unavailable("x").host_role,"combined");
+    }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn worker_store_helper_is_bounded_and_stops_on_timeout() {
         let root = tempfile::tempdir().unwrap();
@@ -191,6 +241,7 @@ mod tests {
             }
         }).await.expect("timed-out helper must be killed and reaped");
     }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn worker_store_helper_preserves_success_and_refuses_bad_output() {
         for (script, accepted) in [
@@ -209,6 +260,7 @@ mod tests {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn worker_store_resolution_uses_worker_override_cwd_and_state_configuration() {
         let config=|workflow_db:Option<&str>,state_home:Option<&str>|WorkerStoreConfiguration {
@@ -229,6 +281,7 @@ mod tests {
         assert!(resolve_worker_store(native).is_err());
         assert!(resolve_worker_store(config(Some(""),None)).is_err());
     }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn startup_receipt_captures_loaded_configuration_without_credentials() {
         const CHILD: &str = "AUTOSHIP_EFFECTIVE_CONFIG_FIXTURE";
@@ -274,3 +327,7 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }
+
+#[cfg(test)]
+#[path="autoship_publish_readiness_tests.rs"]
+mod publish_readiness_tests;

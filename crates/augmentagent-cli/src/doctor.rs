@@ -220,7 +220,16 @@ pub async fn run(
     findings.push(check_env_file_present());
     // 11. socialapi — key present? accounts active? (#245)
     findings.push(check_socialapi(&store));
+    findings.push(web_providers_finding(
+        &crate::web::availability(&augmentagent_channel_core::secret_loader::load_provider_key).0,
+        |flag| std::env::var(flag).ok().as_deref() == Some("1"),
+    ));
+    findings.push(yolo_profile_finding(augmentagent_channel_core::yolo::readiness()));
+    findings.push(tabagent_finding(
+        crate::tabagent_tool::readiness(&|name| std::env::var(name).ok()).await,
+    ));
     findings.push(check_message_index(&store));
+    findings.push(check_linkedin_session(&store));
     findings.push(check_embeddings_provider());
     // 12. calendar — configured (Composio + gmail entities) but unscheduled? (#376)
     findings.push(check_calendar_scheduled(&store));
@@ -833,6 +842,68 @@ fn check_env_file_present() -> Finding {
 ///   * warn  — key set but no active accounts (connect one), or
 ///   * warn  — no key at all (optional integration, so never error).
 /// The suggested_cmd points operators at the connect flow.
+/// #2209 — which web providers are usable for search and for fetch, from
+/// configured credentials only (never a live call). A model that cannot run
+/// native web tools is blind without at least one search provider, so that
+/// case is a warning when such a profile is enabled.
+fn web_providers_finding(
+    availability: &crate::web::Availability,
+    enabled: impl Fn(&str) -> bool,
+) -> Finding {
+    use crate::web::{Kind, ProviderId, Support};
+    let ids = |kind| {
+        let available = availability.available(kind);
+        if available.is_empty() {
+            "none".to_string()
+        } else {
+            available.iter().map(|id| id.id()).collect::<Vec<_>>().join(", ")
+        }
+    };
+    let mut missing = Vec::new();
+    for id in ProviderId::ALL {
+        for kind in [Kind::Search, Kind::Fetch] {
+            if let Support::Missing(names) = availability.support(id, kind) {
+                missing.push(format!("{} {} needs {}", id.id(), kind.name(), names.join(", ")));
+            }
+        }
+    }
+    let mut message = format!("search: {}; fetch: {}", ids(Kind::Search), ids(Kind::Fetch));
+    if !missing.is_empty() {
+        message.push_str(&format!(". Not configured: {}", missing.join("; ")));
+    }
+    let needs_web = [
+        "AUGMENTAGENT_MODEL_QWEN_ENABLED",
+        "AUGMENTAGENT_MODEL_GLM_ENABLED",
+        augmentagent_channel_core::yolo::ENABLED_ENV,
+    ]
+        .into_iter()
+        .any(enabled);
+    if needs_web && availability.available(Kind::Search).is_empty() {
+        Finding::warn(
+            "web_providers",
+            format!("a model without native web tools is enabled but no web search provider is configured. {message}"),
+            Some("see docs/WEB-PROVIDERS.md"),
+        )
+    } else {
+        Finding::ok("web_providers", message)
+    }
+}
+
+/// #2213 — the yolo profile is off unless the operator enables it; when it
+/// is enabled, name the one thing that keeps it from running. No live call.
+fn yolo_profile_finding(readiness: Result<(), augmentagent_channel_core::yolo::NotReady>) -> Finding {
+    use augmentagent_channel_core::yolo::NotReady;
+    match readiness {
+        Ok(()) => Finding::ok("yolo_profile", "ready".to_string()),
+        Err(NotReady::Disabled) => Finding::ok("yolo_profile", "disabled".to_string()),
+        Err(cause) => Finding::warn(
+            "yolo_profile",
+            format!("enabled but not ready: {}", cause.sentence()),
+            None::<&str>,
+        ),
+    }
+}
+
 fn check_socialapi(store: &Store) -> Finding {
     let key_present = socialapi_key_present();
     let accounts = store
@@ -901,6 +972,19 @@ fn socialapi_key_present() -> bool {
     matches!(val, Ok(v) if !v.trim().is_empty())
 }
 
+/// TabAgent browser tools: token file and `/v1/health`. Optional, so never
+/// an error; an unreachable bridge is a warning (Chrome or TabAgent is down).
+fn tabagent_finding(readiness: crate::tabagent_tool::Readiness) -> Finding {
+    use crate::tabagent_tool::Readiness;
+    let hint = Some("see docs/TABAGENT.md");
+    match readiness {
+        Readiness::NotConfigured => Finding::ok("tabagent", "not configured (optional; no TabAgent token file)"),
+        Readiness::Unusable(why) => Finding::warn("tabagent", format!("TabAgent tools disabled: {why}"), hint),
+        Readiness::Offline(why) => Finding::warn("tabagent", format!("browser offline: {why}"), Some("tabagent serve (on the Legion)")),
+        Readiness::Ready(what) => Finding::ok("tabagent", what),
+    }
+}
+
 /// #1102 — structured message index coverage. Warn-only: search still
 /// works from `emails` when the index lags.
 fn check_message_index(store: &Store) -> Finding {
@@ -920,6 +1004,33 @@ fn check_message_index(store: &Store) -> Finding {
             "message_index",
             format!("message index check failed: {e:#}"),
             Some("augmentagent messages reindex"),
+        ),
+    }
+}
+
+/// #2255 — a LinkedIn session that needs a new login. An error, not a warn:
+/// nothing on the channel is read until the owner logs in again.
+fn check_linkedin_session(store: &Store) -> Finding {
+    use augmentagent_channel_linkedin::session_guard;
+    match session_guard::dead_sessions(store) {
+        Ok(dead) if dead.is_empty() => Finding::ok("linkedin_session", "no rejected LinkedIn session"),
+        Ok(dead) => Finding::error(
+            "linkedin_session",
+            dead.iter()
+                .map(|d| {
+                    let since = chrono::DateTime::from_timestamp_millis(d.since_ms)
+                        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                        .unwrap_or_else(|| d.since_ms.to_string());
+                    format!("LinkedIn is not being read for {} since {since}: {}", d.account, d.error)
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Some(session_guard::LOGIN_COMMAND),
+        ),
+        Err(e) => Finding::warn(
+            "linkedin_session",
+            format!("LinkedIn session check failed: {e:#}"),
+            None,
         ),
     }
 }
@@ -1320,19 +1431,72 @@ enum VmConfigProbe {
 const KVM_DEVICE: &str = "/dev/kvm";
 
 fn check_build_vm() -> Finding {
-    use augmentagent_channel_core::codex_tools::{build_runner, BuildRunner};
-    let runner = build_runner();
-    let config = match &runner {
+    use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+    check_build_vm_with(
+        &augmentagent_channel_core::codex_tools::build_runner(),
+        sandbox_for_config,
+        || probe_kvm(std::path::Path::new(KVM_DEVICE)),
+        &user,
+    )
+}
+
+/// D8: a v2 (gVisor) runtime config reports the preflight `sandbox:<status>`
+/// from the shared probe and cache, and `/dev/kvm` is never examined. A v1
+/// (QEMU) config keeps today's KVM finding until Stage 9b removes it.
+fn check_build_vm_with(
+    runner: &augmentagent_channel_core::codex_tools::BuildRunner,
+    sandbox: impl FnOnce(&std::path::Path) -> Option<String>,
+    kvm: impl FnOnce() -> KvmProbe,
+    user: &str,
+) -> Finding {
+    use augmentagent_channel_core::codex_tools::BuildRunner;
+    if let BuildRunner::Vm(path) = runner {
+        if let Some(status) = sandbox(path) {
+            return sandbox_finding(&status);
+        }
+        // The shared probe reads only an owner-private file. A config that
+        // still declares a non-v1 version is a gVisor config, so it must not
+        // fall back to the QEMU/KVM finding ("qemu or kernel missing").
+        if declares_non_v1(path) {
+            return Finding::error("build_vm",
+                "sandbox:config-invalid — runtime.json must be owner-private (0600); Codex builds are denied",
+                Some("chmod 600 <runtime.json>  # owned by this user, then rerun augmentagent doctor"));
+        }
+    }
+    let config = match runner {
         BuildRunner::Vm(path) => probe_vm_config(path),
         _ => VmConfigProbe::Missing,
     };
-    let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
-    build_vm_finding(
-        &runner,
-        &config,
-        &probe_kvm(std::path::Path::new(KVM_DEVICE)),
-        &user,
-    )
+    build_vm_finding(runner, &config, &kvm(), user)
+}
+
+/// True when the file parses as a JSON object whose `version` is present and
+/// not `1` (D9's migration switch). Missing, unreadable, unparsable or v1
+/// configs return false and keep today's finding.
+fn declares_non_v1(path: &std::path::Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|value| value.get("version").cloned())
+        .is_some_and(|version| version != 1)
+}
+
+fn sandbox_finding(status: &str) -> Finding {
+    const NAME: &str = "build_vm";
+    let message = format!("sandbox:{status}");
+    let (detail, fix) = match status {
+        "ready" => return Finding::ok(NAME, format!("{message} — gVisor runtime pinned, launcher permitted, smoke test passed")),
+        "unsupported-os" => ("the gVisor sandbox needs Linux; Codex builds are denied on this host", "see docs/BUILD-VM.md"),
+        "config-invalid" => ("runtime.json v2 failed its schema or pin checks (gvisor_dir, gvisor_manifest, launcher_sha256)",
+            "augmentagent autopr readiness --json  # runtime.build_status names the failing check"),
+        "launcher-unavailable" => ("the root runsc launcher is missing, not root-owned, or not permitted by sudo",
+            "sudo -n -l /usr/local/libexec/jarvis-runsc  # see docs/RUNSC-LAUNCHER.md"),
+        "smoke-failed" => ("the sandbox smoke test (P1, P4, loopback-only networking) did not pass",
+            "python3 -I scripts/sandbox_backend.py --smoke <runtime.json>"),
+        _ => ("unrecognised sandbox status", "see docs/BUILD-VM.md"),
+    };
+    Finding::error(NAME, format!("{message} — {detail}; Codex builds are denied"), Some(fix))
 }
 
 fn probe_vm_config(path: &std::path::Path) -> VmConfigProbe {
@@ -2440,6 +2604,25 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn linkedin_session_fails_while_dead_and_clears_on_a_successful_read() {
+        use augmentagent_channel_linkedin::session_guard;
+        let store = Store::open(":memory:").unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Ok);
+        let account = "urn:li:fsd_profile:OWNER";
+        session_guard::record_failure(&store, account, "LinkedIn redirected the API request", 1_700_000_000_000).unwrap();
+        let finding = check_linkedin_session(&store);
+        assert_eq!(finding.severity, Severity::Error);
+        assert!(finding.message.contains(account), "{}", finding.message);
+        assert!(finding.message.contains("2023-11-14T22:13:20Z"), "{}", finding.message);
+        assert_eq!(finding.suggested_cmd.as_deref(), Some(session_guard::LOGIN_COMMAND));
+        // A login alone lifts the pause, not the finding.
+        session_guard::clear_pause_after_login(&store, account).unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Error);
+        session_guard::record_success(&store, account, 1_700_000_100_000).unwrap();
+        assert_eq!(check_linkedin_session(&store).severity, Severity::Ok);
+    }
+
+    #[test]
     fn severity_strings() {
         assert_eq!(Severity::Ok.as_str(), "ok");
         assert_eq!(Severity::Warn.as_str(), "warn");
@@ -2530,6 +2713,48 @@ mod tests {
             "{}",
             f.message
         );
+    }
+
+    #[test]
+    fn web_providers_finding_lists_availability_and_warns_only_when_a_web_less_model_is_enabled() {
+        let none = crate::web::availability(&|_| None).0;
+        let some = crate::web::availability(&|name| (name == "BRAVE_API_KEY").then(|| "k".to_string())).0;
+        let off = |_: &str| false;
+        let qwen = |flag: &str| flag == "AUGMENTAGENT_MODEL_QWEN_ENABLED";
+
+        // Nothing configured and nothing needs it: informational.
+        let finding = web_providers_finding(&none, off);
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.starts_with("search: none; fetch: none"), "{}", finding.message);
+        assert!(finding.message.contains("brave search needs BRAVE_API_KEY"), "{}", finding.message);
+
+        // A model that cannot run native web tools is enabled: warn.
+        let finding = web_providers_finding(&none, qwen);
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(finding.suggested_cmd.as_deref().unwrap_or_default().contains("WEB-PROVIDERS"));
+
+        // One search provider is enough to clear the warning.
+        let finding = web_providers_finding(&some, qwen);
+        assert_eq!(finding.severity, Severity::Ok);
+        assert!(finding.message.starts_with("search: brave; fetch: none"), "{}", finding.message);
+        // Credential names are listed; values never are.
+        assert!(!finding.message.contains("BRAVE_API_KEY"), "configured names are not repeated: {}", finding.message);
+    }
+
+    #[test]
+    fn yolo_profile_finding_reports_disabled_ready_or_the_missing_item() {
+        use augmentagent_channel_core::yolo::NotReady;
+        let disabled = yolo_profile_finding(Err(NotReady::Disabled));
+        assert_eq!((disabled.severity, disabled.message.as_str()), (Severity::Ok, "disabled"));
+        let ready = yolo_profile_finding(Ok(()));
+        assert_eq!((ready.severity, ready.message.as_str()), (Severity::Ok, "ready"));
+        let missing = yolo_profile_finding(Err(NotReady::MissingKey));
+        assert_eq!(missing.severity, Severity::Warn);
+        assert!(missing.message.contains("EXPLABS_API_KEY"), "{}", missing.message);
+        // A chain naming yolo is reported like any token that names no chain provider.
+        let chained = reasoner_chain_finding("claude,yolo", &[]);
+        assert_eq!(chained.severity, Severity::Warn);
+        assert!(chained.message.contains("yolo"), "{}", chained.message);
     }
 
     #[test]
@@ -2730,6 +2955,81 @@ mod tests {
                 Some("augmentagent handoff-prune --dry-run")
             );
         }
+    }
+
+    /// D8 — a v2 (gVisor) config reports the preflight sandbox status.
+    #[test]
+    fn build_vm_finding_reports_sandbox_status_for_v2_config() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        let durable = KvmProbe { exists: true, read_write: true, durable: true };
+        for status in ["unsupported-os", "config-invalid", "launcher-unavailable", "smoke-failed", "ready"] {
+            let finding = check_build_vm_with(&vm, |_| Some(status.to_owned()), || durable.clone(), "u");
+            assert!(finding.message.starts_with(&format!("sandbox:{status}")), "{}", finding.message);
+            assert!(!finding.message.contains("kvm"), "{}", finding.message);
+            assert_eq!(finding.severity, if status == "ready" { Severity::Ok } else { Severity::Error }, "{status}");
+        }
+        // Through the real shared probe: doctor's status is exactly preflight's.
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let shared = augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config(&config).unwrap();
+        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()),
+            augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config, || durable.clone(), "u");
+        assert!(finding.message.starts_with(&format!("sandbox:{shared} ")), "{}", finding.message);
+    }
+
+    /// D8 — `/dev/kvm` means nothing on a gVisor host; v1 keeps its KVM finding.
+    #[test]
+    fn v2_config_never_checks_dev_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        let vm = BuildRunner::Vm(PathBuf::from("/synthetic/runtime.json"));
+        for status in ["config-invalid", "ready"] {
+            check_build_vm_with(&vm, |_| Some(status.to_owned()), || panic!("v2 config probed /dev/kvm"), "u");
+        }
+        let probed = std::cell::Cell::new(false);
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        let finding = check_build_vm_with(&vm, |_| None, || { probed.set(true); missing.clone() }, "u");
+        assert!(probed.get(), "v1 config skipped its KVM check");
+        assert_eq!(finding.message, build_vm_finding(&vm, &VmConfigProbe::Missing, &missing, "u").message);
+    }
+
+    /// D8 — a config that declares v2 but is not owner-private is still a
+    /// gVisor config: doctor reports `config-invalid`, never the v1 KVM finding.
+    #[test]
+    fn v2_config_not_owner_private_reports_config_invalid_without_kvm() {
+        use augmentagent_channel_core::codex_tools::BuildRunner;
+        use augmentagent_channel_core::native_vm::readiness::runtime::sandbox_for_config;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("runtime.json");
+        std::fs::write(&config, serde_json::json!({"version": 2, "gvisor_dir": "/opt/gvisor",
+            "gvisor_manifest": {"runsc": "0".repeat(64)}, "launcher_sha256": "1".repeat(64), "memory_mb": 1024}).to_string()).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let finding = check_build_vm_with(&BuildRunner::Vm(config.clone()), sandbox_for_config,
+            || panic!("a v2 config probed /dev/kvm"), "u");
+        assert!(finding.message.starts_with("sandbox:config-invalid"), "{}", finding.message);
+        assert!(finding.message.contains("runtime.json must be owner-private (0600)"), "{}", finding.message);
+        assert_eq!(finding.severity, Severity::Error);
+        // A genuine v1 config, or one that does not parse, keeps the KVM finding.
+        let missing = KvmProbe { exists: false, read_write: false, durable: false };
+        for (name, body) in [("v1.json", serde_json::json!({"qemu": "/q", "kernel": "/k"}).to_string()),
+            ("v1-explicit.json", serde_json::json!({"version": 1}).to_string()), ("broken.json", "{not json".to_owned())] {
+            let path = root.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let probed = std::cell::Cell::new(false);
+            let runner = BuildRunner::Vm(path.clone());
+            let finding = check_build_vm_with(&runner, sandbox_for_config, || { probed.set(true); missing.clone() }, "u");
+            assert!(probed.get(), "{name}: v1 config skipped its KVM check");
+            assert!(!finding.message.starts_with("sandbox:"), "{name}: {}", finding.message);
+            assert_eq!(finding.message, build_vm_finding(&runner, &probe_vm_config(&path), &missing, "u").message, "{name}");
+        }
+        let absent = BuildRunner::Vm(root.path().join("absent.json"));
+        let finding = check_build_vm_with(&absent, sandbox_for_config, || missing.clone(), "u");
+        assert!(finding.message.starts_with("config missing"), "{}", finding.message);
     }
 
     /// #1041 — doctor names each build-VM readiness state, with injected probes.

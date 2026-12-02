@@ -75,6 +75,42 @@ class AdapterTests(unittest.TestCase):
     with self.assertRaisesRegex(vm.Unavailable,'capacity changed'):adapter.ensure_cache(image,capacity*2,lease)
     image.chmod(0o644)
     with self.assertRaisesRegex(vm.Unavailable,'identity'):adapter.ensure_cache(image,capacity,lease)
+ def test_directory_mode_uses_rmtree_not_mke2fs(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(os.path.realpath(d));cache=root/'cache';capacity=64*1024*1024
+   class Lease:
+    fds=[4,5];floor=0
+    def check(self):pass
+   lease=Lease()
+   with patch.object(adapter.subprocess,'run',side_effect=AssertionError('mke2fs ran in directory mode')):
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertTrue(cache.is_dir());self.assertEqual(stat.S_IMODE(cache.stat().st_mode),0o700)
+    (cache/'target').mkdir();(cache/'target/kept').write_bytes(b'x'*4096);(cache/'target/kept').chmod(0o640);inode=cache.stat().st_ino
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertEqual(cache.stat().st_ino,inode);self.assertEqual(stat.S_IMODE((cache/'target/kept').stat().st_mode),0o640,'the cache was chmodded')
+    adapter.discard_cache(cache,lease,directory=True)
+    self.assertTrue((cache/'target/kept').exists(),'discard must be a no-op for a directory cache')
+    (cache/'target/big').write_bytes(os.urandom(capacity))
+    adapter.ensure_cache(cache,capacity,lease,directory=True)
+    self.assertEqual(list(cache.iterdir()),[],'an over-budget directory was not reset with rmtree')
+    (cache/'kept').write_bytes(b'x')
+    adapter.ensure_cache(cache,capacity,lease,directory=True,reset=True)
+    self.assertEqual(list(cache.iterdir()),[],'a reset after ENOSPC kept the old contents')
+    with patch.object(adapter,'directory_usage',return_value=None):
+     (cache/'kept').write_bytes(b'x');adapter.ensure_cache(cache,capacity,lease,directory=True)
+     self.assertEqual(list(cache.iterdir()),[],'a walk that hit its bound must count as over budget')
+    cache.chmod(0o755)
+    with self.assertRaisesRegex(vm.Unavailable,'identity'):adapter.ensure_cache(cache,capacity,lease,directory=True)
+   self.assertEqual(adapter.directory_usage(root,limit_entries=0),None)
+ def test_v2_execute_selects_directory_mode_and_v1_keeps_the_image(self):
+  for version,expected in [(2,{'directory':True}),(1,{})]:
+   with self.subTest(version=version),tempfile.TemporaryDirectory() as d:
+    request=self.fixture(Path(d));request.update(operation='step',id='x/y/1',build_cache=str(Path(d)/'cache'),cache_bytes=67108864)
+    runtime=type('Runtime',(),{})();runtime.config={'version':2} if version==2 else {'memory_mb':512}
+    seen=[]
+    with patch.object(vm.Runtime,'load',return_value=runtime),patch.object(adapter,'ensure_cache',side_effect=lambda *a,**k:seen.append(k)):
+     adapter.execute(request,run=lambda *a,**k:{'exit_code':0,'stdout':'','stderr':''})
+    self.assertEqual(seen,[expected])
  def test_a_nearly_full_cache_is_reformatted_before_the_vm_boots(self):
   # The persistent cache only ever grew: once full, every build failed with
   # ENOSPC and the gate retried hourly forever ("disk full", main never green).
@@ -198,6 +234,27 @@ class BuildVMExtensionTests(unittest.TestCase):
   return {'state':root/'state','git_objects':root/'objects','runner':b'pinned runner','contract':b'pinned contract'}
  def openssl(self,argv,**kwargs):
   Path(argv[argv.index('-keyout')+1]).write_bytes(b'fixture-key');Path(argv[argv.index('-out')+1]).write_bytes(b'fixture-cert');return subprocess.CompletedProcess(argv,0)
+ def test_gvisor_build_cache_is_a_private_directory_bound_read_write(self):
+  class Stop(Exception):pass
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(os.path.realpath(d));self.setup(root);cache=root/'cache';cache.mkdir(mode=0o700)
+   image=root/'cache.img';image.write_bytes(b'');image.chmod(0o600)
+   v2=vm.Runtime();v2.config={'version':2,'gvisor_dir':'/x','gvisor_manifest':{},'launcher_sha256':'0'*64,'memory_mb':512}
+   seen={}
+   def prepare(spec):seen['spec']=spec;raise Stop()
+   (root/'bundle-dir').mkdir(mode=0o700)
+   with patch.object(vm.subprocess,'run',side_effect=self.openssl),patch.object(vm.sandbox,'prepare',side_effect=prepare), \
+     patch.object(vm.sandbox,'new_private_dir',return_value=root/'bundle-dir'),patch.object(vm.sandbox,'trusted_owners',return_value=None),self.assertRaises(Stop):
+    vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
+   self.assertIn(('/build-cache',str(cache),False),seen['spec'].mounts);self.assertIsNone(seen['spec'].build_cache)
+   for bad in (image,root/'missing'):
+    with self.subTest(cache=bad),self.assertRaisesRegex(vm.Unavailable,'invalid build cache directory'):
+     vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(bad))
+   cache.chmod(0o750)
+   with self.assertRaisesRegex(vm.Unavailable,'invalid build cache directory'):
+    vm.run(v2,root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
+   with self.assertRaisesRegex(vm.Unavailable,'invalid build cache image'):
+    vm.run(self.runtime(root),root/'workspace',['true'],{},scratch_dir=root/'scratch',build_cache=str(cache))
  def test_ci_mounts_are_explicit_and_controller_bundle_is_readonly(self):
   class Stop(Exception):pass
   with tempfile.TemporaryDirectory() as d:

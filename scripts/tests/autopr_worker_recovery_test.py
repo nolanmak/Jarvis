@@ -3,6 +3,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -46,6 +48,12 @@ class WorkerRecoveryTests(unittest.TestCase):
                 fixture.worker.update(ActiveState='active',Result='success',MainPID='45')
                 if fixture.after_start:fixture.after_start()
         self.manager=Manager()
+        # #3037 — the host role is read from this isolated config home; absent is combined.
+        self.config=self.root/'config'
+        environment=patch.dict(os.environ,{'XDG_CONFIG_HOME':str(self.config)});environment.start();self.addCleanup(environment.stop)
+    def write_role(self,content):
+        path=self.config/'augmentagent/autopr-host-role';path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_text(content);return path
     def run_recovery(self):
         return recovery.recover(self.repository,self.state,self.proc,self.manager)
     def test_failed_worker_is_started_once_and_verified_without_restart_or_reset(self):
@@ -53,6 +61,41 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.assertEqual(self.starts,['start'])
         self.assertEqual(self.run_recovery()['state'],'not-eligible')
         self.assertEqual(self.starts,['start'])
+    def test_daemon_only_role_never_starts_worker(self):
+        self.write_role('daemon-only\n')
+        self.assertEqual(self.run_recovery(),{'state':'remote'})
+        self.assertEqual(self.starts,[])
+        script=subprocess.run([sys.executable,str(ROOT/'scripts/recover-autopr-worker.py'),'--repository',str(self.repository),
+            '--state',str(self.state)],capture_output=True,text=True,timeout=30)
+        self.assertEqual((script.returncode,json.loads(script.stdout)),(0,{'state':'remote'}),script.stderr)
+    def test_invalid_role_starts_nothing_and_unpinned_worker_only_is_held(self):
+        for content in ('','worker\n','combined'+' '*64):
+            with self.subTest(content=content):
+                self.write_role(content)
+                self.assertEqual(self.run_recovery(),{'state':'held','reason':'autopr-host-role-invalid'})
+                self.assertEqual(self.starts,[])
+        path=self.write_role('daemon-only\n');target=self.root/'linked-role';target.write_text('combined\n')
+        path.unlink();path.symlink_to(target)
+        self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
+        # #3043: a worker-only host recovers only a managed pinned worker (covered by
+        # the worker-only recovery tests); this fixture's unpinned unit is held.
+        path.unlink();self.write_role('worker-only\n')
+        self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
+    def test_pinned_worker_launcher_and_build_are_recovery_proof(self):
+        # #2468 — the worker runs its pinned build through its own launcher.
+        pinned=self.root/'pinned/bin/augmentagent';pinned.parent.mkdir(parents=True)
+        pinned.write_text('pinned executable');pinned.chmod(0o700)
+        exe=self.proc/'45/exe';exe.unlink();exe.symlink_to(pinned)
+        launcher=str(self.repository/'scripts/run-autoship-pinned.sh')
+        self.worker['ExecStart']=f'{{ path={launcher} ; argv[]={launcher} auto-pr-worker --dry-run false ; ignore_errors=no ; }}'
+        self.assertEqual(recovery.recover(self.repository,self.state,self.proc,self.manager,pinned)['state'],'recovered')
+        self.assertEqual(self.starts,['start'])
+    def test_pinned_worker_without_its_build_is_not_recovery_proof(self):
+        pinned=self.root/'pinned/bin/augmentagent';pinned.parent.mkdir(parents=True)
+        pinned.write_text('pinned executable');pinned.chmod(0o700)
+        exe=self.proc/'45/exe';exe.unlink();exe.symlink_to(pinned)
+        with patch.object(recovery.time,'sleep'),patch.object(recovery.time,'monotonic',side_effect=[0,0,11]):
+            with self.assertRaisesRegex(RuntimeError,'identity is unverified'):self.run_recovery()
     def test_owner_stop_disable_active_worker_and_pending_stop_are_preserved(self):
         for change in [{'ActiveState':'inactive'},{'UnitFileState':'disabled'},
                        {'ActiveState':'active','MainPID':'45'},{'Job':'42 /job/42'}, {'Result':'exit-code'}]:
@@ -108,5 +151,59 @@ class WorkerRecoveryTests(unittest.TestCase):
         target=self.root/'other-marker';target.write_text(json.dumps(self.host))
         self.marker.unlink();self.marker.symlink_to(target)
         self.assertEqual(self.run_recovery()['state'],'held');self.assertEqual(self.starts,[])
+
+    def worker_only(self):
+        """#3043: no daemon on this host. Querying it fails the test, and the
+        worker runs its pinned build through the pinned launcher."""
+        config=self.root/'config';(config/'augmentagent').mkdir(parents=True)
+        (config/'augmentagent/autopr-host-role').write_text('worker-only\n')
+        environment=patch.dict(os.environ,{'XDG_CONFIG_HOME':str(config)});environment.start()
+        self.addCleanup(environment.stop)
+        self.daemon=None;self.marker.unlink()
+        properties=self.manager.properties
+        def no_daemon(unit):
+            if unit=='augmentagent.service':raise AssertionError('worker-only recovery queried the daemon')
+            return properties(unit)
+        self.manager.properties=no_daemon
+        self.pinned=self.root/'pinned/bin/augmentagent';self.pinned.parent.mkdir(parents=True)
+        self.pinned.write_text('pinned executable');self.pinned.chmod(0o700)
+        exe=self.proc/'45/exe';exe.unlink();exe.symlink_to(self.pinned)
+        launcher=str(self.repository/'scripts/run-autoship-pinned.sh')
+        self.worker['ExecStart']=f'{{ path={launcher} ; argv[]={launcher} auto-pr-worker --dry-run false ; ignore_errors=no ; }}'
+    def test_worker_only_recovers_managed_pinned_worker_without_daemon(self):
+        self.worker_only()
+        result=recovery.recover(self.repository,self.state,self.proc,self.manager,self.pinned)
+        self.assertEqual(result['state'],'recovered')
+        self.assertEqual(result['pid'],45)
+        self.assertEqual(self.starts,['start'])
+        self.assertEqual(recovery.recover(self.repository,self.state,self.proc,self.manager,self.pinned)['state'],'not-eligible')
+        self.assertEqual(self.starts,['start'],'at most one start')
+    def test_worker_only_still_refuses_unmanaged_or_unpinned_worker(self):
+        self.worker_only()
+        run=lambda pinned=self.pinned:recovery.recover(self.repository,self.state,self.proc,self.manager,pinned)
+        original=self.fragment.read_text()
+        self.fragment.write_text('# owner managed\n')
+        self.assertEqual(run()['state'],'held')
+        self.fragment.write_text(original)
+        self.assertEqual(run(None)['state'],'held','no pinned build named')
+        self.pinned.chmod(0o722)
+        self.assertEqual(run()['state'],'held','unsafe pinned build')
+        self.pinned.chmod(0o700)
+        launcher=str(self.repository/'scripts/run-rs.sh')
+        unpinned=f'{{ path={launcher} ; argv[]={launcher} auto-pr-worker --dry-run false ; ignore_errors=no ; }}'
+        pinned_start=self.worker['ExecStart'];self.worker['ExecStart']=unpinned
+        self.assertEqual(run()['state'],'held','the unpinned launcher is not a worker-only worker')
+        self.worker['ExecStart']=pinned_start
+        self.worker['Result']='exit-code'
+        self.assertEqual(run()['state'],'not-eligible')
+        self.assertEqual(self.starts,[])
+        # Started, but running the deploy build instead of the pin: unverified.
+        self.worker['Result']='start-limit-hit'
+        def deploy_build():
+            exe=self.proc/'45/exe';exe.unlink();exe.symlink_to(self.binary)
+        self.after_start=deploy_build
+        with patch.object(recovery.time,'sleep'),patch.object(recovery.time,'monotonic',side_effect=[0,0,11]):
+            with self.assertRaisesRegex(RuntimeError,'identity is unverified'):run()
+        self.assertEqual(self.starts,['start'])
 
 if __name__=='__main__':unittest.main()

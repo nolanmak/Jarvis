@@ -1,14 +1,22 @@
 //! Web search and page fetch for models that cannot run native web tools
 //! (#2200, spec #2242). Six vendors; configured credentials decide which are
 //! usable. This module is the shared core: ids, availability, pin
-//! resolution, failover, deadlines and error redaction. The MCP server and
-//! turn attachment land in #2202.
+//! resolution, failover, deadlines and error redaction. `tool` holds the MCP
+//! server and the per-turn attachment.
 #![allow(dead_code)] // wired into turns by #2202
 
 pub mod pins;
+pub mod command;
 pub mod providers;
+pub mod tool;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_tests;
+#[cfg(test)]
+mod command_tests;
+#[cfg(test)]
+mod provider_tests;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -63,11 +71,6 @@ impl ProviderId {
             ProviderId::Brightdata => "https://api.brightdata.com",
         }
     }
-
-    /// A provider whose client has not landed yet is listed but unavailable.
-    fn implemented(self) -> bool {
-        matches!(self, ProviderId::Brave)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -113,7 +116,6 @@ const SERPAPI_KEY_ALIAS: &str = "SERPAPI_API_KEY";
 pub const BRIGHTDATA_API_KEY: &str = "BRIGHTDATA_API_KEY";
 pub const BRIGHTDATA_SERP_ZONE: &str = "BRIGHTDATA_SERP_ZONE";
 pub const BRIGHTDATA_UNLOCKER_ZONE: &str = "BRIGHTDATA_UNLOCKER_ZONE";
-const NOT_IMPLEMENTED: &str = "not implemented";
 
 /// Canonical credential names a provider needs for one kind; `None` when the
 /// vendor has no such product.
@@ -157,7 +159,7 @@ impl std::fmt::Debug for Keys {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Support {
     Ok,
-    /// Credential names that are not present, or `not implemented`.
+    /// Credential names that are not present.
     Missing(Vec<&'static str>),
     Unsupported,
 }
@@ -239,12 +241,10 @@ pub fn availability(lookup: &dyn Fn(&str) -> Option<String>) -> (Availability, K
                         .copied()
                         .filter(|name| !keys.contains_key(name))
                         .collect();
-                    if !missing.is_empty() {
-                        Support::Missing(missing)
-                    } else if id.implemented() {
+                    if missing.is_empty() {
                         Support::Ok
                     } else {
-                        Support::Missing(vec![NOT_IMPLEMENTED])
+                        Support::Missing(missing)
                     }
                 }
             };

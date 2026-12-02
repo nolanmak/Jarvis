@@ -55,6 +55,8 @@ pub const GROUP_DRAFT_NOTE: &str = "\n\nThis reply goes to the whole iMessage gr
 pub struct ImessageReplyConfig {
     pub skill_dir: PathBuf,
     pub wiki_root: Option<PathBuf>,
+    /// #2283 — also card SMS/RCS threads (`AUGMENTAGENT_IMESSAGE_SMS_ENABLED`).
+    pub phone_services: bool,
 }
 
 impl Default for ImessageReplyConfig {
@@ -62,6 +64,7 @@ impl Default for ImessageReplyConfig {
         Self {
             skill_dir: PathBuf::from("skills/imessage-triage"),
             wiki_root: None,
+            phone_services: false,
         }
     }
 }
@@ -88,8 +91,16 @@ pub struct ImessageReplier {
 /// not iMessage, or the newest entry is the operator's own. A group card
 /// names the group in the Subject and every member in To (#1738).
 pub fn reply_email(delta: &PollDelta) -> Option<Email> {
+    reply_email_for(delta, false)
+}
+
+/// [`reply_email`], also carding SMS/RCS threads when `phone_services` is
+/// set (#2283). Their Subject names the service ("SMS (Android): …") so the
+/// owner sees how the reply will go out before approving it.
+pub fn reply_email_for(delta: &PollDelta, phone_services: bool) -> Option<Email> {
     let conv = &delta.conversation;
-    if delta.first_run || conv.service != "iMessage" {
+    let phone = phone_services && crate::target::PHONE_SERVICES.contains(&conv.service.as_str());
+    if delta.first_run || (conv.service != "iMessage" && !phone) {
         return None;
     }
     let (idx, newest) = delta.new_entries.last()?;
@@ -98,9 +109,16 @@ pub fn reply_email(delta: &PollDelta) -> Option<Email> {
     }
     let mut email = synthetic_imessage_email(conv, *idx, newest);
     email.body = context_body(&delta.new_entries);
+    let service = if phone {
+        crate::target::service_label(&conv.service)
+    } else {
+        "iMessage".to_string()
+    };
     if conv.is_group() {
-        email.subject = format!("iMessage group: {}", conv.title);
+        email.subject = format!("{service} group: {}", conv.title);
         email.to = conv.participants.join(", ");
+    } else if phone {
+        email.subject = format!("{service}: {}", conv.title);
     }
     Some(email)
 }
@@ -326,7 +344,7 @@ impl ImessageReplier {
                     }
                 }
             }
-            let Some(email) = reply_email(delta) else {
+            let Some(email) = reply_email_for(delta, self.config.phone_services) else {
                 continue;
             };
             if newest_is_echo_of_own_send(&self.store, delta) {
@@ -397,10 +415,12 @@ impl CardDrafter<'_> {
             baseline.push_str(&group_policy);
         }
         let triage = triage_opts(self.config.wiki_root.clone());
-        let raw = self
-            .reasoner
-            .call(&triage, &triage_user_message(&email, &baseline, ""))
-            .await?;
+        // #2332 — triage sees the message's images, not just their names.
+        let images = crate::draft_images::fetch(&email).await;
+        let mut triage_prompt = triage_user_message(&email, &baseline, "");
+        triage_prompt.push_str(&images.prompt_lines());
+        let raw = self.reasoner.call(&triage, &triage_prompt).await?;
+        drop(images);
         let decision = parse_decision(&raw)?;
         match decision.decision {
             DecisionKind::Reply => {}
@@ -443,16 +463,20 @@ impl CardDrafter<'_> {
         // #2014 — tell the drafter how this person writes, so the card is
         // mirrored at generation, not only flagged afterwards.
         let samples = recipient_samples(&email);
-        let prompt = augmentagent_approval_discord::register::with_register_guidance(
+        let mut prompt = augmentagent_approval_discord::register::with_register_guidance(
             draft_user_message(&email, &evidence, "", "", "", ""),
             samples.iter().map(|s| s.as_str()),
         );
+        // #2332 — the drafter looks at the images it is replying to.
+        let images = crate::draft_images::fetch(&email).await;
+        prompt.push_str(&images.prompt_lines());
         let drafted = self
             .reasoner
             .call(&draft_opts, &prompt)
             .await?
             .trim()
             .to_string();
+        drop(images);
         if drafted.is_empty() {
             anyhow::bail!("draft came back empty");
         }
@@ -1268,6 +1292,21 @@ mod tests {
         let e = reply_email(&one_to_one(&[(PHONE, "hi")])).unwrap();
         assert_eq!(e.subject, "iMessage: Alex");
         assert!(e.to.is_empty());
+    }
+
+    #[test]
+    fn sms_thread_gets_no_card_unless_phone_services_are_enabled() {
+        let sms = |svc: &str| delta(conv(PHONE, svc, &[PHONE]), &[(PHONE, "hi")], false);
+        assert!(reply_email(&sms("SMS")).is_none());
+        assert!(reply_email_for(&sms("RCS"), false).is_none());
+        let e = reply_email_for(&sms("SMS"), true).unwrap();
+        assert_eq!(e.subject, "SMS (Android): Alex");
+        let e = reply_email_for(&sms("RCS"), true).unwrap();
+        assert_eq!(e.subject, "RCS (Android): Alex");
+        assert!(reply_email_for(&sms("Jabber"), true).is_none());
+        // iMessage cards are unchanged by the setting.
+        let e = reply_email_for(&one_to_one(&[(PHONE, "hi")]), true).unwrap();
+        assert_eq!(e.subject, "iMessage: Alex");
     }
 
     // ---- #2014: the register check reaches the iMessage card ----

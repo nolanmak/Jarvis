@@ -98,6 +98,71 @@ after its slot; restart never resends a claimed/sent/unknown batch. A missed slo
 is not replayed hours later. DST's repeated local minute produces one batch.
 The existing sender's five-second dispatch deadline also applies to digests.
 
+## New-DM alerts
+
+Off for every platform until you opt one in with the owner-local
+`AUGMENTAGENT_ALERT_DM_POLICY`, set in the daemon environment. Each entry
+is exactly `<platform>=<off|priority|first-contact|all>`, comma separated and
+matched verbatim — no surrounding spaces, no other spelling or case:
+
+```sh
+AUGMENTAGENT_ALERT_DM_POLICY=imessage=first-contact
+AUGMENTAGENT_ALERT_DM_POLICY=imessage=all,whatsapp=priority,telegram=off
+```
+
+An unknown mode, a missing `=`, or a platform named twice leaves *that* platform
+off and never affects another one; an absent variable alerts on nothing anywhere.
+
+Only an inbound 1:1 direct message can qualify — never a group, channel, bot,
+service or short-code sender, or the owner's own message. Two classes qualify: a
+**first contact** (no prior stored inbound message in the conversation) and a
+**priority contact** (the handle resolves, through the wiki identity index on
+the exact handle only, to a person on the `imessage alerts priority` list, muted
+`routine` selectors excluded). `off` (the default for every platform you do not
+name) alerts on neither class, `first-contact` and `priority` enable only their
+own class — `first-contact` stays quiet for a priority contact already in an
+established conversation — and `all` enables both. A conversation first seen
+with only messages at or before the newest iMessage already stored is a
+backfill, not a DM. An evaluation error is logged and skipped: a missed
+notification never delays or drops the inbound message itself.
+
+The iMessage poll, Telegram bot direct chats and WhatsApp personal chats
+evaluate this policy (`imessage`, `telegram`, `whatsapp`), each after its own
+allowlist, owner/control-chat and outbound checks and before triage or drafting,
+so alerts never widen who a channel reads. Telegram senders resolve through the
+wiki `telegram` user-id identities and WhatsApp senders through the `whatsapp`
+JIDs; a chat with earlier stored messages is not a first contact. The remaining
+channels are wired in a follow-up slice of #1643, so naming another platform has
+no effect until its channel calls the shared evaluator.
+
+A qualifying message creates one **High** owner alert per platform conversation
+per rolling hour; the claim lives in SQLite, so restarting mid-hour does not
+produce a second one. From there it follows the owner-alert paths above — the
+Discord schedule, and text escalation only behind the existing `imessage alerts
+configure --enabled` opt-in. **Mark as seen** cancels the queued text escalation
+and the ten-minute follow-up, **Mark done / stop reminders** ends the alert, and
+the one-hour window is unaffected by either. Nothing reaches the DM's sender.
+
+### Platform source identifiers
+
+An alert names the platform and the conversation and links to the dashboard
+history, never the message text. A DM is referred to by its platform-scoped
+source identifier, always written `<platform>:<…>`, so a record read later
+resolves to one conversation without keeping owner data in the repository:
+
+| Platform | Source ID | Invented example |
+| --- | --- | --- |
+| Discord | `discord:<message id>` | `discord:1234567890` |
+| WhatsApp | `whatsapp:<jid>:<id>` | `whatsapp:15555550111@s.whatsapp.net:3EB0EXAMPLE` |
+| iMessage | `imessage:<handle>:<idx>` | `imessage:+15555550111:7` |
+| SocialAPI | `socialapi:<network>:<conversation>` | `socialapi:instagram:9000001` |
+| LinkedIn | `linkedin:<urn>` | `linkedin:urn:li:example:1` |
+| Slack | `slack:<ts>` | `slack:1700000000.000100` |
+
+The handle inside a source ID is also the key the wiki identity index is matched
+on — a `whatsapp` JID, a `telegram` user id, an iMessage address — matched
+exactly, never fuzzily, so an unlisted sender is a stranger rather than a guess.
+
 ## Offline calibration
 
 No provider calls, database mutations, or sends are needed. On the machine that
@@ -169,6 +234,18 @@ controls. The separate owner phone notification check is pending; this is not a
 claim of mobile visibility. The iMessage transport acceptance and its separate
 phone check are documented in PR #1394. After deployment, exercise controls through
 the running gateway and record acknowledgment/state cancellation separately.
+
+The live owner phone-notification check remains an open **manual owner follow-up**
+and does not block the feature: it needs the owner's own device with the settings
+above, so it cannot be automated or asserted here. The offline substitute is
+`posted_critical_alert_states_action_deadline_in_owner_timezone_and_controls` in
+`crates/augmentagent-approval-discord/src/owner_alerts.rs`, which pins the posted
+format for a previous-day email due at a next-morning meeting: the real owner
+mention with mentions otherwise restricted, the critical heading, subject/sender,
+the required action, the deadline in the owner's timezone with a countdown, the
+inferred-cutoff disclosure, working source/meeting links, and the three controls.
+When the owner runs the check, record ingestion, detection, posting,
+acknowledgment and escalation timestamps only — never message contents.
 
 ## Reported missed-email trace (redacted)
 

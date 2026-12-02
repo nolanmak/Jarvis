@@ -9,6 +9,8 @@
 
 pub mod bundle;
 pub mod config;
+pub mod draft_images;
+pub mod heic;
 pub mod page;
 pub mod reply;
 pub mod sync;
@@ -19,15 +21,19 @@ pub use bundle::{
     MessageEntry,
 };
 pub use config::{
-    history_wiki_capture_enabled, poll_interval, send_enabled, ImessageConfig, ENV_POLL_SECS,
-    ENV_SEND_ENABLED,
+    history_wiki_capture_enabled, poll_interval, send_enabled, sms_enabled, ImessageConfig,
+    ENV_POLL_SECS, ENV_SEND_ENABLED, ENV_SMS_ENABLED,
 };
 pub use page::bump_updated;
 pub use sync::{
     batched_delta_email, poll_once, ImessageReport, ImessageSyncer, PollDelta, PollStats,
+    WIKI_DIR_ENV,
 };
-pub use target::{conversation_identifier, resolve_target, ImessageTarget, TargetError};
+pub use target::{
+    conversation_identifier, resolve_target, resolve_target_for, service_label, ImessageTarget,
+    TargetError, PHONE_SERVICES,
+};
 pub use reply::{
-    context_body, group_notes, only_own_sends, reply_email, CardDrafter, Handled, ImessageReplier,
+    context_body, group_notes, only_own_sends, reply_email, reply_email_for, CardDrafter, Handled, ImessageReplier,
     ImessageReplyConfig, ReplyStats, GROUP_DRAFT_NOTE, GROUP_TRIAGE_POLICY,
 };

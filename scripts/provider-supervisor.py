@@ -271,7 +271,7 @@ def supervise(receipt, argv):
         try:
             os.killpg(child.pid, signal.SIGKILL)
             forced = True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         deadline = time.monotonic() + 2
         while True:
@@ -282,6 +282,11 @@ def supervise(receipt, argv):
                     os.kill(int(raw), signal.SIGKILL)
                     forced = True
                 except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    # A root-owned descendant (gVisor's sudo/runsc, which the root launcher
+                    # kills) can't be signalled from here. Keep waiting: only waitpid proves
+                    # it gone, and the deadline below still refuses the receipt.
                     pass
             while True:
                 try:

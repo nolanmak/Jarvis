@@ -42,6 +42,137 @@ pub enum Op {
     Card { jid: String },
 }
 
+/// #2829 — the one seam where an approved WhatsApp card (an archive reply
+/// card or a `whatsapp compose` card) turns into delivery. Compose and the
+/// reply cards never send; `ReplyApprover` hands every approved WhatsApp
+/// card to [`sender`]. Today that is [`ManualPaste`]; an automatic sender
+/// plugs in here without touching compose or the cards.
+#[async_trait::async_trait]
+pub trait WhatsappSender: Send + Sync {
+    async fn deliver(
+        &self,
+        store: &Store,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> augmentagent_approval_discord::ApprovalActionOutcome;
+}
+
+/// The production sender: nothing is sent automatically ([`approve`]).
+pub struct ManualPaste;
+
+#[async_trait::async_trait]
+impl WhatsappSender for ManualPaste {
+    async fn deliver(
+        &self,
+        store: &Store,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> augmentagent_approval_discord::ApprovalActionOutcome {
+        approve(store, action_id, action)
+    }
+}
+
+/// The sender approved WhatsApp cards go through: the Mac sender when
+/// [`ENV_MAC_SEND`] is set, which itself falls back to [`ManualPaste`].
+pub fn sender() -> &'static dyn WhatsappSender {
+    static SENDER: std::sync::OnceLock<MacSender> = std::sync::OnceLock::new();
+    SENDER.get_or_init(|| MacSender {
+        enabled: std::env::var(ENV_MAC_SEND).is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
+    })
+}
+
+/// The text an approved WhatsApp card delivers, after the checks every
+/// sender shares: a draft exists, it is not empty once card markers are
+/// removed, and the chat is not on the outbound denial list (the card then
+/// stays pending: Skip it, or `allow-outbound` to lift the denial).
+fn approved_text(
+    store: &Store,
+    action: &augmentagent_store::ActionWithEmail,
+) -> Result<String, augmentagent_approval_discord::ApprovalActionOutcome> {
+    use augmentagent_approval_discord::ApprovalActionOutcome as Outcome;
+    let Some(draft) = action.action.draft_body.as_deref() else {
+        return Err(Outcome::Failed { message: "no draft body on action; nothing to send".into() });
+    };
+    // What is shown is exactly what is stored and matched later: a code
+    // fence inside the draft would break the paste block, so neutralise it
+    // here rather than only in the rendering (#1765).
+    let text = augmentagent_approval_discord::strip_assumes_for_send(draft).replace("```", "'''");
+    if text.trim().is_empty() {
+        return Err(Outcome::Failed { message: "draft is empty after removing card markers".into() });
+    }
+    let jid = action.email.thread_id.as_deref().and_then(|t| t.strip_prefix(history::THREAD_PREFIX));
+    match (jid, store.list_whatsapp_policy(true)) {
+        (Some(jid), Ok((_, denied))) if denied.iter().any(|d| d == jid) => Err(Outcome::Failed {
+            message: format!("replies to this chat are denied; run `augmentagent whatsapp-history allow-outbound {jid}` to lift it"),
+        }),
+        (_, Err(e)) => Err(Outcome::Failed { message: format!("checking the outbound policy failed: {e}") }),
+        _ => Ok(text),
+    }
+}
+
+/// The outcome for an action Approve could not move out of `pending`.
+fn not_pending(store: &Store, action_id: &str) -> augmentagent_approval_discord::ApprovalActionOutcome {
+    use augmentagent_approval_discord::ApprovalActionOutcome as Outcome;
+    match store.get_action_with_email(action_id) {
+        Ok(Some(row)) => Outcome::AlreadyResolved { status: row.action.status, detail: row.action.error_message },
+        _ => Outcome::NotFound,
+    }
+}
+
+/// #2838 — opt-in for the Mac sender. Unset: every approval is a manual paste.
+pub const ENV_MAC_SEND: &str = "AUGMENTAGENT_WHATSAPP_MAC_SEND_ENABLED";
+/// A sender heartbeat older than this means the Mac is away: hand off.
+const MAC_SENDER_FRESH_MS: i64 = 3 * 60_000;
+
+/// #2838 — types approved messages into WhatsApp Desktop on the Mac
+/// (`scripts/whatsapp/send.py`). Approve queues the text; the archive
+/// confirms it, as for a paste. Falls back to [`ManualPaste`] when disabled,
+/// when the sender has not checked in recently or reports an error (for
+/// example no Accessibility permission), or when the chat has no phone
+/// number to address (groups, `@lid`).
+pub struct MacSender {
+    pub enabled: bool,
+}
+
+impl MacSender {
+    /// The phone digits to send to, when the Mac sender can take this card.
+    fn target(&self, store: &Store, action: &augmentagent_store::ActionWithEmail, now_ms: i64) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let link = action.email.thread_id.as_deref().and_then(history::reply::chat_link)?;
+        let phone = link.rsplit('/').next()?.to_string();
+        match store.whatsapp_sender_health() {
+            Ok((Some(at), None)) if now_ms - at <= MAC_SENDER_FRESH_MS => Some(phone),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WhatsappSender for MacSender {
+    async fn deliver(
+        &self,
+        store: &Store,
+        action_id: &str,
+        action: &augmentagent_store::ActionWithEmail,
+    ) -> augmentagent_approval_discord::ApprovalActionOutcome {
+        use augmentagent_approval_discord::ApprovalActionOutcome as Outcome;
+        let Some(phone) = self.target(store, action, chrono::Utc::now().timestamp_millis()) else {
+            return ManualPaste.deliver(store, action_id, action).await;
+        };
+        let text = match approved_text(store, action) {
+            Ok(text) => text,
+            Err(outcome) => return outcome,
+        };
+        match store.queue_whatsapp_send(action_id, &phone, &text) {
+            Ok(true) => Outcome::Approved,
+            Ok(false) => not_pending(store, action_id),
+            Err(e) => Outcome::Failed { message: format!("queueing the WhatsApp send failed: {e}") },
+        }
+    }
+}
+
 /// #1765 — Approve on a WhatsApp archive card. Nothing is sent: the action
 /// becomes `approved` with `MANUAL_SEND_PENDING`, the owner gets the text to
 /// paste, and the archive later confirms it (`reply::WhatsappReplier`).
@@ -51,39 +182,13 @@ pub fn approve(
     action: &augmentagent_store::ActionWithEmail,
 ) -> augmentagent_approval_discord::ApprovalActionOutcome {
     use augmentagent_approval_discord::ApprovalActionOutcome as Outcome;
-    let Some(draft) = action.action.draft_body.as_deref() else {
-        return Outcome::Failed { message: "no draft body on action; nothing to send".into() };
+    let text = match approved_text(store, action) {
+        Ok(text) => text,
+        Err(outcome) => return outcome,
     };
-    // What is shown is exactly what is stored and matched later: a code
-    // fence inside the draft would break the paste block, so neutralise it
-    // here rather than only in the rendering (#1765).
-    let text = augmentagent_approval_discord::strip_assumes_for_send(draft).replace("```", "'''");
-    if text.trim().is_empty() {
-        return Outcome::Failed { message: "draft is empty after removing card markers".into() };
-    }
-    // `deny-outbound <jid>` refuses replies to that chat; the card stays
-    // pending (Skip it, or `allow-outbound` to lift the denial).
-    let jid = action.email.thread_id.as_deref().and_then(|t| t.strip_prefix(history::THREAD_PREFIX));
-    match (jid, store.list_whatsapp_policy(true)) {
-        (Some(jid), Ok((_, denied))) if denied.iter().any(|d| d == jid) => {
-            return Outcome::Failed {
-                message: format!("replies to this chat are denied; run `augmentagent whatsapp-history allow-outbound {jid}` to lift it"),
-            }
-        }
-        (_, Err(e)) => return Outcome::Failed { message: format!("checking the outbound policy failed: {e}") },
-        _ => {}
-    }
     match store.mark_manual_send_pending(action_id) {
         Ok(true) => {}
-        Ok(false) => {
-            return match store.get_action_with_email(action_id) {
-                Ok(Some(row)) => Outcome::AlreadyResolved {
-                    status: row.action.status,
-                    detail: row.action.error_message,
-                },
-                _ => Outcome::NotFound,
-            }
-        }
+        Ok(false) => return not_pending(store, action_id),
         Err(e) => return Outcome::Failed { message: format!("recording the approval failed: {e}") },
     }
     // Keep the text the owner will paste on the row; confirmation matches it.
@@ -96,6 +201,58 @@ pub fn approve(
         link: action.email.thread_id.as_deref().and_then(history::reply::chat_link),
         text,
     }
+}
+
+/// #2838 — the Mac sender's side of the queue (`scripts/whatsapp/send.py`).
+/// Sender-only; never on a reasoner allowlist.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum OutboxOp {
+    /// Hand the oldest queued message to the sender. Prints
+    /// `{"version":1,"item":{action_id,phone,body}|null}`.
+    Claim {
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        json: bool,
+    },
+    /// The sender checked in; `--error` carries a fixed diagnostic (for
+    /// example a missing Accessibility permission) and pauses automatic sends.
+    Heartbeat {
+        #[arg(long)]
+        error: Option<String>,
+    },
+    /// Report a claimed message: `dispatched` (typed and sent; the archive
+    /// confirms it), `failed` (nothing was sent) or `unknown`.
+    Complete {
+        action_id: String,
+        #[arg(long, value_parser = ["dispatched", "failed", "unknown"])]
+        status: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+pub fn outbox_command(store: &Store, op: &OutboxOp) -> Result<()> {
+    use augmentagent_store::whatsapp_outbox::WhatsappDispatch;
+    match op {
+        OutboxOp::Claim { .. } => {
+            let item = store.claim_whatsapp_outbox()?;
+            println!("{}", serde_json::json!({"version": 1, "item": item}));
+        }
+        OutboxOp::Heartbeat { error } => {
+            store.record_whatsapp_sender_heartbeat(error.as_deref().filter(|e| !e.trim().is_empty()))?;
+            println!("{}", serde_json::json!({"version": 1}));
+        }
+        OutboxOp::Complete { action_id, status, reason } => {
+            let reason = reason.clone().filter(|r| !r.trim().is_empty());
+            let outcome = match status.as_str() {
+                "dispatched" => WhatsappDispatch::Dispatched,
+                "failed" => WhatsappDispatch::Failed(reason.unwrap_or_else(|| "no reason given".into())),
+                _ => WhatsappDispatch::Unknown(reason.unwrap_or_else(|| "no reason given".into())),
+            };
+            let recorded = store.complete_whatsapp_outbox(action_id, &outcome)?;
+            println!("{}", serde_json::json!({"version": 1, "recorded": recorded}));
+        }
+    }
+    Ok(())
 }
 
 /// Owner-only policy commands (#1763). Never on a reasoner allowlist.
@@ -486,5 +643,135 @@ mod approve_tests {
         let out = approver.run_approve(&id).await;
         assert!(!matches!(out, ApprovalActionOutcome::ManualSendReady { .. }), "{out:?}");
         assert_ne!(store.get_action_with_email(&id).unwrap().unwrap().action.error_message.as_deref(), Some(augmentagent_store::MANUAL_SEND_PENDING));
+    }
+}
+
+#[cfg(test)]
+mod mac_sender_tests {
+    use super::*;
+    use augmentagent_approval_discord::ApprovalActionOutcome;
+    use augmentagent_store::ActionStatus;
+
+    const DM: &str = "14155550123@s.whatsapp.net"; // pii-ok synthetic
+    const GROUP: &str = "120363001234567890@g.us";
+
+    fn seed(store: &Store, jid: &str, draft: &str) -> String {
+        let email = augmentagent_store::Email {
+            message_id: format!("{}{jid}:9", history::THREAD_PREFIX),
+            thread_id: Some(format!("{}{jid}", history::THREAD_PREFIX)),
+            from: "Jane <+14155550123>".into(), // pii-ok synthetic
+            to: String::new(),
+            cc: String::new(),
+            attachments: vec![],
+            subject: "WhatsApp: Jane".into(),
+            body: "dinner?".into(),
+            date: "2026-11-01T12:00:00-04:00".into(),
+            account_entity_id: Some(history::ACCOUNT.into()),
+            platform: "whatsapp".into(),
+            kind: "dm".into(),
+        };
+        store.upsert_email(&email).unwrap();
+        store
+            .log_action(&email.message_id, email.thread_id.as_deref(), &email.from, &email.subject,
+                        Some(&email.body), Some(draft), ActionStatus::Pending)
+            .unwrap()
+    }
+
+    fn fx() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("d.db")).unwrap();
+        (dir, store)
+    }
+
+    async fn approve(sender: &MacSender, store: &Store, id: &str) -> ApprovalActionOutcome {
+        let row = store.get_action_with_email(id).unwrap().unwrap();
+        sender.deliver(store, id, &row).await
+    }
+
+    /// A fake Mac sender: claim → dispatched through the CLI ops.
+    fn fake_mac_sends(store: &Store) -> Vec<augmentagent_store::whatsapp_outbox::WhatsappOutboxItem> {
+        let mut sent = vec![];
+        while let Some(item) = store.claim_whatsapp_outbox().unwrap() {
+            outbox_command(store, &OutboxOp::Complete { action_id: item.action_id.clone(), status: "dispatched".into(), reason: None }).unwrap();
+            sent.push(item);
+        }
+        sent
+    }
+
+    #[tokio::test]
+    async fn approve_queues_one_send_for_a_healthy_mac_and_the_archive_confirms_it() {
+        let (_d, store) = fx();
+        outbox_command(&store, &OutboxOp::Heartbeat { error: None }).unwrap();
+        let id = seed(&store, DM, "yes, 7 works\n\n<!--aa:assumes\ndinner is on\n-->");
+        let mac = MacSender { enabled: true };
+        assert!(matches!(approve(&mac, &store, &id).await, ApprovalActionOutcome::Approved));
+        // A second Approve queues nothing.
+        assert!(matches!(approve(&mac, &store, &id).await, ApprovalActionOutcome::AlreadyResolved { .. }));
+        let sent = fake_mac_sends(&store);
+        assert_eq!(sent.len(), 1, "one send per approved action");
+        assert_eq!((sent[0].phone.as_str(), sent[0].body.as_str()), ("14155550123", "yes, 7 works")); // pii-ok synthetic
+        // Dispatched is not sent: the action waits for the archive.
+        assert_eq!(store.get_action_with_email(&id).unwrap().unwrap().action.status, "approved");
+        let pending = store.manual_sends_pending_for_thread(&format!("{}{DM}", history::THREAD_PREFIX)).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].1, "yes, 7 works");
+        assert!(store.confirm_manual_send(&id).unwrap());
+        assert_eq!(store.get_action_with_email(&id).unwrap().unwrap().action.status, "sent");
+    }
+
+    #[tokio::test]
+    async fn hand_off_when_disabled_stale_erroring_or_unaddressable() {
+        let (_d, store) = fx();
+        let manual = |o: &ApprovalActionOutcome| matches!(o, ApprovalActionOutcome::ManualSendReady { .. });
+        // Disabled.
+        outbox_command(&store, &OutboxOp::Heartbeat { error: None }).unwrap();
+        let id = seed(&store, DM, "a");
+        assert!(manual(&approve(&MacSender { enabled: false }, &store, &id).await));
+        // Never checked in / stale.
+        let (_d2, fresh) = fx();
+        let id = seed(&fresh, DM, "b");
+        assert!(manual(&approve(&MacSender { enabled: true }, &fresh, &id).await));
+        let (_d3, stale) = fx();
+        stale.record_whatsapp_sender_heartbeat(None).unwrap();
+        stale.with_conn(|c| c.execute("UPDATE whatsapp_sender_health SET heartbeat_at_ms = heartbeat_at_ms - 600000", [])).unwrap();
+        let id = seed(&stale, DM, "c");
+        assert!(manual(&approve(&MacSender { enabled: true }, &stale, &id).await));
+        // Reporting a missing Accessibility permission.
+        let (_d4, denied) = fx();
+        outbox_command(&denied, &OutboxOp::Heartbeat { error: Some("Accessibility permission missing".into()) }).unwrap();
+        let id = seed(&denied, DM, "d");
+        assert!(manual(&approve(&MacSender { enabled: true }, &denied, &id).await));
+        // A group has no phone to address.
+        let (_d5, group) = fx();
+        outbox_command(&group, &OutboxOp::Heartbeat { error: None }).unwrap();
+        let id = seed(&group, GROUP, "e");
+        assert!(manual(&approve(&MacSender { enabled: true }, &group, &id).await));
+        for s in [&store, &fresh, &stale, &denied, &group] {
+            assert_eq!(s.claim_whatsapp_outbox().unwrap(), None, "nothing queued on hand-off");
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_chats_are_never_queued() {
+        let (_d, store) = fx();
+        outbox_command(&store, &OutboxOp::Heartbeat { error: None }).unwrap();
+        store.deny_whatsapp_outbound(DM).unwrap();
+        let id = seed(&store, DM, "hi");
+        let out = approve(&MacSender { enabled: true }, &store, &id).await;
+        assert!(matches!(&out, ApprovalActionOutcome::Failed { message } if message.contains("allow-outbound")), "{out:?}");
+        assert_eq!(store.claim_whatsapp_outbox().unwrap(), None);
+        assert_eq!(store.get_action_with_email(&id).unwrap().unwrap().action.status, "pending");
+    }
+
+    #[test]
+    fn a_failed_mac_send_fails_the_action_for_a_manual_send() {
+        let (_d, store) = fx();
+        let id = seed(&store, DM, "hi");
+        assert!(store.queue_whatsapp_send(&id, "14155550123", "hi").unwrap()); // pii-ok synthetic
+        store.claim_whatsapp_outbox().unwrap().unwrap();
+        outbox_command(&store, &OutboxOp::Complete { action_id: id.clone(), status: "failed".into(), reason: Some("WhatsApp is not running".into()) }).unwrap();
+        let row = store.get_action_with_email(&id).unwrap().unwrap();
+        assert_eq!(row.action.status, "error");
+        assert!(row.action.error_message.unwrap().contains("Send it by hand"));
     }
 }

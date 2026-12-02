@@ -183,6 +183,9 @@ pub(crate) async fn apply(repo: &Path, request: &Request) -> Result<Value> {
     if issue["labels"].as_array().is_some_and(|labels|labels.iter().any(|label|label["name"]==MANUAL_ENGINEERING_LABEL || label.as_str()==Some(MANUAL_ENGINEERING_LABEL))) {
         return Err(refuse(3,"autoship-manual","manual engineering issues cannot be readopted"));
     }
+    if agent_claims::routed_away(&issue)==Some(agent_claims::RoutedAway::CiAgent) {
+        return Err(refuse(3,"ci-agent","issues owned by the CI agent cannot be readopted"));
+    }
     if !has_gave_up_label(&issue) {
         if let Some(hold)=owner_checkout_recovery::apply(repo,request,&principal).await? {
             return Ok(output(request,&principal,&hold,false));
@@ -288,7 +291,10 @@ elif a[:1]==['api'] and '/git/ref/heads/main' in a[1]: print((r/'main-head').rea
 elif a[:1]==['api'] and '/timeline?' in a[1]: print((r/'timeline.json').read_text())
 elif a[:1]==['api'] and '/issues?' in a[1]:
  i=json.loads((r/'issue.json').read_text());i['user']={'login':'controller'};i['author_association']='OWNER'
- print(json.dumps([i] if a[1].endswith('page=1') else []))
+ rows=[i] if i['state']=='open' else []
+ if os.environ.get('RECOVERY_CASE')=='qualification-bounced':
+  peer=dict(i);peer.update(number=8,state='open',labels=[]);rows.insert(0,peer)
+ print(json.dumps(rows if a[1].endswith('page=1') else []))
 elif a[:1]==['api'] and '/issues/' in a[1]: print((r/'issue.json').read_text())
 elif a[:2]==['issue','edit']:
  assert a[3:]==['--remove-label','agent-gave-up']
@@ -328,8 +334,8 @@ else: sys.exit(2)
     async fn owner_readoption_records_authority_and_preserves_protected_holds() {
         if std::env::var_os(CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new().prefix("readoption-").tempdir_in("/tmp").unwrap();
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("readoption-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(&gh, GH).unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -356,6 +362,15 @@ else: sys.exit(2)
         write("timeline.json", &json!(history(GIVE_UP_BLAST_RADIUS_NAMED, 1)));
         assert_eq!(refusal(apply(&root, &request("security")).await.unwrap_err()), "protected-hold");
         assert_eq!(edits(), "");
+
+        // An issue the CI agent owns is refused before any hold is examined.
+        let mut owned = issue(true);
+        owned["labels"].as_array_mut().unwrap().push(json!({"name":"ci-agent"}));
+        write("issue.json", &owned);
+        write("timeline.json", &json!(history(GIVE_UP_SCOPER_PREDICTS_REFUSAL, 1)));
+        assert_eq!(refusal(apply(&root, &request("ci-agent")).await.unwrap_err()), "ci-agent");
+        assert_eq!(edits(), "");
+        write("issue.json", &issue(true));
 
         // Write access is required before any state is read or recorded.
         std::fs::write(root.join("permission"), "READ").unwrap();
@@ -417,8 +432,8 @@ else: sys.exit(2)
         const DISCORD_CHILD: &str = "AUTOSHIP_DISCORD_READOPT_CHILD";
         if std::env::var_os(DISCORD_CHILD).is_none() {
             use std::os::unix::fs::PermissionsExt;
-            let root = tempfile::Builder::new().prefix("discord-readopt-").tempdir_in("/tmp").unwrap();
-            let root_path = root.path().canonicalize().unwrap();
+            let root = augmentagent_test_support::canonical_tempdir("discord-readopt-").unwrap();
+            let root_path = root.path().to_path_buf();
             let gh = root_path.join("gh.py");
             augmentagent_test_support::write_executable(&gh, GH).unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();

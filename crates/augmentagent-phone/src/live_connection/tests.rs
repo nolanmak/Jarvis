@@ -66,6 +66,106 @@ async fn queued_research_requests_a_spoken_acknowledgment_without_waiting_for_re
 }
 
 #[tokio::test]
+async fn a_rejected_result_reference_keeps_the_socket_usable_for_audio_and_the_next_question() {
+    const RESULT: &str = "Synthetic deadline is Tuesday at 5 PM.";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(started()).await.unwrap();
+        ws.send(Message::Text(
+            json!({"type":"session.delegation.created","event_id":"delegate-one","offset_ms":10,
+            "delegation":{"id":"del-slow","type":"delegation","target":"client"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let sent: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(sent["type"], "session.commentary.append");
+        assert_eq!(sent["delegation_id"], "del-slow");
+        assert_eq!(sent["content"], RESULT);
+        // The documented nonfatal envelope, with no provider body retained.
+        ws.send(Message::Text(json!({"type":"error","event_id":"evt-reject","error":{
+            "type":"invalid_request_error","code":null,"param":"delegation_id",
+            "client_event_id":sent["event_id"],"message":"Unknown client or Decision delegation."}})
+        .to_string().into())).await.unwrap();
+        let rerouted: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(rerouted["type"], "session.commentary.append");
+        assert!(rerouted["delegation_id"].is_null());
+        assert_eq!(rerouted["content"], RESULT);
+        assert_ne!(rerouted["event_id"], sent["event_id"]);
+        ws.send(Message::Text(
+            json!({"type":"session.commentary.appended","event_id":"evt-accept",
+            "client_event_id":rerouted["event_id"]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let audio: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(audio["type"], "session.input_audio.append");
+        ws.send(Message::Text(
+            json!({"type":"session.output_audio.delta","delta":audio["audio"]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({"type":"session.delegation.created","event_id":"delegate-two","offset_ms":900,
+            "delegation":{"id":"del-next","type":"delegation","target":"client"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let next: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(next["delegation_id"], "del-next");
+    });
+    let mut connection = LiveConnection::connect_to(&endpoint, "synthetic-key", "Speak briefly.")
+        .await
+        .unwrap();
+    assert!(matches!(
+        connection.next().await.unwrap(),
+        LiveInput::Delegation { .. }
+    ));
+    let event_id = connection.commentary("del-slow", RESULT).await.unwrap();
+    let LiveInput::Rejected(rejection) = connection.next().await.unwrap() else {
+        panic!("a documented rejection must not become a transport failure")
+    };
+    assert_eq!(rejection.repair_target(), Some(event_id.as_str()));
+    assert_eq!(rejection.category, "delegation_reference");
+    assert_eq!(rejection.command, "commentary");
+    assert_eq!(rejection.command_bytes, Some(RESULT.len()));
+    let rerouted = connection.prepare_commentary(None, RESULT).unwrap();
+    connection.send_prepared(rerouted).await.unwrap();
+    assert!(matches!(
+        connection.next().await.unwrap(),
+        LiveInput::CommentaryAccepted { .. }
+    ));
+    connection.send_audio(&[255; 160]).await.unwrap();
+    assert!(
+        matches!(connection.next().await.unwrap(), LiveInput::Audio(bytes) if bytes == vec![255;160])
+    );
+    assert!(matches!(
+        connection.next().await.unwrap(),
+        LiveInput::Delegation { .. }
+    ));
+    connection
+        .commentary("del-next", "Wednesday has a synthetic review at noon.")
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn socket_handshake_startup_audio_and_final_usage() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("ws://{}/", listener.local_addr().unwrap());

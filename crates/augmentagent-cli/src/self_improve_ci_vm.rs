@@ -6,6 +6,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const ADAPTER: &[u8] = include_bytes!("../../../scripts/ci-build-vm.py");
 const BUILD_VM: &[u8] = include_bytes!("../../../scripts/codex-build-vm.py");
+const SANDBOX: &[u8] = include_bytes!("../../../scripts/sandbox_backend.py");
+const WRAPPER: &[u8] = include_bytes!("../../../scripts/gvisor-wrapper.py");
 const PROXY: &[u8] = include_bytes!("../../../scripts/build-dependency-proxy.py");
 const SUPERVISOR: &[u8] = include_bytes!("../../../scripts/provider-supervisor.py");
 
@@ -223,6 +225,8 @@ impl Session {
         for (name, bytes) in [
             ("ci-build-vm.py", ADAPTER),
             ("codex-build-vm.py", BUILD_VM),
+            ("sandbox_backend.py", SANDBOX),
+            ("gvisor-wrapper.py", WRAPPER),
             ("build-dependency-proxy.py", PROXY),
             ("provider-supervisor.py", SUPERVISOR),
             ("ci-contract.py", RUNNER.as_bytes()),
@@ -237,7 +241,7 @@ impl Session {
         let cache_root = target.join("ci-vm");
         private_directory(&cache_root)?;
         let authority_sha256 = digest(&serde_json::to_vec(&serde_json::json!({
-            "runtime":digest(&runtime),"adapter":digest(ADAPTER),"build_vm":digest(BUILD_VM),"proxy":digest(PROXY),
+            "runtime":digest(&runtime),"adapter":digest(ADAPTER),"build_vm":digest(BUILD_VM),"sandbox":digest(SANDBOX),"wrapper":digest(WRAPPER),"proxy":digest(PROXY),
             "supervisor":digest(SUPERVISOR),"cache_bytes":limits.cache_bytes}))?);
         Ok(Self {
             directory: Some(directory),

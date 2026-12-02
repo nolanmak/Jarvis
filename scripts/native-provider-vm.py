@@ -387,9 +387,31 @@ def short_channel_endpoint():
         yield endpoint
 
 
+class CleanupUnverified(RuntimeError):
+    """The gVisor wrapper left no exact sandbox-proof (spec D7): the sandbox may remain."""
+
+
+def await_first_frame(process, reader, deadline_seconds):
+    """D4: the boot deadline under gVisor is the first frame arriving on stdout."""
+    deadline = time.monotonic() + deadline_seconds
+    with selectors.DefaultSelector() as selector:
+        selector.register(reader.fileno(), selectors.EVENT_READ)
+        while True:
+            if selector.select(0.05):
+                if not reader.peek(1):
+                    raise RuntimeError('native VM could not boot')
+                return
+            if process.poll() is not None:
+                raise RuntimeError('native VM could not boot')
+            if time.monotonic() > deadline:
+                raise TimeoutError('native VM channel admission timed out')
+
+
 class Channel:
-    def __init__(self, connection):
-        self.connection = connection
+    """JSON-line frames over a (reader, writer) pair of binary file objects."""
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
         self.lock = threading.Lock()
 
     def send(self, frame):
@@ -397,20 +419,27 @@ class Channel:
         if len(data) > MAX_FRAME:
             raise ValueError('native VM frame exceeds limit')
         with self.lock:
-            self.connection.sendall(data)
+            self.writer.write(data)
+            self.writer.flush()
 
     def receive(self):
-        with self.connection.makefile('rb') as stream:
-            while True:
-                raw = stream.readline(MAX_FRAME + 1)
-                if not raw:
-                    return
-                if len(raw) > MAX_FRAME or not raw.endswith(b'\n'):
-                    raise ValueError('invalid native VM frame')
-                frame = json.loads(raw)
-                if not isinstance(frame, dict) or not isinstance(frame.get('type'), str):
-                    raise ValueError('invalid native VM frame type')
-                yield frame
+        while True:
+            raw = self.reader.readline(MAX_FRAME + 1)
+            if not raw:
+                return
+            if len(raw) > MAX_FRAME or not raw.endswith(b'\n'):
+                raise ValueError('invalid native VM frame')
+            frame = json.loads(raw)
+            if not isinstance(frame, dict) or not isinstance(frame.get('type'), str):
+                raise ValueError('invalid native VM frame type')
+            yield frame
+
+    def close(self):
+        for stream in (self.reader, self.writer):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 def jwt_identity(token):
@@ -710,22 +739,27 @@ def runtime_seed(runtime, auth_file, auth_relative):
     return entries, original
 
 
-def boot_entries(config, job, seed, guest_source, gateway_source, cert_entries):
+def boot_entries(config, job, seed, guest_source, gateway_source, cert_entries, gvisor=False):
+    """The guest's entry list. Under gVisor (D5) there is no kernel boot: no console,
+    busybox, modules or /init, and gVisor mounts /proc and brings `lo` up itself."""
     entries = BootEntries()
-    directories = ('bootstrap', 'dev', 'proc', 'sys', 'tmp', 'modules', 'usr', 'etc', 'native',
+    directories = ('dev', 'proc', 'sys', 'tmp', 'usr', 'etc', 'native',
                    'home', 'home/worker', 'workspace', 'seed', 'root', 'root/control',
                    'run', 'run/native-provider-gateway')
+    if not gvisor:
+        directories = ('bootstrap', *directories[:4], 'modules', *directories[4:])
     for name in directories:
         mode = 0o700 if name.startswith('root') else 0o1777 if name == 'tmp' else 0o755
         entries.append((name, stat.S_IFDIR | mode, b'', 0, 0))
-    entries.append(('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1))
-    entries.append_input('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']))
-    for name in ('sh', 'mount', 'ip', 'insmod', 'poweroff', 'mkdir'):
-        entries.append(('bootstrap/' + name, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
+    if not gvisor:
+        entries.append(('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1))
+        entries.append_input('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']))
+        for name in ('sh', 'mount', 'ip', 'insmod', 'poweroff', 'mkdir'):
+            entries.append(('bootstrap/' + name, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
     for name in ('bin', 'sbin', 'lib', 'lib64'):
         entries.append((name, stat.S_IFLNK | 0o777, ('usr/' + name).encode(), 0, 0))
     commands = []
-    for index, raw in enumerate(config['modules']):
+    for index, raw in enumerate([] if gvisor else config['modules']):
         entries.append_input(f'modules/{index}.ko', stat.S_IFREG | 0o400, Path(raw))
         commands.append(f'insmod /modules/{index}.ko || poweroff -f')
     # Only this process-specific seed enters the guest; no host directory is
@@ -742,6 +776,8 @@ def boot_entries(config, job, seed, guest_source, gateway_source, cert_entries):
     entries.append(('root/job.json', stat.S_IFREG | 0o400, json.dumps(job).encode(), 0, 0))
     entries.append_input('root/guest.py', stat.S_IFREG | 0o400, guest_source)
     entries.append_input('root/native_provider_gateway.py', stat.S_IFREG | 0o400, gateway_source)
+    if gvisor:
+        return entries
     boot = '#!/bootstrap/sh\nexport PATH=/bootstrap:/usr/bin:/bin\nmount -t devtmpfs devtmpfs /dev\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\n' + '\n'.join(commands) + '''
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,nosuid,nodev runtime /usr || poweroff -f
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,nosuid,nodev provider /native || poweroff -f
@@ -949,21 +985,35 @@ def main(spec_path):
         guest_config, certificates = gateway_module.provision(spec['gateway'], private)
         job = {'argv': spec['argv'], 'environment': spec['environment'], 'uid': os.getuid(), 'gid': os.getgid(),
                'gateway': guest_config, 'mcp': bool(spec.get('mcp_argv')), 'auth_relative': spec['auth_relative']}
+        sandbox = vm.sandbox
+        gvisor = sandbox.version(config) == sandbox.GVISOR
+        if gvisor:
+            # D4: the guest runner's control channel is its own stdin/stdout.
+            job['transport'] = 'stdio'
         entries = boot_entries(config, job, seed, Path(__file__).with_name('native-provider-vm-guest.py'),
-                               Path(__file__).with_name('native-provider-gateway.py'), certificates)
-        image = private / 'initrd.gz'
-        write_boot_image(image, entries, vm.initrd)
-        command = vm.qemu_command(config, image, [('runtime', Path(spec['guest_runtime']), True), ('provider', binary, True)], None)
-        command[command.index('-serial') + 1] = 'null'
-        command.extend(['-device', 'virtio-serial-pci', '-chardev',
-                        f'socket,id=native,path={endpoint},server=on,wait=off', '-device',
-                        'virtserialport,chardev=native,name=org.jarvis.native.control'])
-        environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir']}
-        process = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                               Path(__file__).with_name('native-provider-gateway.py'), certificates, gvisor=gvisor)
+        if gvisor:
+            # The controller picks the sandbox dir so it can check sandbox-proof
+            # and delete by sandbox-id on kill paths (D7, v7 B3).
+            if not isinstance(spec.get('sandbox_directory'), str):
+                raise ValueError('native gVisor launch has no sandbox directory')
+            launch = sandbox.prepare(sandbox.Spec(
+                runtime=config, mode='native', entries=entries, memory_mb=config['memory_mb'],
+                private_dir=Path(spec['sandbox_directory']),
+                mounts=[('/usr', Path(spec['guest_runtime']), True), ('/native', binary, True)],
+                stdio={'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE, 'stderr': subprocess.DEVNULL},
+                environment={'PATH': '/usr/bin:/bin'}))
+        else:
+            launch = sandbox.prepare(sandbox.Spec(
+                runtime=config, mode='native', entries=entries, memory_mb=config['memory_mb'], private_dir=private,
+                mounts=[('runtime', Path(spec['guest_runtime']), True), ('provider', binary, True)],
+                stdio={'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL},
+                write_image=lambda path, items: write_boot_image(path, items, vm.initrd),
+                qemu_argv=vm.qemu_command, environment={'PATH': os.defpath}, channel_endpoint=endpoint))
+        process = sandbox.start(launch)
         bridge = None
         gateway = None
-        channel_socket = socket.socket(socket.AF_UNIX)
+        channel = None
         phase = 'channel_startup'
         frame_counts = {}
         admitted = False
@@ -973,18 +1023,9 @@ def main(spec_path):
         quiescence = None
         exit_code = None
         try:
-            deadline = time.monotonic() + 30
-            while True:
-                if process.poll() is not None:
-                    raise RuntimeError('native VM could not boot')
-                try:
-                    channel_socket.connect(str(endpoint))
-                    break
-                except (FileNotFoundError, ConnectionRefusedError):
-                    if time.monotonic() > deadline:
-                        raise TimeoutError('native VM channel admission timed out')
-                    time.sleep(0.02)
-            channel = Channel(channel_socket)
+            channel = Channel(*sandbox.channel(launch, process))
+            if gvisor:
+                await_first_frame(process, channel.reader, sandbox.BOOT_DEADLINE)
             diagnostic_path = Path(spec_path).parent / 'gateway-route-denials.jsonl' if spec.get('probe_route_diagnostics') is True else None
             gateway = gateway_module.HostGateway(spec['gateway'], channel.send, diagnostic_path=diagnostic_path,
                 refresh_checkpoint=refresh_checkpoint)
@@ -997,10 +1038,7 @@ def main(spec_path):
                     channel.send({'type': 'mcp_end'})
                 threading.Thread(target=bridge_output, daemon=True).start()
                 def bridge_failed():
-                    try:
-                        channel_socket.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+                    sandbox.abort_channel(channel.reader, channel.writer)
                 def bridge_write(data):
                     bridge.stdin.write(data)
                     bridge.stdin.flush()
@@ -1130,6 +1168,8 @@ def main(spec_path):
             process.wait(timeout=10)
             if process.returncode:
                 raise RuntimeError('native VM shutdown failed')
+            if not sandbox.cleanup_proven(launch):
+                raise CleanupUnverified('native sandbox cleanup could not be verified')
             phase = 'publish_generation'
             generation = publish_runtime_generation(gateway, spec, staging, state, original_auth, credential_lock)
             atomic(state / 'complete.json', json.dumps({'version': 1, 'exit_code': exit_code,
@@ -1172,7 +1212,8 @@ def main(spec_path):
         finally:
             if gateway is not None:
                 gateway.close()
-            channel_socket.close()
+            if channel is not None:
+                channel.close()
             os.close(lock_fd)
             if bridge is not None:
                 bridge.terminate()
@@ -1188,6 +1229,13 @@ def main(spec_path):
                     child.wait()
             if credential_lock is not None:
                 os.close(credential_lock)
+            if launch.sandbox_dir is not None and process.poll() is not None:
+                # Kill path: the wrapper may have died before its delete, so delete by
+                # the recorded sandbox id (B3). The bundle holds the job and seed; only a
+                # proven-deleted sandbox lets it go, otherwise it stays for retention.
+                sandbox.recover(launch)
+                if sandbox.cleanup_proven(launch):
+                    shutil.rmtree(launch.sandbox_dir / 'bundle', ignore_errors=True)
 
 
 def entry(spec_path):
@@ -1195,8 +1243,8 @@ def entry(spec_path):
         return main(spec_path)
     except Exception as error:
         # Only a fixed exception category is safe; messages may contain secrets.
-        category = type(error).__name__
-        if category not in {'JSONDecodeError','ValueError','RuntimeError','TimeoutError','OSError','BrokenPipeError','FileNotFoundError','PermissionError','ChildProcessError','CalledProcessError'}:
+        category = 'cleanup_unverified' if isinstance(error, CleanupUnverified) else type(error).__name__
+        if category not in {'JSONDecodeError','ValueError','RuntimeError','TimeoutError','OSError','BrokenPipeError','FileNotFoundError','PermissionError','ChildProcessError','CalledProcessError','cleanup_unverified'}:
             category = 'BoundaryFailure'
         diagnostic = {'native_vm_failure': category}
         if isinstance(error, OSError) and isinstance(error.errno, int):

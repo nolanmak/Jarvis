@@ -9,12 +9,15 @@
 // src/dashboard-server.ts) and both routers (UI + /api/v1) share one
 // implementation:
 //
-//   - getBindHost():        bind 127.0.0.1 by default, AUGMENTAGENT_BIND_HOST knob.
+//   - getBindHost():        bind 127.0.0.1 by default, AUGMENTAGENT_BIND_HOST knob;
+//                           refuses non-loopback unless AUGMENTAGENT_ALLOW_PUBLIC_BIND=1.
 //   - getDashboardPort():   single source for the port.
 //   - resolveApiKey():      fail-closed local mode — load or generate+persist a
 //                           key on first run and log it once.
-//   - requireAuth:          local browser access; key/session for other clients.
-//   - loginHandler:         exchanges a valid key for a session cookie.
+//   - requireAuth:          local browser access; key/session for other clients,
+//                           or key/Access JWT when Access mode is on (#2708).
+//   - loginHandler:         exchanges a valid key for a session cookie (off in
+//                           Access mode).
 //   - hostOriginGuard:      Host allow-list (anti DNS-rebinding) + Origin/Referer
 //                           allow-list on state-changing methods (anti CSRF).
 //   - contentSecurityPolicy: strict CSP header.
@@ -22,6 +25,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import type { Request, Response, NextFunction } from "express";
 import { getConfig, setConfig } from "./db";
+import { accessConfigFromEnv, jwtKid, JwksCache, JwksUnavailableError, verifyAccessJwt, type AccessConfig } from "./web/cfAccess";
 
 export const MODE = (process.env.MODE || "local").toLowerCase();
 
@@ -35,10 +39,29 @@ export function getDashboardPort(): number {
   return parseInt(process.env.DASHBOARD_PORT || "3000", 10);
 }
 
-/** Bind 127.0.0.1 by default; overridable for split-mode behind a reverse
- *  proxy/TLS. Never silently binds 0.0.0.0 just because PORT was set. */
+/** Bind 127.0.0.1 by default. A non-loopback AUGMENTAGENT_BIND_HOST throws
+ *  unless AUGMENTAGENT_ALLOW_PUBLIC_BIND=1 is set. */
+// D8: cloudflared reaches the app over loopback, so a non-loopback bind is a
+// config mistake that exposes the dashboard to the LAN. Fail loudly at startup.
+function isLoopbackHost(host: string): boolean {
+  if (host.toLowerCase() === "localhost" || host === "::1") return true;
+  const octets = host.split(".");
+  return (
+    octets.length === 4 &&
+    octets[0] === "127" &&
+    octets.every((o) => /^\d{1,3}$/.test(o) && Number(o) <= 255)
+  );
+}
+
 export function getBindHost(): string {
-  return process.env.AUGMENTAGENT_BIND_HOST || DEFAULT_HOST;
+  const host = process.env.AUGMENTAGENT_BIND_HOST || DEFAULT_HOST;
+  if (isLoopbackHost(host) || process.env.AUGMENTAGENT_ALLOW_PUBLIC_BIND === "1") {
+    return host;
+  }
+  throw new Error(
+    `Refusing to bind non-loopback host "${host}". Set AUGMENTAGENT_BIND_HOST to ` +
+      `127.0.0.1 (or ::1/localhost), or set AUGMENTAGENT_ALLOW_PUBLIC_BIND=1 to override.`
+  );
 }
 
 // --- API key: fail-closed local mode -------------------------------------
@@ -166,9 +189,141 @@ function isLocalBrowser(req: Request): boolean {
   return true;
 }
 
+// --- Access mode (spec D6) -------------------------------------------------
+//
+// When AUGMENTAGENT_CF_ACCESS_{AUD,TEAM_DOMAIN,EMAILS} are all set, a request
+// needs a valid Cf-Access-Jwt-Assertion, the API key, or the loopback admit.
+// The session cookie and /login are off. Partial config refuses to start.
+
+/** True when Access mode is on (all AUGMENTAGENT_CF_ACCESS_* set). */
+export function accessModeEnabled(): boolean {
+  return accessConfigFromEnv(process.env) !== null;
+}
+
+/** Call at startup; throws on partial Access config. */
+export function assertAccessConfig(): void {
+  accessConfigFromEnv(process.env);
+}
+
+let accessJwks: { teamDomain: string; cache: JwksCache } | null = null;
+
+function jwksFor(teamDomain: string): JwksCache {
+  if (!accessJwks || accessJwks.teamDomain !== teamDomain) {
+    accessJwks = { teamDomain, cache: new JwksCache({ teamDomain }) };
+  }
+  return accessJwks.cache;
+}
+
+/** Drop cached Access keys (tests). */
+export function resetAccessJwksCache(): void {
+  accessJwks = null;
+}
+
+/** Why a presented Access token was refused (for the log and the 403 page). */
+interface AccessRejection {
+  reason: string;
+  email?: string;
+}
+
+// One log line per reason per window: a redirect loop or a scanner replaying a
+// bad token must not flood stderr.
+const REJECT_LOG_WINDOW_MS = 10_000;
+const rejectLoggedAt = new Map<string, number>();
+
+function logAccessRejection(req: Request, why: AccessRejection): void {
+  const now = Date.now();
+  const last = rejectLoggedAt.get(why.reason) ?? 0;
+  if (now - last < REJECT_LOG_WINDOW_MS) return;
+  rejectLoggedAt.set(why.reason, now);
+  const who = why.email ? ` email=${why.email}` : "";
+  console.warn(`[security] Access token rejected: reason=${why.reason}${who} ${req.method} ${req.path}`);
+}
+
+/** Reset the rejection log throttle (tests). */
+export function resetAccessRejectLog(): void {
+  rejectLoggedAt.clear();
+}
+
+const REJECT_PAGE_REASONS: Record<string, string> = {
+  email: "this email is not on Jarvis's allow list (AUGMENTAGENT_CF_ACCESS_EMAILS)",
+  aud: "the token is for a different Access application (AUGMENTAGENT_CF_ACCESS_AUD)",
+  iss: "the token comes from a different Access team (AUGMENTAGENT_CF_ACCESS_TEAM_DOMAIN)",
+  signature: "the token signature did not verify",
+  unknown_kid: "the token was signed with a key Access does not publish",
+  alg: "the token uses an unexpected algorithm",
+  malformed: "the token is malformed",
+};
+
+function htmlEscape(s: string): string {
+  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+/** A rejected top-level navigation goes to the Access login; everything else
+ *  (API, htmx, SSE) gets 401 JSON so the page can reload through the login.
+ *  When Access already admitted the browser but Jarvis refuses its token
+ *  (`why` set, other than an expired token), a redirect would just come
+ *  straight back: an endless loop. The navigation gets a 403 page that says
+ *  why instead, and the refusal is logged. */
+function rejectAccess(req: Request, res: Response, cfg: AccessConfig, why?: AccessRejection): void {
+  if (why) logAccessRejection(req, why);
+  const navigate =
+    req.header("sec-fetch-mode") === "navigate" &&
+    !req.header("hx-request") &&
+    !(req.header("accept") || "").includes("text/event-stream");
+  const renewable = !why || why.reason === "expired" || why.reason === "not_yet_valid";
+  if (navigate && renewable) {
+    const host = (req.header("host") || "").toLowerCase();
+    res.redirect(302, `https://${cfg.teamDomain}/cdn-cgi/access/login/${host}`);
+    return;
+  }
+  if (navigate && why) {
+    const as = why.email ? ` as <b>${htmlEscape(why.email)}</b>` : "";
+    const detail = REJECT_PAGE_REASONS[why.reason] ?? why.reason;
+    res
+      .status(403)
+      .type("html")
+      .send(
+        `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+          `<title>Jarvis: sign-in refused</title><body style="font:16px system-ui;max-width:560px;margin:15vh auto;padding:0 20px">` +
+          `<h1 style="font-size:20px">Signed in${as}, but Jarvis refused it</h1>` +
+          `<p>Cloudflare Access let you in, but Jarvis rejected the token: ${htmlEscape(detail)}.</p>` +
+          `<p><a href="https://${htmlEscape(cfg.teamDomain)}/cdn-cgi/access/logout">Sign out of Access</a> and try another account.</p>`,
+      );
+    return;
+  }
+  res.status(401).json({ error: "authentication required" });
+}
+
+function requireAccessJwt(req: Request, res: Response, next: NextFunction, cfg: AccessConfig): void {
+  const token = (req.header("cf-access-jwt-assertion") || "").trim();
+  const kid = token ? jwtKid(token) : null;
+  if (!kid) {
+    // No token at all (a bot, or a request that never went through Access):
+    // the normal login redirect, not logged. A token without a kid is logged.
+    rejectAccess(req, res, cfg, token ? { reason: "malformed" } : undefined);
+    return;
+  }
+  jwksFor(cfg.teamDomain)
+    .keysFor(kid)
+    .then((keys) => {
+      const result = verifyAccessJwt(token, { ...cfg, now: Date.now(), keys });
+      if (result.ok) next();
+      else rejectAccess(req, res, cfg, { reason: result.reason, email: result.email });
+    })
+    .catch((err) => {
+      if (err instanceof JwksUnavailableError) {
+        console.warn(`[security] ${err.message}`);
+        res.status(503).json({ error: "access keys unavailable" });
+        return;
+      }
+      next(err);
+    });
+}
+
 /** Auth middleware applied to BOTH routers. Accepts a Bearer/x-api-key header
- *  (machine clients) OR a valid signed session cookie (browser). Fail-closed:
- *  remote and machine requests always need credentials; local browsers do not. */
+ *  (machine clients) OR a valid signed session cookie (browser), or in Access
+ *  mode a valid Access JWT instead of the cookie. Fail-closed: remote and
+ *  machine requests always need credentials; local browsers do not. */
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   if (isLocalBrowser(req)) {
     next();
@@ -179,6 +334,12 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   const token = bearerToken(req);
   if (token && constantTimeEqual(token, key)) {
     next();
+    return;
+  }
+
+  const access = accessConfigFromEnv(process.env);
+  if (access) {
+    requireAccessJwt(req, res, next, access);
     return;
   }
 
@@ -204,13 +365,17 @@ export function loginPageHandler(req: Request, res: Response): void {
     res.redirect("/");
     return;
   }
+  if (accessConfigFromEnv(process.env)) {
+    res.status(404).json({ error: "cookie login is off in Access mode" });
+    return;
+  }
   res
     .status(200)
     .type("html")
     .send(
       "<!doctype html><meta charset=utf-8>" +
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'\">" +
-        "<title>AugmentAgent login</title>" +
+        "<title>Jarvis login</title>" +
         "<form method=post action=/login>" +
         "<p>Dashboard API key:</p>" +
         "<input name=key type=password autofocus style='width:24rem'>" +
@@ -220,6 +385,10 @@ export function loginPageHandler(req: Request, res: Response): void {
 }
 
 export function loginSubmitHandler(req: Request, res: Response): void {
+  if (accessConfigFromEnv(process.env)) {
+    res.status(404).json({ error: "cookie login is off in Access mode" });
+    return;
+  }
   const provided = String((req.body && req.body.key) || "").trim();
   const key = resolveApiKey();
   if (!provided || !constantTimeEqual(provided, key)) {
@@ -306,20 +475,18 @@ export function hostOriginGuard(req: Request, res: Response, next: NextFunction)
 
 // --- Content-Security-Policy ---------------------------------------------
 //
-// Strict policy. The EJS views load htmx from unpkg, so that origin is allowed
-// explicitly under script-src (per #297: "allow the unpkg origin explicitly in
-// CSP" when self-hosting isn't trivial). 'unsafe-inline' is permitted for style
-// only because the views use inline style attributes; scripts are otherwise
-// locked to 'self' + unpkg. To self-host later, drop unpkg here and vendor the
-// htmx bundle into public/.
+// Strict policy. htmx and its SSE extension are vendored into public/vendor/
+// (see public/vendor/VERSIONS.md), so scripts load from 'self' only.
+// 'unsafe-inline' is permitted for style only because the views use inline
+// style attributes.
 export function contentSecurityPolicy(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader(
     "Content-Security-Policy",
     [
       "default-src 'self'",
-      "script-src 'self' https://unpkg.com",
+      "script-src 'self'",
       "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data:",
+      "img-src 'self' data: blob:",
       "connect-src 'self'",
       "font-src 'self' data:",
       "frame-ancestors 'none'",

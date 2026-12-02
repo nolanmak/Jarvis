@@ -113,6 +113,14 @@ the AWS CLI and explicit `--s3-bucket YOUR_PRIVATE_BUCKET`, optionally with
 the repo. Attachments already exported without S3 are not retroactively uploaded
 by this command; `backfill.py` covers earlier history.
 
+HEIC and HEIF photos (the iPhone default) are uploaded as JPEG copies, because
+the drafting models cannot open HEIC. The conversion uses macOS `sips`; if it
+fails, the original file is uploaded unchanged. Photos uploaded before this
+was added stay HEIC. Jarvis converts those older objects to a temporary,
+readable JPEG when it fetches them for chat or drafting. On Linux, make
+`heif-convert` (provided by Ubuntu's `libheif-examples` package) available on
+the Jarvis service's PATH. On macOS, Jarvis uses the built-in `sips`.
+
 ### Setting up the bucket
 
 Attachment upload is opt-in and needs a private bucket plus credentials that can
@@ -286,6 +294,23 @@ one SSH connection for two minutes. Logs go to
 `~/Library/Logs/augmentagent/imessage-send.log`. Uninstall with
 `python3 scripts/imessage/schedule.py --job send --uninstall`.
 
+### Keeping the Mac checkout current
+
+The Mac jobs run straight from this checkout, and the Linux auto-updater never
+touches it. Install the updater so fixes merged to `main` reach the Mac:
+
+```sh
+python3 scripts/imessage/schedule.py --job update --interval 5
+```
+
+Every 5 minutes it fast-forwards the checkout to `origin/main`. It never
+rebases, resets or discards work. A checkout that is off `main`, has edits to
+tracked files, or has diverged is left alone, and the reason is logged. When
+`scripts/imessage` changes it restarts the long-running owner-capture job; the
+send job picks up new code on its next 15-second run. Each run's result and
+commit are written to `~/.local/state/augmentagent/mac-update/mac-update.json`,
+and the log is `~/Library/Logs/augmentagent/mac-update.log`.
+
 End-to-end latency is the exporter interval plus the agent poll interval for
 the card, then the send interval once you approve.
 
@@ -309,10 +334,28 @@ the card, then the send interval once you approve.
 ### Limits
 
 - iMessage conversations, text only. SMS and RCS conversations are
-  refused. Group chats need a `chat_guid` in the bundle index (written by
+  refused unless SMS/RCS sending is on (see below). Group chats need a `chat_guid` in the bundle index (written by
   this exporter, not by older jobs) and their own `allow-outbound` entry;
   a group without a `chat_guid` still gets a card, but Approve is refused.
   Compose is 1:1 only.
+
+### SMS and RCS conversations (#2283)
+
+Threads with people who do not use iMessage (Android phones) are SMS or RCS.
+The Mac sends them through the paired iPhone, so this needs:
+
+1. On the iPhone: Settings > Apps > Messages > Text Message Forwarding, with
+   the Mac that runs the sender turned on.
+2. On the agent: `AUGMENTAGENT_IMESSAGE_SMS_ENABLED=1`.
+
+While either is missing, SMS/RCS threads get no reply cards, and compose and
+Approve refuse them with a message naming both steps. With both in place
+they work like iMessage threads: the same allowlists, owner approval and
+at-most-once outbox. The card names the service ("SMS (Android): <name>" on
+a reply card, "New message · SMS (Android)" on a compose card) so you see it
+before approving, and the sender uses that service's account in Messages.
+Which service a thread uses follows its latest message, so a thread that
+moved to iMessage is sent as iMessage.
 
 ### Group chats (#1738)
 
@@ -347,18 +390,32 @@ Approve queues the text through the same outbox and Mac sender.
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "running ten minutes late" --post
 augmentagent imessage compose --to +15555550100 --body-file - --post < message.txt
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "hi"            # preview only
+augmentagent imessage compose --to "#Trip planning" --body "running late" --post                     # a group chat
+augmentagent imessage compose --chat-guid "any;+;chat123456789" --body "running late" --post          # same, by GUID
+augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --to "Sam" --body "hi both" --post  # the group of exactly Jane and Sam
+augmentagent imessage compose --to "imessage:chat123456789" --body "running late" --post              # a group by thread id
 ```
 
 `--to` takes a person from the wiki (full or first name, or page slug, matched
 against the explicit `imessage:` identities on `people/*.md`), an E.164
-phone number, or an Apple-ID email. Resolution fails closed, and every refusal
-names what to do:
+phone number, an Apple-ID email, or `#<group title>` for an existing iMessage
+group chat (`--chat-guid <guid>` picks one of several groups sharing a title).
+Repeat `--to` to name a group by its members: it resolves to the one existing
+group whose members are exactly those people (in any order); a group's thread
+id (`imessage:chat…`) also addresses it (#3174). A new group is never started:
+create it in Messages on the Mac first.
+The group card lists its members; Approve sends to the group's exported chat
+GUID, the same way a group reply does. Resolution fails closed, and every
+refusal names what to do:
 
 - a name matching several people lists them and stores nothing;
 - a person with no explicit iMessage identity in the wiki is refused;
 - the handle must already have a 1:1 `iMessage` conversation in the bundle
-  (SMS, RCS and group chats are refused; a person you have never texted from
-  the Mac is refused until you have);
+  (SMS and RCS are refused; a person you have never texted from the Mac is
+  refused with "text them once from the Mac, then re-run");
+- a group must match exactly one exported iMessage group with a chat GUID
+  (two groups with the same title are listed with their GUIDs; a group with no
+  exported GUID, or an SMS/RCS group, is refused);
 - the conversation must be on `allow-outbound`, and
   `AUGMENTAGENT_IMESSAGE_SEND_ENABLED=1` must be set.
 

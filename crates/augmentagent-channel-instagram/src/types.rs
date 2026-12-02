@@ -16,7 +16,7 @@
 //! The `instagram:` prefix on `account_entity_id` is how the approver in
 //! `augmentagent-cli` knows to route send requests via the Instagram client.
 
-use augmentagent_store::Email;
+use augmentagent_store::{ConversationKind, Email};
 
 /// The `instagram:` prefix on `Email::account_entity_id` that distinguishes
 /// Instagram-sourced rows from Gmail/LinkedIn rows in sqlite.
@@ -33,6 +33,9 @@ pub struct Dm {
     pub peer_name: String,
     /// Instagram numeric user id ("pk") of the peer.
     pub peer_pk: String,
+    /// Display name of the member who sent *this* item. In a group thread
+    /// that is not the thread's peer (#1721).
+    pub sender_name: String,
     /// Who sent this message — if equal to your own pk, it's an outbound
     /// message you sent and we don't triage it.
     pub sender_pk: String,
@@ -43,6 +46,10 @@ pub struct Dm {
     /// usable text. These route to a Discord flag card, not the triage
     /// pipeline (#18).
     pub media_only: bool,
+    /// The thread's own group/1:1 statement, or `None` when the payload
+    /// stated neither. Persisted with the row so the teammate-coverage rule
+    /// (#1700) never has to infer it (#1721).
+    pub conversation_kind: Option<ConversationKind>,
 }
 
 impl Dm {
@@ -55,9 +62,12 @@ impl Dm {
     /// Convert to the store's generic `Email`. `my_ds_user_id` is the user's
     /// own numeric id, stored in `account_entity_id` under an `instagram:`
     /// prefix so the approver can route sends correctly.
+    /// `from` names the member who sent this item, not the thread's peer: in
+    /// a group thread they differ, and the teammate-coverage rule (#1700)
+    /// reads `from` as the sender (#1721).
     pub fn into_email(self, my_ds_user_id: &str) -> Email {
-        let from = format!("{} <instagram:{}>", self.peer_name, self.peer_pk);
-        let subject = format!("[Instagram DM from {}]", self.peer_name);
+        let from = format!("{} <instagram:{}>", self.sender_name, self.sender_pk);
+        let subject = format!("[Instagram DM from {}]", self.sender_name);
         let date = ms_to_rfc3339(self.timestamp_ms);
         Email {
             attachments: Vec::new(),
@@ -165,12 +175,14 @@ mod tests {
             thread_id: "340282".into(),
             peer_name: "Tony Siu".into(),
             peer_pk: "123".into(),
+            sender_name: "Tony Siu".into(),
             sender_pk: "123".into(),
             text: "hey, free thursday?".into(),
             timestamp_ms: 1_715_900_000_000,
             media_only: false,
+            conversation_kind: Some(ConversationKind::OneToOne),
         };
-        let email = dm.into_email("456");
+        let email = dm.clone().into_email("456");
         assert_eq!(email.message_id, "289123");
         assert_eq!(email.thread_id.as_deref(), Some("340282"));
         assert!(email.from.contains("Tony Siu"));
@@ -181,6 +193,19 @@ mod tests {
         assert_eq!(email.platform, "instagram");
         assert_eq!(email.kind, "dm");
         assert!(is_instagram_email(&email));
+
+        // #1721 — in a group thread the item's sender is not the thread's
+        // peer, and the row must name the sender.
+        let group = Dm {
+            sender_name: "Mel Ruiz".into(),
+            sender_pk: "789".into(),
+            conversation_kind: Some(ConversationKind::Group),
+            ..dm
+        };
+        let email = group.into_email("456");
+        assert_eq!(email.from, "Mel Ruiz <instagram:789>");
+        assert_eq!(email.subject, "[Instagram DM from Mel Ruiz]");
+        assert_eq!(email.thread_id.as_deref(), Some("340282"), "still the one thread");
     }
 
     #[test]
@@ -208,10 +233,12 @@ mod tests {
             thread_id: "t".into(),
             peer_name: "Tony".into(),
             peer_pk: "123".into(),
+            sender_name: "Me Self".into(),
             sender_pk: "456".into(),
             text: "hi".into(),
             timestamp_ms: 0,
             media_only: false,
+            conversation_kind: None,
         };
         assert!(dm.is_outbound("456"));
         assert!(!dm.is_outbound("123"));
