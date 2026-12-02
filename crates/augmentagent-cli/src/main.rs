@@ -1833,6 +1833,14 @@ enum PersonOp {
     /// #927 — on demand, the scan the daemon also runs after every iMessage
     /// poll: a card per high-confidence duplicate. Writes nothing until Approve.
     ProposeMerges,
+    /// #3183 — list likely duplicate person pages: pages sharing a normalized
+    /// identity (strong) and nickname + surname matches (suggestion). Reports
+    /// only; merging stays explicit (`person merge`).
+    Duplicates {
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5580,6 +5588,11 @@ async fn main() -> Result<()> {
         Cmd::Person { ref op } => match op {
             PersonOp::Merge { from, into, apply } => {
                 run_person_merge(&cli, store, from, into, *apply)?;
+                Ok(())
+            }
+            PersonOp::Duplicates { json } => {
+                let wiki = cli.wiki_dir.as_deref().context("--wiki-dir is required")?;
+                print!("{}", person_duplicates_report(wiki, *json)?);
                 Ok(())
             }
             PersonOp::ProposeMerges => {
@@ -18461,6 +18474,27 @@ fn high_confidence_merge_candidates(wiki_dir: &Path) -> Result<Vec<(String, Stri
     Ok(pairs)
 }
 
+/// #3183 — `person duplicates`: the report as text (one group per line) or
+/// JSON. Reads the wiki only.
+fn person_duplicates_report(wiki_dir: &Path, json: bool) -> Result<String> {
+    let layout = augmentagent_wiki::WikiLayout::new(wiki_dir.to_path_buf());
+    let index = augmentagent_wiki::IdentityIndex::build(&layout)?;
+    let groups = augmentagent_wiki::find_duplicates(&index);
+    if json {
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&groups)?));
+    }
+    let mut out = String::new();
+    for g in &groups {
+        let evidence = match g.evidence {
+            augmentagent_wiki::Evidence::Strong => "strong",
+            augmentagent_wiki::Evidence::Suggestion => "suggestion",
+        };
+        out.push_str(&format!("{evidence}\t{}\t{}\n", g.slugs.join(", "), g.reasons.join("; ")));
+    }
+    out.push_str(&format!("{} group(s); merge with `augmentagent person merge`\n", groups.len()));
+    Ok(out)
+}
+
 /// #927 — a first pass over a 1,300-page wiki must not bury the channel.
 const MAX_MERGE_CARDS_PER_SCAN: usize = 5;
 
@@ -19017,7 +19051,9 @@ async fn run_backfill_signatures(
     min_confidence: f64,
     apply: bool,
 ) -> Result<()> {
-    use augmentagent_wiki::{merge_person_page, slug_from_email, WikiLayout};
+    use augmentagent_wiki::{
+        get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, WikiLayout,
+    };
 
     let wiki_root = cli
         .wiki_dir
@@ -19025,6 +19061,7 @@ async fn run_backfill_signatures(
         .context("--wiki-dir is required for signature backfill")?;
     let layout = WikiLayout::new(wiki_root);
     layout.bootstrap().context("wiki bootstrap")?;
+    let mut index = IdentityIndex::build(&layout).context("wiki identity index")?;
     let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
     // Resolve --since (default 180d ago) to an epoch-ms lower bound.
@@ -19089,8 +19126,10 @@ async fn run_backfill_signatures(
             noop += 1;
             continue;
         }
-
-        let path = layout.people_dir().join(format!("{slug}.md"));
+        // #3183: resolve before create. The sender's address (or a signature
+        // phone) already on a page under another slug selects that page.
+        let patch = patch.identity("email", &from);
+        let path = get_or_create_person(&layout, &mut index, &patch, &slug).path;
         let existing = std::fs::read_to_string(&path).ok();
 
         // #120 — gate new-page creation: if there's no existing page AND
@@ -24734,6 +24773,41 @@ mod linkedin_composed_card_dispatch_tests {
         .await
         .expect("a draft-only run needs no credentials");
         assert_eq!(row_counts(&store), (0, 0));
+    }
+}
+
+/// #3183 — `person duplicates` reports, never merges.
+#[cfg(test)]
+mod person_duplicates_tests {
+    use super::*;
+
+    #[test]
+    fn report_lists_strong_and_suggested_groups_and_writes_nothing() {
+        let wiki = tempfile::TempDir::new().unwrap();
+        let people = wiki.path().join("people");
+        std::fs::create_dir_all(&people).unwrap();
+        let page = |slug: &str, name: &str, ids: &str| {
+            let body = format!("---\nkind: person\nidentities:\n{ids}\n---\n\n# {name}\n");
+            std::fs::write(people.join(format!("{slug}.md")), body).unwrap();
+        };
+        page("14155550123", "14155550123", "  phone: ['14155550123']");
+        page("pat-doe", "Pat Doe", "  phone: ['+1 415-555-0123']");
+        page("matt-elder", "Matt Elder", "  email: [matt@example.org]");
+        page("matthew-elder", "Matthew Elder", "  email: [matthew@example.com]");
+        let before: Vec<_> = std::fs::read_dir(&people).unwrap().map(|e| e.unwrap().path()).collect();
+
+        let text = person_duplicates_report(wiki.path(), false).unwrap();
+        assert!(text.contains("strong\t14155550123, pat-doe\tphone:+14155550123"), "{text}");
+        assert!(text.contains("suggestion\tmatt-elder, matthew-elder\tname: Matt Elder ~ Matthew Elder"), "{text}");
+        assert!(text.ends_with("2 group(s); merge with `augmentagent person merge`\n"), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&person_duplicates_report(wiki.path(), true).unwrap()).unwrap();
+        assert_eq!(json[0]["evidence"], "strong");
+        assert_eq!(json[1]["evidence"], "suggestion");
+
+        let after: Vec<_> = std::fs::read_dir(&people).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(before.len(), after.len());
     }
 }
 
