@@ -58,6 +58,8 @@ const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   turn_conflict: "That message was already sent with different text.",
   already_resolved: "Already resolved elsewhere.",
   text_too_large: "Message is over 32 KiB.",
+  file_too_large: "That file is over 20 MB.",
+  upload_not_found: "That file is no longer available.",
   thread_busy: "Jarvis is still working on this thread. Try again in a moment.",
   jarvis_offline: "Jarvis is offline right now.",
   web_disabled: "Jarvis web chat is not enabled on this server.",

@@ -49,6 +49,9 @@ enum Op {
         thread_id: String,
         turn_id: String,
         text: String,
+        /// Staged composer uploads (`web_attachments`), in order.
+        #[serde(default)]
+        attachments: Vec<String>,
     },
     #[serde(rename = "turn.cancel")]
     TurnCancel { turn_id: String },
@@ -149,8 +152,9 @@ impl WebSurface {
                 thread_id,
                 turn_id,
                 text,
+                attachments,
             } => {
-                let submitted = self.runner.submit(&thread_id, &turn_id, &text)?;
+                let submitted = self.runner.submit_with(&thread_id, &turn_id, &text, &attachments)?;
                 json!({"turn_id": turn_id, "status": submitted.status.as_str()})
             }
             Op::TurnCancel { turn_id } => {
@@ -455,11 +459,12 @@ pub fn start(
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let handler = query(wiki.clone());
-    let runner = WebTurnRunner::with_commands(
+    let runner = WebTurnRunner::with_commands_and_uploads(
         Arc::clone(&store),
         handler,
         cwd.display().to_string(),
         commands,
+        Some(crate::web_attachments::upload_dir(&path)),
     );
     let surface = Arc::new(WebSurface::with_viewer(store, runner, actions, conversations));
     tracing::info!(socket = %path.display(), "Jarvis Dashboard web surface listening");
@@ -607,6 +612,9 @@ mod tests {
         assert_eq!(read["ok"], true, "{read}");
         assert_eq!(read["conversation"]["action_id"], action.as_str());
         assert_eq!(read["conversation"]["draft_body"], "hello");
+        let attached = json!({"v":1,"op":"turn.submit","thread_id":id,"turn_id":"t4","text":"hi",
+            "attachments":["0f8fad5b-d9cb-469f-a165-70867728950e"]});
+        assert_eq!(code(call(&surface, attached).await), "bad_request", "no upload dir, no attachments");
         let extra = json!({"v":1,"op":"thread.create","colour":"red"});
         assert_eq!(code(call(&surface, extra).await), "bad_request");
         let archived = json!({"v":1,"op":"thread.set","thread_id":id,"archived":true});

@@ -4164,6 +4164,34 @@
     "evidence": null
   },
   {
+    "id": "route:web/uploads:POST:/api/web/uploads",
+    "source": "src/web/uploads.ts",
+    "linux_baseline": "Linux dashboard serves POST /api/web/uploads with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /api/web/uploads with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /api/web/uploads in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/uploads:DELETE:/api/web/uploads/:id",
+    "source": "src/web/uploads.ts",
+    "linux_baseline": "Linux dashboard serves DELETE /api/web/uploads/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves DELETE /api/web/uploads/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise DELETE /api/web/uploads/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/people:GET:/api/people",
     "source": "src/web/people.ts",
     "linux_baseline": "Linux dashboard serves GET /api/people with its current auth and response contract.",
