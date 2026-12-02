@@ -221,6 +221,60 @@ fn guest_runtime_supports_normal_tests() {
         self.assertTrue(all(path.lstat().st_uid == os.getuid() for path in (self.workspace / 'target').rglob('*')))
 
 
+
+class SandboxComputePrepareTests(SandboxCase):
+    """#3135: compute dependency preparation installs a real wheel under gVisor, sealed host-side."""
+    def setUp(self):
+        super().setUp()
+        if not (os.environ.get('JARVIS_TEST_COMPUTE_PIP') and os.environ.get('JARVIS_TEST_COMPUTE_SCRATCH')):
+            self.skipTest('requires JARVIS_TEST_COMPUTE_PIP and JARVIS_TEST_COMPUTE_SCRATCH')
+        spec = importlib.util.spec_from_file_location('sandbox_conformance_compute', HERE.parent / 'code-mode-compute.py')
+        self.compute = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.compute)
+
+    def test_compute_prepare_installs_a_real_wheel_and_execution_reads_it_read_only(self):
+        compute = self.compute
+        backend = compute.VMBackend(os.environ[CONFIG], os.environ['JARVIS_TEST_COMPUTE_SCRATCH'],
+                                    json.loads(Path(os.environ['JARVIS_TEST_COMPUTE_PIP']).read_text()))
+        self.addCleanup(backend.close)
+        task = compute.ComputeTask(backend, compute.ArtifactStore(self.root), enabled=True)
+        code = """
+import et_xmlfile, os
+from pathlib import Path
+try:
+    Path(et_xmlfile.__file__).write_text('mutated')
+    raise AssertionError('dependency environment is writable')
+except OSError:
+    pass
+assert not os.path.exists('/root/control') or not os.access('/root/control', os.W_OK)
+print('imported', et_xmlfile.__name__)
+"""
+        result = task.execute({'runtime': 'python', 'dependencies': ['et-xmlfile==2.0.0'], 'code': code,
+                               'timeoutSecs': 120})
+        self.assertTrue(result['ok'], result)
+        self.assertIn('imported et_xmlfile', result['stdout'])
+        self.assertEqual([entry['name'] for entry in result['dependencyLock']], ['et-xmlfile'])
+        self.assertTrue(backend.scratch.directory_mode)
+        envs = backend.scratch.cache / 'envs'
+        [environment] = list(envs.iterdir())
+        for path in [environment, *environment.rglob('*')]:
+            info = path.lstat()
+            self.assertEqual(info.st_uid, os.getuid(), path)
+            self.assertFalse(info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o222), path)
+
+    def test_disk_exhaustion_in_work_is_a_resource_limit(self):
+        compute = self.compute
+        backend = compute.VMBackend(os.environ[CONFIG], os.environ['JARVIS_TEST_COMPUTE_SCRATCH'])
+        self.addCleanup(backend.close)
+        task = compute.ComputeTask(backend, compute.ArtifactStore(self.root), enabled=True)
+        code = "from pathlib import Path\nfor i in range(20):Path('/work/chunk-'+str(i)).write_bytes(b'x'*(20*1024*1024))"
+        result = task.execute({'runtime': 'python', 'dependencies': [], 'code': code, 'outputs': ['bad'],
+                               'timeoutSecs': 60})
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(result['error']['code'], 'resource_limit', result)
+        self.assertTrue(task.records[-1]['cleanupVerified'])
+
+
 class ConformanceGateTests(unittest.TestCase):
     def test_suite_skips_without_sandbox_config(self):
         environment = {key: value for key, value in os.environ.items() if key != CONFIG}

@@ -294,6 +294,78 @@ class LauncherRefusalTests(Fixture):
         self.run_refused(lambda c: c['mounts'][5]['options'].__setitem__(3, 'rbind'))
 
 
+class LauncherComputeShapeTests(Fixture):
+    """#3135: compute's sized tmpfs rows and its preparation rows, accepted only in a compute shape."""
+    def tmpfs(self, destination, *options):
+        return {'destination': destination, 'type': 'tmpfs', 'source': 'tmpfs', 'options': ['nosuid', 'nodev', *options]}
+
+    def compute(self, *binds):
+        cfg = self.build_config()
+        cfg['process']['args'] = ['/usr/bin/python3', '-I', '-S', '/guest.py']
+        cfg['mounts'] = [cfg['mounts'][0], self.tmpfs('/tmp', 'size=128m', 'mode=1777'),
+                         self.tmpfs('/home/worker', 'size=16m'), self.tmpfs('/work', 'size=256m', 'mode=0700'),
+                         self.tmpfs('/outputs', 'size=64m', 'mode=0700'), bind('/usr', '/usr'), *binds]
+        return cfg
+
+    def prepare(self):
+        return self.compute(bind('/cache', self.src['cache'], ro=False),
+                            {**bind('/root/control', self.src['control'], ro=False),
+                             'options': ['rw', 'nosuid', 'nodev', 'noexec', 'bind']})
+
+    def run_config(self, cfg):
+        self.write_bundle(cfg)
+        rc = self.launch(['run', str(self.bundle), ID])
+        written = self.written() if rc == 0 else None
+        stderr = self.stderr
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.stderr = stderr
+        return rc, written
+
+    def test_accepts_both_compute_phases_with_sized_tmpfs(self):
+        for name, cfg in (('execution', self.compute(bind('/ort-cache', self.src['cache']))), ('prepare', self.prepare())):
+            with self.subTest(phase=name):
+                rc, written = self.run_config(cfg)
+                self.assertEqual(rc, 0, self.stderr)
+                tmpfs = {m['destination']: m['options'] for m in written['mounts'] if m['type'] == 'tmpfs'}
+                self.assertEqual(tmpfs['/work'], ['nosuid', 'nodev', 'size=256m', 'mode=0700'])
+                self.assertEqual(tmpfs['/outputs'], ['nosuid', 'nodev', 'size=64m', 'mode=0700'])
+
+    def test_refuses_a_writable_cache_in_execution(self):
+        for cfg in (self.compute(bind('/ort-cache', self.src['cache'], ro=False)),
+                    self.compute(bind('/cache', self.src['cache'], ro=False)),
+                    self.compute(bind('/root/control', self.src['control'], ro=False))):
+            with self.subTest(mounts=[m['destination'] for m in cfg['mounts']]):
+                self.assertEqual(self.run_config(cfg)[0], 2)
+
+    def test_refuses_preparation_rows_outside_the_compute_shape(self):
+        cases = {
+            'cache next to the execution cache': lambda c: c['mounts'].append(bind('/ort-cache', self.src['toolchain'])),
+            'workspace in prepare': lambda c: c['mounts'].append(bind('/workspace', self.src['ws'], ro=False)),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                cfg = self.prepare(); mutate(cfg)
+                self.assertEqual(self.run_config(cfg)[0], 2)
+        build = self.build_config()
+        build['mounts'].append(bind('/cache', self.src['registry'], ro=False))
+        self.assertEqual(self.run_config(build)[0], 2)
+        build = self.build_config()
+        build['mounts'].append(self.tmpfs('/work', 'size=256m', 'mode=0700'))
+        self.assertEqual(self.run_config(build)[0], 2)
+        native = self.native_config()
+        native['mounts'].append(bind('/cache', self.src['registry'], ro=False))
+        self.assertEqual(self.run_config(native)[0], 2)
+
+    def test_compute_tmpfs_sizes_are_exact(self):
+        for index, options in ((3, ['size=1g', 'mode=0700']), (3, ['mode=0700']), (4, ['size=64m', 'mode=0777']),
+                               (4, ['size=64m', 'mode=0700', 'noexec', 'size=1g'])):
+            with self.subTest(destination=index, options=options):
+                cfg = self.compute()
+                cfg['mounts'][index]['options'] = ['nosuid', 'nodev', *options]
+                self.assertEqual(self.run_config(cfg)[0], 2)
+        self.assertEqual(self.calls(), [], 'runsc ran for a refused compute shape')
+
+
 class LauncherWorkspacePathTests(Fixture):
     """#3143: an npm workspace path may hold single inner spaces; nothing else is widened."""
     def run_with_node_modules(self, destination, ro=True):
@@ -580,13 +652,17 @@ class LauncherSchemaTests(Fixture):
                       ('/workspace/packages/worker space/node_modules', src['registry'], True)],
             'native': [('/usr', src['guest-usr'], True), ('/native', src['native'], True)],
             'compute': [('/usr', '/usr', True), ('/ort-cache', src['cache'], True)],
+            # #3135: dependency preparation, a writable cache plus the proxy mailbox.
+            'compute-prepare': [('/usr', '/usr', True), ('/cache', src['cache'], False),
+                                ('/root/control', src['control'], False)],
         }
         entries = [('etc', 0o040755, b'', 0, 0), ('etc/hosts', 0o100644, b'127.0.0.1 localhost\n', 0, 0),
                    ('guest.py', 0o100400, b'pass\n', 0, 0)]
         for mode, rows in mounts.items():
             with self.subTest(mode=mode):
                 shutil.rmtree(self.bundle)
-                config_path, _ = sandbox.oci_bundle(entries, rows, mode, private_dir=self.bundle.parent, memory_mb=2048)
+                config_path, _ = sandbox.oci_bundle(entries, rows, mode.split('-')[0], private_dir=self.bundle.parent,
+                                                    memory_mb=2048)
                 self.assertEqual(config_path, self.bundle / 'config.json')
                 self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
                 self.assertEqual(self.written()['process']['args'], json.loads(config_path.read_text())['process']['args'])
