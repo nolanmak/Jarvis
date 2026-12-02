@@ -303,6 +303,20 @@ and diagnostics.
     - Its wire format and output cap are unchanged.
   - **Process tree:** `compute → SUP → wrapper → runsc`. Its limits come from OCI `linux.resources`, like every other
     launch (D6).
+  - **D12a. Dependency preparation on gVisor (#3135).**
+    - **Cache format:** a 0700 per-session cache dir, as in D10, made by the compute helper as the service user. Each
+      environment is `<cache dir>/envs/<id>/site`, and no ext4 image is used. The same bounded walk and budget apply
+      before a preparation, and the dir is reset if it ends over budget.
+    - **Isolation:** the sandbox never sees the cache dir. The host makes a per-run staging dir holding only
+      `envs/<id>`, owned by the service user and 0700, and binds it rw at `/cache`. The proxy mailbox is bound
+      rw,noexec at `/root/control`. Sandbox root creates and chowns nothing on either mount; the worker installs.
+    - **Sealing is host-side.** Once SUP's receipt and `sandbox-proof` both hold, the helper does a bounded walk as
+      the service user. It refuses links, special files and foreign owners, and it holds the byte budget. It sets
+      dirs and executables to 0555 and other files to 0444, reads `lock.json` with the old bounds, then renames the
+      tree into `<cache dir>/envs/<id>`.
+    - **Execution** still sees the whole cache dir read-only at `/ort-cache`.
+    - **Tmpfs:** compute's `/tmp` (128m), `/home/worker` (16m), `/work` (256m, 0700) and `/outputs` (64m, 0700) are
+      sized like the KVM guest's, in both phases.
 
 ## 6. Mount table (gVisor bundle)
 
@@ -318,8 +332,14 @@ and diagnostics.
 | `/ci-runtime` / `/ci-git-objects` | CI state / CI objects | rw, nosuid, nodev / ro | build (CI) |
 | `/build-cache` | the per-session `<scratch>/build-cache/` (D10) | rw | build |
 | `/native` | `<launch>/provider/` | ro, nosuid, nodev | native |
-| `/ort-cache`, compute cache | compute's cache dir | ro | compute |
+| `/ort-cache`, compute cache | compute's cache dir | ro | compute (execution) |
+| `/cache` | per-run staging holding only `envs/<id>` (D12a) | rw, nosuid, nodev | compute (preparation only) |
+| `/root/control` | private proxy mailbox, 0700 | rw, noexec | compute (preparation only) |
 | `/tmp`, `/home/worker` | tmpfs (`/home/worker` seeded by GUEST:213 code) | rw | build, native |
+| `/tmp`, `/home/worker`, `/work`, `/outputs` | tmpfs: 128m, 16m, 256m (0700), 64m (0700) | rw | compute |
+
+Compute's preparation rows come together, only in compute, and never with `/ort-cache`. The launcher
+accepts a compute-only row (`/work`, `/outputs`, `/cache`) only in that compute shape.
 
 No other mounts. `oci_bundle` rejects any other mount, a writable `/usr`, and a writable rootfs base.
 

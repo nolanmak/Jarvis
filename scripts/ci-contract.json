@@ -1488,7 +1488,32 @@
       "defaults": {},
       "env": {},
       "events": {
-        "pull_request": null,
+        "pull_request": {
+          "paths": [
+            "src/**",
+            "test/**",
+            "views/**",
+            "public/**",
+            "package.json",
+            "package-lock.json",
+            "tsconfig.json",
+            "tailwind.config.js",
+            "tailwind.input.css",
+            "scripts/connect-google.mjs",
+            "scripts/luma-events.mjs",
+            "scripts/meetup-events.mjs",
+            "scripts/wix-events-sync.mjs",
+            "crates/augmentagent-approval-discord/src/timeparse.rs",
+            "**/node_modules/**",
+            ".github/workflows/dashboard-sessions.yml",
+            "scripts/ci-contract.py",
+            "scripts/ci-contract.json",
+            "scripts/ci-contract-sync.py",
+            "scripts/tests/ci_contract_test.py",
+            "scripts/ci-pinned-tools.py",
+            "scripts/tests/ci_pinned_tools_test.py"
+          ]
+        },
         "push": {
           "branches": [
             "main"
@@ -1592,7 +1617,7 @@
         }
       },
       "role": "validation",
-      "sha256": "f1326df68099f880f3f424b57947a1b43ba03e9b0637f381bc984d9ec6265830"
+      "sha256": "66cbbba07f891a3b58545a3951f75168511c03bd575c9f19dcc648c99f857f70"
     },
     ".github/workflows/discord-voice.yml": {
       "defaults": {},
@@ -1671,6 +1696,11 @@
       },
       "role": "validation",
       "sha256": "2d73f657173af44ceaed93529f3cc1cb489dc7c32d3f7660bdb5034031d68f81"
+    },
+    ".github/workflows/gvisor-conformance.yml": {
+      "reason": "main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation",
+      "role": "excluded",
+      "sha256": "81c66b625a532b05861d141c78855ab73ec7cd925c5dce27040ac987ef7f765e"
     },
     ".github/workflows/imessage.yml": {
       "defaults": {},

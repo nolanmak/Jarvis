@@ -43,6 +43,12 @@ pathlib.Path(os.environ['TEST_SENT']).write_text(json.dumps({'args': args, 'body
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(self.result.exists())
 
+    def test_issue_helper_accepts_the_transferred_repository(self):
+        # Jarvis moves to the Ship-Systems org; gh then reports that owner.
+        for repo in ['Ship-Systems/Jarvis', 'nolanmak/Jarvis']:
+            result = self.invoke('comment', '1', '--body', 'Synthetic report', '--repo', repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_reads_pass_through(self):
         for verb in ['list', 'view']:
             self.assertEqual(self.invoke(verb, '--json', 'body').returncode, 0)
