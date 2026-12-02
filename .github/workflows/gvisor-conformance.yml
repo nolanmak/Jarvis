@@ -1,0 +1,143 @@
+name: gVisor sandbox conformance
+
+# Spec docs/specs/gvisor-sandbox.md, Stage 8 (#3012). Ordinary CI skips the D11
+# suite because it has no runsc, so this job is what proves the gVisor
+# invariants on main. It provisions a GitHub-hosted runner the way
+# docs/RUNSC-LAUNCHER.md installs a host (pinned gVisor, the root launcher, the
+# jarvis-sandbox user and the single sudoers line), cuts the runner's own sudo
+# down to that line, and runs scripts/tests/sandbox_conformance_test.py against
+# a v2 runtime.json.
+#
+# It is not PR validation and not a required check: it runs on main, nightly
+# and by hand (`gh workflow run gvisor-conformance.yml --ref <branch>`).
+#
+# No kernel.apparmor_restrict_unprivileged_userns change: runsc is rootful
+# through the launcher, so the userns sysctl is not needed (Stage 8). This job
+# passes with Ubuntu's default restriction (=1) left on.
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gvisor-conformance-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Stage 0 pin (stage0.md "runsc"): the release tarball, sha512-verified.
+  GVISOR_RELEASE: '20261123.2'
+  GVISOR_SHA512: bd0c27a0ad9489d5df82bce740512311db01755e2bc5be66564bbdf8febddf8eec46881a1d02fc79f7b2d167b6a320dc7596259df4d20f2e8dcf36db2273e967
+  # Compute preparation's guest installer. Upstream pip: Debian's and Ubuntu's
+  # patched pip can't do HTTPS inside the sandbox.
+  PIP_WHEEL_URL: https://files.pythonhosted.org/packages/07/25/ee8c38ae72d66b844ce8eb9711ba905dba21ca1a8a0c960057c41cd23337/pip-26.3-py3-none-any.whl
+  PIP_WHEEL_SHA256: f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Record host facts
+        run: |
+          uname -a
+          grep PRETTY_NAME /etc/os-release
+          /usr/bin/python3 --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          df -h / "$RUNNER_TEMP"
+
+      - name: Install the pinned gVisor release root-owned
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/gvisor-download"
+          mkdir "$work" "$work/x"
+          curl -fsSL --proto '=https' -o "$work/gvisor.tar.bz2" \
+            "https://storage.googleapis.com/gvisor/releases/release/${GVISOR_RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${GVISOR_SHA512}  $work/gvisor.tar.bz2" | sha512sum -c -
+          tar -xjf "$work/gvisor.tar.bz2" -C "$work/x" runsc gvisor-bin
+          sudo install -d -o root -g root -m 0755 /usr/local/lib/gvisor /usr/local/lib/gvisor/gvisor-bin
+          sudo install -o root -g root -m 0755 "$work/x/runsc" /usr/local/lib/gvisor/runsc
+          sudo install -o root -g root -m 0755 "$work"/x/gvisor-bin/* /usr/local/lib/gvisor/gvisor-bin/
+          rm -rf "$work"
+          /usr/local/lib/gvisor/runsc --version
+
+      - name: Install the root launcher, its config and the sandbox user
+        run: |
+          set -euo pipefail
+          sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin jarvis-sandbox
+          sudo install -d -o root -g root -m 0755 /usr/local/libexec
+          sudo install -o root -g root -m 0755 scripts/jarvis-runsc-launcher.py /usr/local/libexec/jarvis-runsc
+          sudo install -d -o root -g root -m 0755 /etc/jarvis-runsc
+          printf '{"gvisor_dir": "/usr/local/lib/gvisor", "memory_mb_max": 4096, "pids_max": 512, "sandbox_uid": %s}\n' \
+            "$(id -u jarvis-sandbox)" | sudo tee /etc/jarvis-runsc/config.json
+          sudo chown root:root /etc/jarvis-runsc/config.json
+          sudo chmod 0644 /etc/jarvis-runsc/config.json
+
+      # The launcher's one sudoers line, and nothing else: the hosted runner's
+      # blanket NOPASSWD rule goes, so the suite runs with production's sudo.
+      # No step after this one can use sudo.
+      - name: Reduce the runner's sudo to the launcher line
+        run: |
+          set -euo pipefail
+          line="$(id -un) ALL=(root) NOPASSWD: /usr/local/libexec/jarvis-runsc"
+          printf '%s\n' "$line" > "$RUNNER_TEMP/jarvis-runsc.sudoers"
+          sudo visudo -cf "$RUNNER_TEMP/jarvis-runsc.sudoers"
+          sudo install -o root -g root -m 0440 "$RUNNER_TEMP/jarvis-runsc.sudoers" /etc/sudoers.d/jarvis-runsc
+          sudo grep -rlE "^[^#]*$(id -un)[[:space:]].*NOPASSWD" /etc/sudoers /etc/sudoers.d \
+            | grep -vx /etc/sudoers.d/jarvis-runsc | sudo xargs -r rm -f --
+          if sudo -n true 2>/dev/null; then echo "runner still has general sudo" >&2; exit 1; fi
+          sudo -n -l /usr/local/libexec/jarvis-runsc
+
+      - name: Write the v2 runtime and the compute inputs
+        run: |
+          set -euo pipefail
+          inputs="$RUNNER_TEMP/sandbox-inputs"
+          mkdir -m 0700 "$inputs" "$inputs/compute-scratch"
+          curl -fsSL --proto '=https' -o "$inputs/pip.whl" "$PIP_WHEEL_URL"
+          echo "${PIP_WHEEL_SHA256}  $inputs/pip.whl" | sha256sum -c -
+          chmod 0400 "$inputs/pip.whl"
+          /usr/bin/python3 - "$inputs" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          inputs = Path(sys.argv[1])
+          def sha256(path):
+              return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+          gvisor = Path('/usr/local/lib/gvisor')
+          manifest = {path.relative_to(gvisor).as_posix(): sha256(path)
+                      for path in sorted(gvisor.rglob('*')) if path.is_file()}
+          runtime = {'version': 2, 'gvisor_dir': str(gvisor), 'gvisor_manifest': manifest,
+                     'launcher_sha256': sha256('/usr/local/libexec/jarvis-runsc'), 'memory_mb': 1024}
+          pip = {'path': str(inputs / 'pip.whl'), 'sha256': os.environ['PIP_WHEEL_SHA256']}
+          for name, value in [('runtime.json', runtime), ('pip.json', pip)]:
+              descriptor = os.open(inputs / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+              with os.fdopen(descriptor, 'w') as stream:
+                  json.dump(value, stream, indent=2)
+          print(json.dumps(runtime, indent=2))
+          PY
+          {
+            echo "JARVIS_TEST_SANDBOX_CONFIG=$inputs/runtime.json"
+            echo "JARVIS_TEST_COMPUTE_PIP=$inputs/pip.json"
+            echo "JARVIS_TEST_COMPUTE_SCRATCH=$inputs/compute-scratch"
+          } >> "$GITHUB_ENV"
+
+      # Every case must run. The only accepted skip is the cargo case: this
+      # runtime declares no Rust toolchain.
+      - name: Run the sandbox conformance suite under gVisor
+        run: |
+          set -euo pipefail
+          cd scripts/tests
+          /usr/bin/python3 -m unittest -v sandbox_conformance_test 2>&1 | tee "$RUNNER_TEMP/conformance.log"
+          if grep -E " \.\.\. skipped " "$RUNNER_TEMP/conformance.log" | grep -v "skipped 'the sandbox config declares no toolchain'"; then
+            echo "unexpected skip: the gVisor cases must run here" >&2
+            exit 1
+          fi
