@@ -189,7 +189,7 @@ impl WebTurnRunner {
         if attachments.is_empty() && self.handler.is_web_owner_command(text) {
             return self.run_command(thread_id, turn_id, text).await;
         }
-        // The turn's attachment files live until this function returns.
+        // The turn's attachment files, deleted once the model call returns.
         let prepared = match (&self.uploads, attachments.is_empty()) {
             (Some(dir), false) => Some(
                 web_attachments::prepare(
@@ -246,6 +246,9 @@ impl WebTurnRunner {
             || async { Ok(store.web_fallback_history(thread_id, turn_id)?) },
         )
         .await;
+        // The model is done with the turn's attachment files; delete them
+        // before the terminal write, so a finished turn leaves none behind.
+        drop(prepared);
         let end = match &result {
             Ok(SurfaceTurnOutcome::Answered(reply)) => WebTurnEnd::Done(reply),
             Ok(SurfaceTurnOutcome::Cancelled) => WebTurnEnd::Cancelled,
