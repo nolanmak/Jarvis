@@ -88,9 +88,18 @@ impl State {
     }
 }
 
-/// A Discord channel or thread id in decimal.
+/// A Discord channel or thread id in decimal, or (#2874) a Jarvis Dashboard
+/// thread scope: `web:<thread uuid>`, lowercase and hyphenated.
 pub fn valid_conversation(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_digit())
+    let discord = !key.is_empty() && key.len() <= 32 && key.bytes().all(|b| b.is_ascii_digit());
+    let web = key.strip_prefix("web:").is_some_and(|thread| {
+        thread.len() == 36
+            && thread.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+            })
+    });
+    discord || web
 }
 
 pub struct PinStore {
