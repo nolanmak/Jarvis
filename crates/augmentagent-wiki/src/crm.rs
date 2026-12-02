@@ -783,6 +783,35 @@ fn join_preserving_trailing_nl(original: &str, lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_store_identities_in_normalized_form() {
+        let p = PersonPatch::new()
+            .identity("phone", "(415) 555-0123")
+            .identity("email", "Matt Elder <Matt@Example.com>")
+            .identity("imessage", "+1 415 555 0123")
+            .identity("whatsapp", " 14155550123@s.whatsapp.net ") // pii-ok synthetic
+            .identity("instagram", "@Matt.Elder")
+            .identity("linkedin", "urn:li:fsd_profile:ACoAAB")
+            .identity("address", " 1 Main St ")
+            .identity("phone", "29694")
+            .identity("imessage", "72849");
+        let got: Vec<(&str, &str)> =
+            p.identities.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("phone", "+14155550123"),
+                ("email", "matt@example.com"),
+                ("imessage", "+14155550123"),
+                ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
+                ("instagram", "matt.elder"),
+                ("linkedin", "urn:li:fsd_profile:ACoAAB"),
+                ("address", "1 Main St"),
+            ],
+            "short codes are dropped, JIDs and opaque ids kept verbatim"
+        );
+    }
     use crate::identity::IdentityIndex;
     use crate::layout::WikiLayout;
 

@@ -33,7 +33,7 @@ impl std::fmt::Display for IdentityKey {
 /// - `phone`: E.164. Ten digits, or eleven starting with `1`, get the US
 ///   `+1`. A number written with `+` keeps its country code. Short codes and
 ///   anything that is not a phone number give `None`.
-/// - `email`: trimmed and lowercased.
+/// - `email`: trimmed and lowercased; `Name <addr>` gives `addr`.
 /// - `imessage`: an email-shaped handle is an email, anything else a phone.
 /// - `whatsapp`: `<digits>@s.whatsapp.net` is a phone; `<id>@lid` stays a
 ///   `whatsapp_lid`; a group (`@g.us`) is not a person.
@@ -82,6 +82,11 @@ fn normalize_phone(raw: &str) -> Option<String> {
 }
 
 fn normalize_email(raw: &str) -> Option<String> {
+    // A header form (`Matt Elder <matt@example.com>`) names its address.
+    let raw = match (raw.rfind('<'), raw.strip_suffix('>')) {
+        (Some(open), Some(inner)) => &inner[open + 1..],
+        _ => raw,
+    };
     let s = raw.strip_prefix("mailto:").unwrap_or(raw).trim().to_lowercase();
     let (local, domain) = s.split_once('@')?;
     let valid = !local.is_empty()
@@ -192,6 +197,7 @@ mod tests {
             ("Matt.Elder@Example.com", Some("matt.elder@example.com")),
             ("  a@b.example  ", Some("a@b.example")),
             ("mailto:A@Example.org", Some("a@example.org")),
+            ("Matt Elder <Matt@Example.com>", Some("matt@example.com")),
             ("not-an-email", None),
             ("@example.com", None),
             ("a@", None),
