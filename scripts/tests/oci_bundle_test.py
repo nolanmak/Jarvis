@@ -154,6 +154,28 @@ class OciBundleTests(unittest.TestCase):
                 with self.assertRaises(sandbox.Unavailable):
                     sandbox.check_bundle_config(config, 'build', 1024)
 
+    def test_npm_workspace_path_with_inner_spaces(self):
+        """#3143: the same widened pattern as the launcher, which stays the only authority."""
+        launcher_spec = importlib.util.spec_from_file_location(
+            'jarvis_runsc_launcher_oci', Path(__file__).parents[1] / 'jarvis-runsc-launcher.py')
+        launcher = importlib.util.module_from_spec(launcher_spec)
+        launcher_spec.loader.exec_module(launcher)
+        self.assertEqual(sandbox.NODE_MODULES.pattern, launcher.NODE_MODULES.pattern)
+        spaced = '/workspace/packages/worker space/node_modules'
+        config_path, _ = sandbox.oci_bundle(entries(), self.mounts('build') + [(spaced, self.source('spaced'), True)],
+                                            'build', private_dir=self.private, memory_mb=1024)
+        written = json.loads(config_path.read_text())
+        self.assertIn({'destination': spaced, 'type': 'bind', 'source': str(self.root / 'spaced'), 'options': RO},
+                      written['mounts'])
+        launcher.validate_mounts(written['mounts'], os.getuid(), lambda st: st.st_uid)
+        for destination in ('/workspace/../node_modules', '/workspace/ worker/node_modules',
+                            '/workspace/worker /node_modules', '/workspace/worker  space/node_modules',
+                            '/workspace/worker\tspace/node_modules', '/workspace/worker\nspace/node_modules',
+                            '/workspace/worker\x00space/node_modules'):
+            with self.subTest(destination=destination), self.assertRaises(sandbox.Unavailable):
+                rows = self.mounts('build') + [(destination, self.source('spaced'), True)]
+                sandbox.bundle_config(rows, 'build', 1024)
+
     def test_dropped_entries_absent_from_rootfs(self):
         config_path, rootfs = sandbox.oci_bundle(entries(), self.mounts('build'), 'build',
                                                  private_dir=self.private, memory_mb=1024)
