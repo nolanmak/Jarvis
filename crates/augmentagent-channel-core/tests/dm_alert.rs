@@ -49,6 +49,25 @@ fn policy_parses_exact_entries_and_otherwise_stays_off() {
     assert_eq!(siblings, DmAlertMode::All);
 }
 
+/// #2407 — the owner-facing page must keep naming the policy variable, every
+/// mode, the 1:1 restriction and each platform's source-identifier scheme, so
+/// the documented contract cannot drift from the evaluator above.
+#[test]
+fn the_owner_alert_page_documents_the_policy_and_source_ids() {
+    // Read at test time, not `include_str!`: the updater rebuilds the daemon
+    // whenever a compile-embedded file changes, and a docs edit must not.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/OWNER_ALERTS.md");
+    let doc = std::fs::read_to_string(path).expect("docs/OWNER_ALERTS.md");
+    for needed in [
+        dm_alert::POLICY_ENV,
+        "`off`", "`priority`", "`first-contact`", "`all`", "1:1",
+        "discord:<message id>", "whatsapp:<jid>:<id>", "imessage:<handle>:<idx>",
+        "socialapi:<network>:<conversation>", "linkedin:<urn>", "slack:<ts>",
+    ] {
+        assert!(doc.contains(needed), "docs/OWNER_ALERTS.md does not document {needed:?}");
+    }
+}
+
 #[test]
 fn eligibility_table() {
     // (policy, handle, owner priority selector, shape, alerts), where `shape`
