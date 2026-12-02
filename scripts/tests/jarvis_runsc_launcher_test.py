@@ -294,6 +294,53 @@ class LauncherRefusalTests(Fixture):
         self.run_refused(lambda c: c['mounts'][5]['options'].__setitem__(3, 'rbind'))
 
 
+class LauncherWorkspacePathTests(Fixture):
+    """#3143: an npm workspace path may hold single inner spaces; nothing else is widened."""
+    def run_with_node_modules(self, destination, ro=True):
+        """Launch with the node_modules row at destination; returns (rc, written mount destinations)."""
+        cfg = self.build_config()
+        cfg['mounts'][9] = bind(destination, self.src['nm'], ro=ro)
+        self.write_bundle(cfg)
+        rc = self.launch(['run', str(self.bundle), ID])
+        written = [m['destination'] for m in self.written()['mounts']] if rc == 0 else []
+        stderr = self.stderr
+        self.assertEqual(self.launch(['delete', ID]), 0, self.stderr)
+        self.stderr = stderr
+        return rc, written
+
+    def test_accepts_inner_spaces_in_a_workspace_segment(self):
+        for destination in ('/workspace/packages/worker space/node_modules',
+                            '/workspace/my app/packages/a b c/node_modules'):
+            with self.subTest(destination=destination):
+                rc, written = self.run_with_node_modules(destination)
+                self.assertEqual(rc, 0, self.stderr)
+                self.assertIn(destination, written)
+
+    def test_refuses_traversal_edge_spaces_and_control_characters(self):
+        for destination in ('/workspace/../node_modules', '/workspace/packages/../node_modules',
+                            '/workspace/ worker/node_modules', '/workspace/worker /node_modules',
+                            '/workspace/worker  space/node_modules', '/workspace/ /node_modules',
+                            '/workspace/worker\tspace/node_modules', '/workspace/worker\nspace/node_modules',
+                            '/workspace/worker\x00space/node_modules', '/workspace/worker\u00a0space/node_modules',
+                            '/workspace/worker\rspace/node_modules', '/workspace/worker space/node_modules\n',
+                            'workspace/worker space/node_modules', '/workspace/worker$space/node_modules'):
+            with self.subTest(destination=destination):
+                self.assertEqual(self.run_with_node_modules(destination)[0], 2)
+                self.assertIn('refused', self.stderr)
+        self.assertEqual(self.calls(), [], 'runsc ran for a refused workspace path')
+
+    def test_spaced_workspace_mount_stays_read_only(self):
+        self.assertEqual(self.run_with_node_modules('/workspace/worker space/node_modules', ro=False)[0], 2)
+
+    def test_symlinked_source_for_a_spaced_workspace_is_refused(self):
+        link = self.tmp / 'src/link nm'
+        link.symlink_to(self.src['nm'])
+        cfg = self.build_config()
+        cfg['mounts'][9] = bind('/workspace/worker space/node_modules', str(link))
+        self.write_bundle(cfg)
+        self.assertEqual(self.launch(['run', str(self.bundle), ID]), 2)
+
+
 class LauncherArgvTests(Fixture):
     def test_run_uses_fixed_flags_root_and_empty_env(self):
         self.assertEqual(self.launch(['run', str(self.bundle), ID]), 0, self.stderr)
@@ -529,7 +576,8 @@ class LauncherSchemaTests(Fixture):
             'build': [('/usr', '/usr', True), ('/etc/alternatives', '/etc/alternatives', True),
                       ('/workspace', src['ws'], False), ('/root/control', src['control'], False),
                       ('/toolchain', src['toolchain'], True), ('/cargo/registry', src['registry'], True),
-                      ('/workspace/web/node_modules', src['nm'], True), ('/build-cache', src['cache'], False)],
+                      ('/workspace/web/node_modules', src['nm'], True), ('/build-cache', src['cache'], False),
+                      ('/workspace/packages/worker space/node_modules', src['registry'], True)],
             'native': [('/usr', src['guest-usr'], True), ('/native', src['native'], True)],
             'compute': [('/usr', '/usr', True), ('/ort-cache', src['cache'], True)],
         }
