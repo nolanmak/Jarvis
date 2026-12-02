@@ -27,6 +27,11 @@ REQUIRED_LANDLOCK_ABI = 6
 LANDLOCK_CREATE_RULESET = 444  # Same number on x86_64 and aarch64.
 LANDLOCK_CREATE_RULESET_VERSION = 1
 POPPLER = ('/usr/bin/pdfinfo', '/usr/bin/pdftoppm')
+# The provider supervisor owns its tree with the Linux child subreaper and
+# enumerates descendants through /proc; neither has a macOS equivalent (#3175).
+PROC_CHILDREN = '/proc/self/task/{tid}/children'
+# The VM build cache is an ext4 image, so admission needs the Linux formatter.
+MKE2FS = ('/usr/sbin/mke2fs', '/sbin/mke2fs')
 # Set to 1 where enforcement must be present (CI): missing becomes a failure.
 REQUIRE_ENV = 'REQUIRE_ENFORCEABLE_SANDBOX'
 
@@ -67,6 +72,27 @@ def poppler_unavailable_reason():
     missing = [path for path in POPPLER if not Path(path).is_file()]
     if missing:
         return 'Poppler is not installed (apt install poppler-utils): missing ' + ', '.join(missing)
+    return None
+
+
+def supervisor_unavailable_reason():
+    """Why this host cannot supervise a provider tree, or None if it can."""
+    system = platform.system()
+    if system != 'Linux':
+        return (f'provider supervision needs the Linux prctl child subreaper and '
+                f'{PROC_CHILDREN.format(tid="<tid>")}; host is {system}')
+    if not Path(PROC_CHILDREN.format(tid=os.getpid())).is_file():
+        return f'this kernel publishes no {PROC_CHILDREN.format(tid="<tid>")} (CONFIG_PROC_CHILDREN)'
+    return None
+
+
+def build_cache_unavailable_reason():
+    """Why this host cannot allocate a VM build cache, or None if it can."""
+    system = platform.system()
+    if system != 'Linux':
+        return f'the VM build cache is an ext4 image written by mke2fs; host is {system}'
+    if not any(Path(path).is_file() for path in MKE2FS):
+        return 'mke2fs is not installed (apt install e2fsprogs)'
     return None
 
 
