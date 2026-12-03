@@ -3119,6 +3119,24 @@ mod wiki_ask_help_tests {
     }
 }
 
+/// #3099 — `wiki gaps --help` names every section and the no-bodies rule.
+#[cfg(test)]
+mod wiki_gaps_help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn wiki_gaps_help() {
+        let mut cli = Cli::command();
+        let gaps = (cli.find_subcommand_mut("wiki"))
+            .and_then(|wiki| wiki.find_subcommand_mut("gaps"))
+            .expect("wiki gaps subcommand");
+        let help = gaps.render_long_help().to_string();
+        assert!(help.contains("never page bodies"), "{help}");
+        insta::assert_snapshot!("wiki_gaps_help", help);
+    }
+}
+
 /// #3093 — `wiki graph --help` documents the payload's privacy guarantee.
 #[cfg(test)]
 mod wiki_graph_help_tests {
@@ -3298,6 +3316,19 @@ enum WikiOp {
         /// summaries or finding text.
         #[arg(long)]
         include_memory: bool,
+    },
+    /// Rank knowledge gaps from the wiki graph (#3099).
+    ///
+    /// Ghosts (missing pages, most linked first), orphan pages, people with
+    /// no org, stale hubs (5+ edges, stale evidence) and small isolated
+    /// clusters. Page ids and counts only, never page bodies.
+    Gaps {
+        /// Print the report as JSON instead of a summary.
+        #[arg(long)]
+        json: bool,
+        /// Entries listed per section in the summary.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
     /// Inspect or rebuild `index.md` (#642). The index is a derived
     /// navigator with separate catalogs for the core wiki directories.
@@ -5103,6 +5134,7 @@ async fn main() -> Result<()> {
                 json,
                 include_memory,
             } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
+            WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
         Cmd::Digest {
@@ -10608,6 +10640,26 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
         let (nodes, edges) = (graph.nodes.len(), graph.edges.len());
         println!("wiki graph: {nodes} nodes, {edges} edges");
     }
+    Ok(())
+}
+
+fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<()> {
+    let wiki_root = cli.wiki_dir.clone().context("--wiki-dir is required for wiki gaps")?;
+    let resolve = |id: &str| store.evidence_first_seen_at(id).ok().flatten();
+    let report = augmentagent_wiki::gaps::gaps(&augmentagent_wiki::build_graph(&wiki_root, &resolve)?);
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    let section = |title: &str, rows: Vec<String>| {
+        println!("{title} ({})", rows.len());
+        rows.iter().take(limit).for_each(|row| println!("  {row}"));
+    };
+    section("Ghost pages, most linked first", report.ghosts.iter().map(|g| format!("{} <- {} pages", g.id, g.inbound)).collect());
+    section("Orphan pages", report.orphans.clone());
+    section("People with no org", report.people_without_org.clone());
+    section("Stale hubs", report.stale_hubs.iter().map(|h| format!("{} ({} edges)", h.id, h.degree)).collect());
+    section("Isolated clusters", report.isolated_clusters.iter().map(|c| c.join(", ")).collect());
     Ok(())
 }
 
