@@ -38,6 +38,15 @@ export interface ThreadLog {
   turns: WebTurn[];
 }
 
+/** A `wiki_touches` row: the agent or owner read, wrote or hit a wiki page. */
+export interface WikiTouch {
+  id: number;
+  path: string;
+  kind: "read" | "write" | "search_hit";
+  actor: string;
+  at_ms: number;
+}
+
 interface ThreadRow extends Omit<WebThread, "pinned" | "archived"> {
   pinned: number;
   archived: number;
@@ -51,7 +60,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches)/.test(err.message);
 }
 
 export class ReadDb {
@@ -147,6 +156,15 @@ export class ReadDb {
       this.db
         .prepare("SELECT id, changed_at FROM web_threads WHERE changed_at >= ?")
         .all(cursor) as Array<{ id: string; changed_at: number }>,
+    );
+  }
+
+  /** Watcher query: wiki_touches rows at or after `cursor`, oldest first (#3095). */
+  wikiTouchesSince(cursor: number, limit: number): WikiTouch[] {
+    return this.read([], () =>
+      this.db
+        .prepare("SELECT id, path, kind, actor, at_ms FROM wiki_touches WHERE at_ms >= ? ORDER BY at_ms, id LIMIT ?")
+        .all(cursor, limit) as WikiTouch[],
     );
   }
 
