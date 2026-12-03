@@ -174,6 +174,14 @@ class BuilderProtocolTests(unittest.TestCase):
                 artifact.unlink();artifact.symlink_to(root/'outside')
                 with self.assertRaises(ValueError):self.module.dispatch('scp -f '+sha+'/augmentagent')
 
+    def test_setup_installs_the_docker_cli_that_debian_13_ships_separately(self):
+        # Debian 13's docker.io carries only the daemon; `docker build` in
+        # setup.sh and `docker run` in build.sh need the docker-cli package.
+        setup=(ROOT/'scripts/remote-builder/setup.sh').read_text()
+        install=[l for l in setup.splitlines() if l.startswith('apt-get install')]
+        self.assertEqual(len(install),1)
+        self.assertIn('docker-cli',install[0].split())
+
     @unittest.skipUnless(__import__('shutil').which('flock'), 'real host build lock requires Linux flock')
     def test_builds_requested_ancestor_not_tip_and_emits_real_checksums(self):
         import shutil

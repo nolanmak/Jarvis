@@ -14,9 +14,16 @@ export interface PaletteThread {
   updatedAt: number;
 }
 
+/** A wiki person page (#3097); offered only once the owner types a query. */
+export interface PalettePerson {
+  slug: string;
+  name: string;
+}
+
 export type PaletteEntry =
   | { kind: 'action'; id: string; label: string; href: string }
-  | { kind: 'thread'; id: string; label: string };
+  | { kind: 'thread'; id: string; label: string }
+  | { kind: 'person'; id: string; label: string };
 
 export interface PaletteOptions {
   limit?: number;
@@ -37,7 +44,7 @@ interface Candidate {
 
 export function rankPalette(
   query: string,
-  sources: { actions: readonly PaletteAction[]; threads: readonly PaletteThread[] },
+  sources: { actions: readonly PaletteAction[]; threads: readonly PaletteThread[]; people?: readonly PalettePerson[] },
   options: PaletteOptions = {},
 ): PaletteEntry[] {
   const q = query.trim().toLowerCase();
@@ -54,6 +61,12 @@ export function rankPalette(
     const tier = matchTier(q, t.title);
     if (tier !== null) {
       candidates.push({ entry: { kind: 'thread', id: t.id, label: t.title }, tier, kindRank: 1, updatedAt: t.updatedAt });
+    }
+  }
+  if (q) {
+    for (const p of sources.people ?? []) {
+      const tier = matchTier(q, p.name);
+      if (tier !== null) candidates.push({ entry: { kind: 'person', id: p.slug, label: p.name }, tier, kindRank: 2, updatedAt: 0 });
     }
   }
 
