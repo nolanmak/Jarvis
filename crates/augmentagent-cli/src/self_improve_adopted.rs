@@ -204,7 +204,16 @@ pub(super) async fn resume(
         pr.source_issue.is_none() && pr.ready_for_review(),
         "PR-scoped execution requires independent source identity"
     );
-    adoption::preflight(repo, pr.pr, &pr.branch).await?;
+    // #3205: resume on the head the preflight accepted, skip a changed PR.
+    let mut pr = pr;
+    match adoption::preflight(repo, pr.pr, &pr.branch, dry_run).await? {
+        adoption::Preflight::Adopted { head } => pr.head = head,
+        adoption::Preflight::Changed(why) => {
+            info!(pr = pr.pr, "skip: {why}; discovery rebinds it on a later tick");
+            return Ok(RunReport::held(format!("PR #{}: {why}", pr.pr)));
+        }
+        adoption::Preflight::NotAdopted => {}
+    }
     let lock_path = run_lock_path().with_file_name(format!("self-improve-pr-{}.lock", pr.pr));
     let Some(_lock) = RunLock::try_acquire(&lock_path)? else {
         return Ok(RunReport::held("adopted PR worktree busy".into()));
