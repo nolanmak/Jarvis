@@ -38,7 +38,7 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
 base64 = "0.22"
-rand = "0.8"
+rand = "0.10"
 
 sha2 = "0.10"
 tempfile = "3"
