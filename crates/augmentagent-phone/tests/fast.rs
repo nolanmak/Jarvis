@@ -350,10 +350,10 @@ async fn step3_authorize_call_runs_before_every_tool_and_blocks_revoked_calls() 
         FastMessage::ToolResult { content, is_error: true, .. } if content.contains("unauthorized"))));
 }
 
-// Step 4 / AC4: the model sees exactly three tools (#1557 adds end_call); any
-// other name gets a typed refusal and the turn still completes.
+// Step 4 / AC4: the model sees exactly two tools; any other name gets a typed
+// refusal and the turn still completes.
 #[tokio::test]
-async fn step4_tool_surface_is_exactly_three_and_unknown_tools_are_refused() {
+async fn step4_tool_surface_is_exactly_two_and_unknown_tools_are_refused() {
     let model = ScriptedModel::new(vec![
         vec![Step::Tool("send_email", json!({"to":"someone"}))],
         vec![Step::Token("I can't send email from the call.")],
@@ -376,7 +376,7 @@ async fn step4_tool_surface_is_exactly_three_and_unknown_tools_are_refused() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
-        assert_eq!(request.tools, ["dispatch_task", "lookup_fast", "end_call"]);
+        assert_eq!(request.tools, ["dispatch_task", "lookup_fast"]);
         // #1547 sentence marker: the chunker splits on it and strips it.
         assert!(request.system.contains("Put • between sentences."));
     }
@@ -386,7 +386,7 @@ async fn step4_tool_surface_is_exactly_three_and_unknown_tools_are_refused() {
     assert!(tokens(&relay.drain()).last().unwrap().1);
     assert_eq!(
         augmentagent_phone::fast::TOOL_NAMES[..],
-        ["dispatch_task", "lookup_fast", "end_call"]
+        ["dispatch_task", "lookup_fast"]
     );
 }
 
@@ -1240,7 +1240,7 @@ async fn ac11_thinking_sound_frame_is_preemptible_and_sent_once() {
     live.server.abort();
 }
 
-// ---------- #1557 agent-initiated end_call ----------
+// ---------- #1557 ending the call on a spoken goodbye ----------
 
 /// Sign a form callback the way Twilio does: URL followed by sorted fields.
 fn signed_form(token: &str, url: &str, fields: &[(String, String)]) -> String {
@@ -1290,13 +1290,6 @@ impl Live {
             .unwrap();
     }
 }
-fn end_script(reason: &str, goodbye: &str) -> Arc<ScriptedModel> {
-    let input = json!({"reason": reason, "goodbye": goodbye});
-    ScriptedModel::new(vec![vec![Step::Tool(
-        "end_call",
-        input,
-    )]])
-}
 /// Parsed `handoffData` of an `end` frame; panics on anything else.
 fn handoff(frame: &Value) -> Value {
     assert_eq!(frame["type"], "end", "{frame}");
@@ -1304,19 +1297,23 @@ fn handoff(frame: &Value) -> Value {
     serde_json::from_str(data).expect("handoffData is JSON")
 }
 
-// TDD 1 / AC1: end_call(task_complete) produces one goodbye text frame with
+// TDD 1 / AC1: a spoken goodbye produces one goodbye text frame with
 // last:true, then exactly one `end` frame carrying {reason, call_id}; the
-// relay-ended callback persists end_reason = task_complete.
+// relay-ended callback persists end_reason = owner_goodbye. No model tool is
+// involved: the fast layer's only tools are dispatch_task and lookup_fast.
 #[tokio::test]
 async fn end_call_step1_goodbye_then_one_end_frame_and_reason_is_persisted() {
-    let model = end_script("task_complete", "All set. Talk soon!");
+    let model = ScriptedModel::new(vec![]);
     let backend = Arc::new(FakeBackend::default());
     let fast = agent(model.clone(), backend.clone(), FastLayerConfig::default());
     let mut live = live_with(fast, Some(FastLayerConfig::default()), true).await;
-    live.prompt("great, that covers everything").await;
+    live.prompt("that's all, thanks").await;
     let goodbye = live.talk_cycle().await;
     assert_eq!(goodbye.len(), 1, "exactly one goodbye frame: {goodbye:?}");
-    assert_eq!(goodbye[0]["token"], "All set. Talk soon!");
+    assert_eq!(
+        goodbye[0]["token"],
+        augmentagent_phone::end_call::DEFAULT_GOODBYE
+    );
     assert_eq!(goodbye[0]["last"], true);
     live.played().await;
     let end = live
@@ -1325,26 +1322,25 @@ async fn end_call_step1_goodbye_then_one_end_frame_and_reason_is_persisted() {
         .expect("end frame after the goodbye was played");
     assert_eq!(
         handoff(&end),
-        json!({"reason":"task_complete","call_id": live.call_id})
+        json!({"reason":"owner_goodbye","call_id": live.call_id})
     );
     assert!(
         live.frame(Duration::from_millis(300)).await.is_none(),
         "nothing after end"
     );
-    assert_eq!(model.requests().len(), 1);
+    assert!(model.requests().is_empty(), "no model round-trip");
     let data = end["handoffData"].as_str().unwrap().to_owned();
     assert!(live.relay_ended(Some(&data)).contains("<Hangup/>"));
     assert_eq!(
         live.store.phone_end_reason(&live.call_id).unwrap().as_deref(),
-        Some("task_complete")
+        Some("owner_goodbye")
     );
     // The goodbye is part of the mirrored transcript.
-    assert!(backend
-        .mirrors
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, text)| text == "Phone — Jarvis: All set. Talk soon!"));
+    assert!(backend.mirrors.lock().unwrap().iter().any(|(_, text)| text
+        == &format!(
+            "Phone — Jarvis: {}",
+            augmentagent_phone::end_call::DEFAULT_GOODBYE
+        )));
     live.server.abort();
 }
 
@@ -1358,14 +1354,13 @@ async fn end_call_step1_goodbye_then_one_end_frame_and_reason_is_persisted() {
 #[tokio::test]
 async fn end_call_step2_end_waits_for_tokens_played_or_four_seconds() {
     for played_after in [None, Some(Duration::from_millis(1_200))] {
-        let model = end_script("owner_request", "Okay, hanging up now. Bye!");
         let fast = agent(
-            model,
+            ScriptedModel::new(vec![]),
             Arc::new(FakeBackend::default()),
             FastLayerConfig::default(),
         );
         let mut live = live_with(fast, Some(FastLayerConfig::default()), true).await;
-        live.prompt("please hang up on me now").await;
+        live.prompt("hang up").await;
         let goodbye = live.talk_cycle().await;
         assert_eq!(goodbye.len(), 1);
         let sent = tokio::time::Instant::now();
@@ -1378,7 +1373,7 @@ async fn end_call_step2_end_waits_for_tokens_played_or_four_seconds() {
             .await
             .expect("end frame");
         let waited = sent.elapsed();
-        assert_eq!(handoff(&end)["reason"], "owner_request");
+        assert_eq!(handoff(&end)["reason"], "owner_goodbye");
         match played_after {
             None => assert!(
                 waited >= Duration::from_millis(3_950) && waited < Duration::from_millis(4_750),
@@ -1463,9 +1458,9 @@ async fn end_call_step3_goodbye_phrases_end_without_a_model_call() {
     }
 }
 
-// TDD 4 / AC4: with a dispatched task in flight a goodbye phrase is not a
-// shortcut; the model's end_call speaks the fixed hand-off line first, `end`
-// follows, and the heavy result still reaches the chat outbox exactly once.
+// TDD 4 / AC4: with a dispatched task in flight a goodbye phrase still ends
+// the call, but the fixed hand-off line is spoken first, `end` follows, and
+// the heavy result still reaches the chat outbox exactly once.
 #[tokio::test]
 async fn end_call_step4_in_flight_task_gets_the_handoff_line_and_one_chat_result() {
     let release = Arc::new(Notify::new());
@@ -1477,10 +1472,6 @@ async fn end_call_step4_in_flight_task_gets_the_handoff_line_and_one_chat_result
             json!({"description":"draft the reply"}),
         )],
         vec![Step::Token("On it.")],
-        vec![Step::Tool(
-            "end_call",
-            json!({"reason":"owner_goodbye","goodbye":"Bye for now!"}),
-        )],
     ]);
     let fast = agent(model.clone(), backend.clone(), FastLayerConfig::default());
     let mut live = live_with(fast, Some(FastLayerConfig::default()), true).await;
@@ -1494,7 +1485,11 @@ async fn end_call_step4_in_flight_task_gets_the_handoff_line_and_one_chat_result
         text.starts_with("I'll text you the result."),
         "hand-off line first: {text}"
     );
-    assert_eq!(model.requests().len(), 3, "the in-flight guard skips the shortcut");
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "the goodbye still needs no model round-trip"
+    );
     live.played().await;
     let end = live.frame(Duration::from_secs(3)).await.expect("end frame");
     assert_eq!(handoff(&end)["reason"], "owner_goodbye");
@@ -1519,16 +1514,18 @@ async fn end_call_step4_in_flight_task_gets_the_handoff_line_and_one_chat_result
     live.server.abort();
 }
 
-// end_call arguments are validated: an unknown reason is a typed refusal and
-// the turn completes in words; an over-long goodbye is cut to 120 chars.
+// #1546 AC4: `end_call` is not one of the model's tools. Asking for it is an
+// ordinary typed refusal: the call does not end, the turn still answers in
+// words, and the next utterance is answered too.
 #[tokio::test]
-async fn end_call_rejects_unknown_reasons_and_bounds_the_goodbye() {
+async fn end_call_is_not_a_model_tool_and_is_refused_without_ending_the_call() {
     let model = ScriptedModel::new(vec![
         vec![Step::Tool(
             "end_call",
-            json!({"reason":"because","goodbye":"Bye."}),
+            json!({"reason":"owner_goodbye","goodbye":"Bye."}),
         )],
         vec![Step::Token("Still here.")],
+        vec![Step::Token("It's sunny today.")],
     ]);
     let fast = agent(
         model.clone(),
@@ -1543,27 +1540,17 @@ async fn end_call_rejects_unknown_reasons_and_bounds_the_goodbye() {
         .unwrap();
     assert_eq!(answer, "Still here.");
     assert!(end_events(&relay.drain()).is_empty());
+    assert!(!model.requests()[0].tools.iter().any(|t| t == "end_call"));
     assert!(model.requests()[1].messages.iter().any(|m| matches!(m,
-        FastMessage::ToolResult { content, is_error: true, .. } if content.contains("invalid_arguments"))));
+        FastMessage::ToolResult { content, is_error: true, .. } if content.contains("tool_not_allowed"))));
 
-    let long = "Thanks so much for the chat today. ".repeat(10);
-    let model = ScriptedModel::new(vec![vec![Step::Tool(
-        "end_call",
-        json!({"reason":"owner_goodbye","goodbye": long}),
-    )]]);
-    let fast = agent(
-        model,
-        Arc::new(FakeBackend::default()),
-        FastLayerConfig::default(),
-    );
-    let (turn_id, speech) = relay.turn("ok we're done");
-    fast.answer(&call(), &turn_id, "ok we're done", speech, CancellationToken::new())
+    let (turn_id, speech) = relay.turn("how's the weather");
+    let answer = fast
+        .answer(&call(), &turn_id, "how's the weather", speech, CancellationToken::new())
         .await
         .unwrap();
-    let ends = end_events(&relay.drain());
-    assert_eq!(ends.len(), 1);
-    assert!(ends[0].0.chars().count() <= 120, "{}", ends[0].0);
-    assert!(ends[0].0.starts_with("Thanks so much for the chat today."));
+    assert_eq!(answer, "It's sunny today.");
+    assert!(end_events(&relay.drain()).is_empty());
 }
 
 // ---------- #1548 shared conversation queue ----------

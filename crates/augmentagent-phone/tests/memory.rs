@@ -553,10 +553,12 @@ async fn profile_listing_is_bounded_in_bytes() {
     assert!(listed.contains("profile forget <key>"));
 }
 
-// ---------- #1557 end_call surfaces and relay-ended handoffData ----------
+// ---------- #1557 tool surfaces and relay-ended handoffData ----------
 
-// TDD 5 / AC5: end_call is a fast-layer tool only. The summarization job and
-// the native phone MCP surface (with or without speech) never expose it.
+// TDD 5 / AC5: end_call is not a tool on any surface. The summarization job,
+// the native phone MCP surface (with or without speech) and the fast layer's
+// two-tool allowlist (#1546 AC4) never expose it; calls end from the owner's
+// spoken goodbye instead.
 #[test]
 fn end_call_is_absent_from_summary_and_native_tool_sets() {
     assert!(memory::FORBIDDEN_SUMMARY_TOOLS.contains(&"end_call"));
@@ -573,7 +575,7 @@ fn end_call_is_absent_from_summary_and_native_tool_sets() {
         assert!(!names.contains("end_call"), "speech={speech}: {names:?}");
         assert!(!names.iter().any(|n| n.contains("end_call")));
     }
-    assert!(augmentagent_phone::fast::TOOL_NAMES.contains(&"end_call"));
+    assert!(!augmentagent_phone::fast::TOOL_NAMES.contains(&"end_call"));
 }
 
 #[derive(Clone, Default)]
