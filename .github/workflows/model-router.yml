@@ -117,11 +117,34 @@ jobs:
       - name: Optional OmniRoute installer contracts
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/11"
 
+  # The trigger paths cover all of docs/, scripts/ and crates/ for the Linux
+  # checks. On a pull request the macOS leg runs only when a file its steps
+  # exercise on macOS changed (docs/ci/macos-batching.md, "Path filters").
+  # Pushes and the nightly run have no base and always run it.
+  mac-paths:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Diff against the merge base, as GitHub path filters do.
+          fetch-depth: 0
+      - id: paths
+        env:
+          MACOS_PATHS_BASE: ${{ github.event.pull_request.base.sha }}
+          MACOS_PATHS_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/mac-paths/1"
+
   installer-macos:
     # Mirrors `installer`; scripts/tests/ci_contract_test.py fails if they
-    # drift. Starts only after the Linux leg passes for the same commit.
+    # drift. Starts only after the Linux leg passes for the same commit, and
+    # on a pull request only when `mac-paths` found a macOS-relevant change.
     name: installer (macos-latest)
-    needs: [installer]
+    needs: [installer, mac-paths]
+    if: needs.mac-paths.outputs.macos == 'true'
     runs-on: macos-latest
     # macOS batching (docs/ci/macos-batching.md): on main one run of this job
     # is in progress and at most one waits; a newer push replaces the waiting
