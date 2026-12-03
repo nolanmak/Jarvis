@@ -2,6 +2,7 @@
 
 mod approval_context;
 mod crm_cmd;
+mod wiki_graph_memory;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
 mod owner_reply_sweep;
@@ -3152,6 +3153,7 @@ mod wiki_graph_help_tests {
             .render_long_help()
             .to_string();
         assert!(help.contains("never page bodies"), "{help}");
+        assert!(help.contains("--include-memory"), "{help}");
         insta::assert_snapshot!("wiki_graph_help", help);
     }
 }
@@ -3313,6 +3315,12 @@ enum WikiOp {
         /// Print `{nodes, edges, groups, generated_at_ms}` as JSON instead of a summary.
         #[arg(long)]
         json: bool,
+        /// Add `memory` nodes (#3098) from the database: phone profile facts,
+        /// call summary notes and loop findings, with a `subtype` of `fact`,
+        /// `call` or `finding`. Keys and labels only, never fact values,
+        /// summaries or finding text.
+        #[arg(long)]
+        include_memory: bool,
     },
     /// Rank knowledge gaps from the wiki graph (#3099).
     ///
@@ -5127,7 +5135,10 @@ async fn main() -> Result<()> {
             }
             WikiOp::Sync { dry_run, no_pull } => run_wiki_sync(&cli, *dry_run, *no_pull).await,
             WikiOp::Index { rebuild } => run_wiki_index(&cli, Arc::clone(&store), *rebuild),
-            WikiOp::Graph { json } => run_wiki_graph(&cli, Arc::clone(&store), *json),
+            WikiOp::Graph {
+                json,
+                include_memory,
+            } => run_wiki_graph(&cli, Arc::clone(&store), *json, *include_memory),
             WikiOp::Gaps { json, limit } => run_wiki_gaps(&cli, &store, *json, *limit),
             WikiOp::Attach { .. } => unreachable!("handled before database initialization"),
         },
@@ -10617,14 +10628,18 @@ mod wiki_freshness_section_tests {
 }
 
 /// `wiki index` — inspect or rebuild the derived index.md (#642).
-fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool) -> Result<()> {
+fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool) -> Result<()> {
     let wiki_root = cli
         .wiki_dir
         .clone()
         .context("--wiki-dir is required for wiki graph")?;
-    let graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
+    let mut graph = augmentagent_wiki::build_graph(&wiki_root, &|id: &str| {
         store.evidence_first_seen_at(id).ok().flatten()
     })?;
+    if include_memory {
+        let memory = wiki_graph_memory::load_memory(&store, &graph, &wiki_root)?;
+        graph.add_memory(memory);
+    }
     if json {
         println!("{}", serde_json::to_string(&graph)?);
     } else {
