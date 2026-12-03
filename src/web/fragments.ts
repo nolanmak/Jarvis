@@ -10,7 +10,7 @@ import { renderPlainText, stripDraftAnnotations } from "./markdown.logic";
 import { fillApproval } from "./fillAsk";
 import { answersFromForm, askLabel, parseNeedsInput } from "./needsInput.logic";
 import { cardRecipients } from "./cardRecipients.logic";
-import { rankPalette, type PaletteAction } from "./palette.logic";
+import { rankPalette, type PaletteAction, type PalettePerson } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
 import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
@@ -42,6 +42,7 @@ export const LEGACY_PAGES: readonly PaletteAction[] = [
   { id: "settings", label: "Settings", href: "/settings" },
   { id: "people", label: "People", href: "/people" },
   { id: "people-stats", label: "Relationship stats", href: "/people/stats" },
+  { id: "brain", label: "Brain", href: "/brain" },
 ];
 
 const PALETTE_ACTIONS: readonly PaletteAction[] = [
@@ -178,11 +179,14 @@ function renderError(res: Response, err: unknown, target = "#j-toast"): void {
 
 export interface FragmentRoutesOptions {
   readDb?: () => ReadDb;
+  /** Person pages for the palette (dashboard.ts passes palettePeople). */
+  people?: () => readonly PalettePerson[];
 }
 
 /** `GET /` plus the `/web/*` fragments. Mount behind requireAuth. */
 export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
   const db = opts.readDb ?? webReadDb;
+  const people = opts.people ?? (() => []);
   const router = Router();
   const handle = (fn: (req: Request, res: Response) => unknown) => async (req: Request, res: Response) => {
     try {
@@ -287,7 +291,8 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
 
   router.get("/web/palette", handle((req, res) => {
     const threads = db().listThreads(false).map((t: WebThread) => ({ id: t.id, title: t.title, updatedAt: t.updated_at }));
-    const entries = rankPalette(query(req, "q"), { actions: PALETTE_ACTIONS, threads }, { limit: 12 });
+    const q = query(req, "q");
+    const entries = rankPalette(q, { actions: PALETTE_ACTIONS, threads, people: q.trim() ? people() : [] }, { limit: 12 });
     res.render("web/palette", { entries });
   }));
 

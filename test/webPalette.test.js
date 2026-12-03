@@ -69,3 +69,11 @@ test('limit caps the result', () => {
   assert.equal(rankPalette('', { actions, threads }, { limit: 2 }).length, 2);
   assert.equal(rankPalette('', { actions, threads }).length, 6);
 });
+
+test('people match only a typed query and rank after actions and threads in the same tier', () => {
+  const people = [{ slug: 'trina-park', name: 'Trina Park' }, { slug: 'zed', name: 'Zed Quill' }];
+  assert.deepEqual(ids(rankPalette('', { actions, threads, people })), ids(rankPalette('', { actions, threads })));
+  const tr = rankPalette('tr', { actions, threads, people });
+  assert.deepEqual(ids(tr), ['t-new', 'trina-park', 'new-thread', 't-old']);
+  assert.deepEqual(tr[1], { kind: 'person', id: 'trina-park', label: 'Trina Park' });
+});
