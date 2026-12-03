@@ -2171,6 +2171,12 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     if let Err(error) = sweep_lease.carry_main_update(repo_root, &head).await {
                         warn!(pr, "merge sweep cannot carry the approval to the main update: {error:#}"); continue;
                     }
+                    // #3205: the sweep moved an owned head itself; the adoption record follows.
+                    if let Some(carried) = pending_carry {
+                        if let Err(error) = adoption::follow_worker_head(&workflow::path(), &repository, pr, &carried.reviewed_head, &head) {
+                            warn!(pr, "merge sweep cannot move the adoption record to the main update: {error:#}");
+                        }
+                    }
                 }
                 // #2458: green but BEHIND main under strict protection. Merge
                 // main in with a merge commit; checks rerun on it and a later
@@ -7469,7 +7475,15 @@ async fn resume_draft_pr(
     // merged `main`, ran the full gate and only then discovered there was
     // nobody to review it — then billed the run and blamed "capacity" for
     // what was usually unknown provenance, every day, forever.
-    let imported = adoption::preflight(repo_root, pr, branch).await?;
+    // #3205: an ownership change outside the worker skips this PR only.
+    let imported = match adoption::preflight(repo_root, pr, branch, dry_run).await? {
+        adoption::Preflight::Changed(why) => {
+            info!(pr, "skip: {why}; discovery rebinds it on a later tick");
+            return Ok(RunReport::held(format!("PR #{pr}: {why}")));
+        }
+        adoption::Preflight::Adopted { .. } => true,
+        adoption::Preflight::NotAdopted => false,
+    };
     if imported { prior_qa = None; prior_notes = None; }
     let reviewer = if imported && authors.is_ok() { adoption::imported_reviewer() }
         else { select_session_isolated_reviewer(&reviewer_pool(), authors, reviewer_status) };

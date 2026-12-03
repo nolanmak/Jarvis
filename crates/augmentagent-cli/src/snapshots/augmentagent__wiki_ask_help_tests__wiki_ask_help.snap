@@ -34,5 +34,10 @@ Options:
       --daemon
           Continue the persistent local conversation in the running phone-enabled daemon. Uses AUGMENTAGENT_PHONE_LOCAL_SOCKET and the daemon's configured wiki
 
+      --neighbors <NEIGHBORS>
+          Graph neighbours of the top search hits to add to the question's wiki context (#3099), ranked by edge weight and freshness. 0 turns expansion off. Ignored with --daemon
+          
+          [default: 3]
+
   -h, --help
           Print help (see a summary with '-h')
