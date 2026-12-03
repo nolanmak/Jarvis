@@ -37,7 +37,7 @@ pub fn compose_user_message(history: &str) -> String {
 pub fn compose_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: COMPOSE_SYSTEM_PROMPT.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some("haiku".into()),
         allowed_tools: Vec::new(),
         add_dirs: Vec::new(),
         permission_mode: "default".into(),
