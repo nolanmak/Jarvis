@@ -7,6 +7,9 @@ pub use loop_options::{loop_delivery_footer, LoopOptions};
 #[path = "wiki_touches.rs"]
 mod wiki_touches;
 pub use wiki_touches::{WikiTouch, WIKI_TOUCH_KINDS, WIKI_TOUCH_RETENTION_MS};
+#[path = "crm_strength.rs"]
+mod crm_strength;
+pub use crm_strength::{CrmStrengthRow, NEVER_HEARD_DAYS};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1785,6 +1788,7 @@ impl Store {
         loop_memory::migrate(conn)?;
         loop_options::migrate(conn)?;
         wiki_touches::migrate(conn)?;
+        crm_strength::migrate(conn)?;
         // Auto-stop deadline (#104 follow-up). Nullable; pre-existing rows
         // migrate cleanly with `None` (run forever until manually stopped).
         if !column_exists(conn, "user_loops", "expires_at_ms")? {

@@ -108,6 +108,30 @@ fn loads_contract_fields_and_skips_deprecated_pages() {
     assert_eq!(blake.name, "Blake Sample", "bold label line names the page");
 }
 
+/// #2791 — the strength job writes 0-100 integers; only the schema's original
+/// fraction is scaled up, so a contact scoring 1 is not read as a top one.
+#[test]
+fn score_scale_distinguishes_a_fraction_from_a_low_whole_score() {
+    let d = tempfile::tempdir().unwrap();
+    let people = d.path().join("people");
+    std::fs::create_dir_all(&people).unwrap();
+    let page = |slug: &str, score: &str| {
+        std::fs::write(
+            people.join(format!("{slug}.md")),
+            format!("---\nkind: person\nstrength:\n  score: {score}\n---\n\n# {slug}\n"),
+        )
+        .unwrap();
+    };
+    page("legacy-fraction", "0.62");
+    page("barely-there", "1");
+    page("unheard", "0");
+    let all = load_contacts(&people);
+    let score = |slug: &str| all.iter().find(|c| c.slug == slug).unwrap().score();
+    assert_eq!(score("legacy-fraction"), 62.0);
+    assert_eq!(score("barely-there"), 1.0);
+    assert_eq!(score("unheard"), 0.0);
+}
+
 #[test]
 fn user_tags_win_and_romantic_is_owner_only() {
     let d = wiki();

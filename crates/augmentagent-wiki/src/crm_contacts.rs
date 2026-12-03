@@ -427,7 +427,13 @@ pub fn parse_contact(path: &Path, src: &str) -> Option<Contact> {
 
 fn parse_strength(v: &Yaml) -> Option<Strength> {
     let raw = v.get("score").and_then(number)?;
-    let score = if raw <= 1.0 { raw * 100.0 } else { raw };
+    // A fraction is the schema's original 0-1 scale. `1` is a 0-100 score the
+    // strength job wrote (a barely-there contact), not a perfect one.
+    let score = if raw > 0.0 && raw < 1.0 {
+        raw * 100.0
+    } else {
+        raw
+    };
     Some(Strength {
         score: (score * 10.0).round() / 10.0,
         computed: v.get("computed").and_then(scalar),
