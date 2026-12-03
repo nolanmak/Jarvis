@@ -17224,18 +17224,33 @@ fn format_local_send_time(at_ms: i64) -> String {
     augmentagent_approval_discord::timeparse::format_local_send_time(at_ms)
 }
 
+/// launchd gives macOS agents no `XDG_RUNTIME_DIR`, so there voice falls back
+/// to the owner-private runtime dir the other macOS sidecars already share
+/// (`scripts/install-sidecar.py`). Linux keeps erroring without a runtime dir.
 fn resolve_discord_voice_socket(
     enabled: bool,
     explicit: Option<std::ffi::OsString>,
     runtime: Option<std::ffi::OsString>,
+    os: &str,
 ) -> Result<Option<PathBuf>> {
     if !enabled { return Ok(None); }
     let path = explicit.filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| runtime.filter(|value| !value.is_empty())
             .map(|value| PathBuf::from(value).join("augmentagent/discord-voice.sock")))
+        .or_else(|| (os == "macos").then(|| {
+            // SAFETY: getuid(2) cannot fail and has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            PathBuf::from(format!("/tmp/augmentagent-{uid}/discord-voice.sock"))
+        }))
         .context("Discord voice needs AUGMENTAGENT_DISCORD_VOICE_SOCKET or XDG_RUNTIME_DIR")?;
     anyhow::ensure!(path.is_absolute(), "Discord voice socket path must be absolute");
+    // `sun_path` is a fixed-size buffer, so an over-long path would otherwise
+    // surface much later as an opaque connect failure.
+    let limit = if os == "macos" { 104 } else { 108 };
+    anyhow::ensure!(path.as_os_str().len() < limit,
+        "Discord voice socket path must be under {limit} bytes on {os}: {} bytes",
+        path.as_os_str().len());
     Ok(Some(path))
 }
 
@@ -17502,7 +17517,8 @@ async fn start_discord_broker(
 
     let voice_enabled = std::env::var("AUGMENTAGENT_DISCORD_VOICE_ENABLED").as_deref() == Ok("1");
     let voice_socket_path = resolve_discord_voice_socket(voice_enabled,
-        std::env::var_os("AUGMENTAGENT_DISCORD_VOICE_SOCKET"), std::env::var_os("XDG_RUNTIME_DIR"))?;
+        std::env::var_os("AUGMENTAGENT_DISCORD_VOICE_SOCKET"), std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::consts::OS)?;
 
     let query_handler=shared_query;
     // #428 — `!journal` write-back bridge. Present iff SHADOWNOTE_* config
