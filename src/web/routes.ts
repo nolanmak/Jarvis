@@ -8,6 +8,7 @@ import { getActions, getDb, getScheduledActions } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
+import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
 import { MAX_MESSAGE_LIMIT, ReadDb, type ThreadLog } from "./readDb";
@@ -170,7 +171,8 @@ export function webReadDb(): ReadDb {
 /** The process-wide change watcher; started on first use and never stopped. */
 export function webWatcher(): ChangeWatcher {
   if (!defaultWatcher) {
-    defaultWatcher = new ChangeWatcher(webReadDb());
+    const brain = webBrainGraph();
+    defaultWatcher = new ChangeWatcher(webReadDb(), { wikiKey: () => brain.key() });
     defaultWatcher.setMaxListeners(0);
     defaultWatcher.start();
   }
@@ -180,6 +182,7 @@ export function webWatcher(): ChangeWatcher {
 export interface WebRoutesOptions {
   readDb?: () => ReadDb;
   watcher?: () => ChangeWatcher;
+  brainGraph?: () => BrainGraphCache;
   heartbeatMs?: number;
 }
 
@@ -212,8 +215,8 @@ function streamEvents(watcher: ChangeWatcher, heartbeatMs: number, req: Request,
   res.flushHeaders();
   res.write(": connected\n\n");
   const onEvent = (ev: WatchEvent) => {
-    const data = ev.type === "changed" ? { thread_id: ev.thread_id } : {};
-    res.write(`event: ${ev.type}\ndata: ${JSON.stringify(data)}\n\n`);
+    const { type, ...data } = ev;
+    res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   const heartbeat = setInterval(() => res.write(": heartbeat\n\n"), heartbeatMs);
   watcher.on("event", onEvent);
@@ -227,6 +230,7 @@ function streamEvents(watcher: ChangeWatcher, heartbeatMs: number, req: Request,
 export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   const db = opts.readDb ?? webReadDb;
   const watcher = opts.watcher ?? webWatcher;
+  const brain = opts.brainGraph ?? webBrainGraph;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const id = (req: Request) => String(req.params.id);
   const router = Router();
@@ -245,6 +249,7 @@ export function createWebRoutes(opts: WebRoutesOptions = {}): Router {
   router.post("/api/web/approvals/:id/fill", json(200, (req) => fillApproval(id(req), req.body)));
   router.get("/api/web/approvals", json(200, () => listApprovals()));
   router.post("/api/web/approvals/:id", json(200, (req) => resolveApproval(id(req), req.body)));
+  router.get("/api/web/brain/graph", json(200, () => brain().get()));
   router.get("/api/web/events", (req, res) => {
     try {
       streamEvents(watcher(), heartbeatMs, req, res);
