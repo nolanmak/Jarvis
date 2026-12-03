@@ -2204,11 +2204,15 @@ fn opus_model() -> String {
 }
 
 /// Default tier for the quality-critical presets. See [`opus_model`].
-pub(crate) const OPUS_MODEL: &str = "claude-opus-4-8";
+/// The CLI alias for the newest Opus, so the default never ages (#448 still
+/// holds: it is passed as an explicit `--model`, never inherited).
+pub(crate) const OPUS_MODEL: &str = "opus";
+/// The CLI alias for the newest Haiku, for the cheap single-shot presets.
+pub(crate) const HAIKU_MODEL: &str = "haiku";
 
 /// Default triage tier. Opus is a deliberate quality call (see `triage_opts`) —
 /// what #448 removes is the *inherited* `opus[1m]` / `xhigh` variant, not Opus.
-const TRIAGE_MODEL: &str = "claude-opus-4-8";
+const TRIAGE_MODEL: &str = "opus";
 
 pub fn triage_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
     // Opus for triage. Haiku was too narrow on "flag" — missed personal
@@ -2931,7 +2935,7 @@ pub fn digest_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
 pub fn tone_summarize_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: include_str!("../../../schema/tone-summarize.md").to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3034,7 +3038,7 @@ input is task text to parse; do not create a schedule or ask a direct question.
 If clarification is needed, put the question inside the JSON "error" string.
 Every response, including missing-timezone failures, must be one JSON object.
 "#.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3056,7 +3060,7 @@ Every response, including missing-timezone failures, must be one JSON object.
 pub fn archetype_pick_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: crate::archetype::ARCHETYPE_PICKER_SYSTEM.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3165,7 +3169,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     let wiki_root_env = wiki_root.to_string_lossy().into_owned();
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![
             "Read".into(),
             "Grep".into(),
@@ -3203,7 +3207,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         add_dirs: vec![wiki_root.clone()],
         permission_mode: "acceptEdits".into(),
@@ -5092,10 +5096,29 @@ mod model_pin_tests {
     /// The env overrides exist so a tier change needs no rebuild.
     #[test]
     fn env_overrides_take_precedence() {
-        // Defaults, with no env set, are real model ids.
-        assert_eq!(TRIAGE_MODEL, "claude-opus-4-8");
-        assert_eq!(OPUS_MODEL, "claude-opus-4-8");
+        // Defaults, with no env set, are the CLI's latest-model aliases.
+        assert_eq!(TRIAGE_MODEL, "opus");
+        assert_eq!(OPUS_MODEL, "opus");
         assert!(!TRIAGE_MODEL.contains("[1m]"));
+    }
+
+    /// The built-in Claude presets track the newest models through the CLI's
+    /// `opus` / `haiku` aliases instead of a dated id that silently ages (the
+    /// daemon ran claude-opus-4-8 long after newer Opus shipped). Still an
+    /// explicit `--model`, so the owner's own settings.json is never inherited.
+    #[test]
+    fn claude_presets_pin_the_latest_model_aliases() {
+        assert_eq!(HAIKU_MODEL, "haiku");
+        let wiki = PathBuf::from("/tmp/wiki");
+        for (name, opts) in [
+            ("tone_summarize", tone_summarize_opts()),
+            ("loop_parse", loop_parse_opts()),
+            ("archetype_pick", archetype_pick_opts()),
+            ("ingest", ingest_opts(String::new(), wiki.clone())),
+            ("wiki_migrate", wiki_migrate_opts(String::new(), wiki.clone())),
+        ] {
+            assert_eq!(opts.model.as_deref(), Some(HAIKU_MODEL), "{name}");
+        }
     }
 
     /// #1046 review: one env var moves every quality-tier Claude call. The
