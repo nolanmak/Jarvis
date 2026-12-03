@@ -206,14 +206,34 @@ def quiesce_worker(uid, timeout=5, enumerate_pids=None, kill=None, reap=None):
     raise RuntimeError('native descendants did not quiesce; runtime export refused')
 
 
+CODEX_SCRATCH = Path('.codex') / 'tmp'
+
+
+def codex_arg0_scratch(name):
+    # codex keeps per-process PATH-alias helper links (apply_patch -> codex) under
+    # $CODEX_HOME/tmp/arg0/ (older) or tmp/arg0-linux/ (0.164+); it recreates them on start.
+    return name.startswith('arg0')
+
+
+def export_area(home, path):
+    parts = Path(path).relative_to(home).parts
+    scratch = CODEX_SCRATCH.parts
+    if len(parts) > len(scratch) and parts[:len(scratch)] == scratch and codex_arg0_scratch(parts[len(scratch)]):
+        return 'codex_arg0'
+    return 'other'
+
+
 def export_home(send, home=Path('/home/worker')):
     total = 0
     for root, directories, files in os.walk(home, followlinks=False):
+        if Path(root) == home / CODEX_SCRATCH:
+            # Only codex's arg0 scratch is pruned, never followed; every other link still refuses export.
+            directories[:] = [name for name in directories if not codex_arg0_scratch(name)]
         for name in directories:
             if (Path(root) / name).is_symlink():
                 error = ValueError('runtime directory symlink')
                 error.export_kind = 'directory_symlink'
-                error.export_area = 'codex_arg0' if str(Path(root) / name).startswith('/home/worker/.codex/tmp/arg0/') else 'other'
+                error.export_area = export_area(home, Path(root) / name)
                 raise error
         for name in files:
             path = Path(root) / name
@@ -221,7 +241,7 @@ def export_home(send, home=Path('/home/worker')):
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
             except OSError as error:
                 error.export_kind = 'symlink' if path.is_symlink() else 'open_failure'
-                error.export_area = 'codex_arg0' if str(path).startswith('/home/worker/.codex/tmp/arg0/') else 'other'
+                error.export_area = export_area(home, path)
                 raise
             with os.fdopen(fd, 'rb') as stream:
                 info = os.fstat(stream.fileno())
