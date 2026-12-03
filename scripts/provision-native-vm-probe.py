@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare private, explicit native VM artifacts; never install daemon policy."""
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -90,8 +91,70 @@ def interpreter_layout():
     return python, Path('/usr/lib') / ('python' + '.'.join(map(str, sys.version_info[:2])))
 
 
+# Scripts that run on the staged interpreter inside the VM, and the sibling
+# modules they load from /root rather than from the runtime.
+GUEST_SCRIPTS = ('native-provider-vm-guest.py', 'native-provider-gateway.py')
+GUEST_LOCAL_MODULES = {'native_provider_gateway'}
+# Files whose owning packages make up the staged stdlib. Debian 13 ships json
+# and encodings in libpython3.X-minimal and ctypes in libpython3.X-stdlib.
+# Ubuntu ships json in -stdlib too, so the ctypes probe adds nothing there.
+STDLIB_PROBES = ('json/__init__.py', 'encodings/__init__.py', 'ctypes/__init__.py')
+
+
+def imported_modules(tree, package_name='', top_level_only=False):
+    """Absolute names (with their parent packages) that a module imports.
+
+    top_level_only skips imports nested in try/if blocks and functions, which
+    stdlib modules use for optional or platform-specific dependencies."""
+    found = set()
+    for node in tree.body if top_level_only else ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module != '__future__':
+            found.add(node.module)
+        elif isinstance(node, ast.ImportFrom) and package_name:
+            base = package_name.split('.')[:len(package_name.split('.')) - node.level + 1]
+            if base:
+                found.add('.'.join(base + ([node.module] if node.module else [])))
+    return {'.'.join(name.split('.')[:depth]) for name in found for depth in range(1, name.count('.') + 2)}
+
+
+def require_guest_imports(stdlib, sources, builtins=sys.builtin_module_names):
+    """Refuse a runtime in which a module the guest imports would not resolve."""
+    staged = {path.relative_to(stdlib).as_posix() for path in sources if path.is_relative_to(stdlib)}
+    extensions = {entry.removeprefix('lib-dynload/').split('.', 1)[0] for entry in staged
+                  if entry.startswith('lib-dynload/') and entry.endswith('.so')}
+    def locate(module):
+        relative = module.replace('.', '/')
+        if relative + '/__init__.py' in staged:
+            return relative + '/__init__.py', module
+        if relative + '.py' in staged:
+            return relative + '.py', module.rpartition('.')[0]
+        return None, None
+    pending = {'encodings'}
+    for script in GUEST_SCRIPTS:
+        pending |= imported_modules(ast.parse(Path(__file__).with_name(script).read_bytes())) - GUEST_LOCAL_MODULES
+    seen, missing = set(), set()
+    while pending:
+        module = pending.pop()
+        seen.add(module)
+        if module in builtins or module in extensions:
+            continue
+        source, package_name = locate(module)
+        if source is None:
+            # os.path and (from 3.13) collections.abc have no file: the parent
+            # registers them in sys.modules under their quoted full name.
+            parent, _ = locate(module.rpartition('.')[0]) if '.' in module else (None, None)
+            if parent is None or not re.search(rb'[\'"]' + re.escape(module.encode()) + rb'[\'"]', (stdlib / parent).read_bytes()):
+                missing.add(module)
+            continue
+        pending |= imported_modules(ast.parse((stdlib / source).read_bytes()), package_name, True) - seen
+    if missing:
+        raise ValueError('staged runtime lacks modules the guest imports: ' + ', '.join(sorted(missing)))
+
+
 def runtime_sources(python, stdlib):
-    packages = {package(python), package(stdlib / 'json/__init__.py'), package(stdlib / 'encodings/__init__.py')}
+    packages = {package(python)} | {package(stdlib / probe) for probe in STDLIB_PROBES if (stdlib / probe).exists()}
     sources = {python}
     for name in sorted(packages):
         for raw in dpkg_query('-L', name).splitlines():
@@ -100,6 +163,7 @@ def runtime_sources(python, stdlib):
                 continue
             if path.is_file() and (path == python or path.is_relative_to(stdlib)):
                 sources.add(path)
+    require_guest_imports(stdlib, sources)
     return packages, sources
 
 

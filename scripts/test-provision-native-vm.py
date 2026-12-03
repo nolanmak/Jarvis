@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Private fixture-only profile union tests; no runtime, network or model calls."""
+import ast
 import importlib.util
 import json
 import hashlib
 import os
+import re
 import subprocess
+import sys
+import sysconfig
 from pathlib import Path
 import tempfile
 import types
@@ -32,7 +36,101 @@ def fake_stage(destination, native, bases=()):
     (destination / 'manifest.json').chmod(0o400)
 
 
+def guest_imports():
+    names = set()
+    for script in ('native-provider-vm-guest.py', 'native-provider-gateway.py'):
+        for node in ast.walk(ast.parse(Path(__file__).with_name(script).read_bytes())):
+            if isinstance(node, ast.Import):
+                names.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                names.add(node.module)
+    return names - {'native_provider_gateway'}
+
+
+def fake_distribution(root, version, json_package, stdlib_installed=True):
+    """Lay out a Debian-style interpreter split across -minimal and -stdlib."""
+    usr = root / 'usr'
+    python = usr / 'bin' / ('python' + version)
+    stdlib = usr / 'lib' / ('python' + version)
+    minimal, full = 'libpython' + version + '-minimal', 'libpython' + version + '-stdlib'
+    owned = {'python' + version + '-minimal': {python: b'interpreter'}, minimal: {}, full: {}}
+    owned[minimal][stdlib / 'encodings/__init__.py'] = b''
+    for name in guest_imports():
+        if name.split('.')[0] in ('ctypes', 'json'):
+            continue
+        parts = name.split('.')
+        for depth in range(1, len(parts)):
+            owned[minimal][stdlib.joinpath(*parts[:depth], '__init__.py')] = b''
+        owned[minimal][stdlib.joinpath(*parts[:-1], parts[-1] + '.py')] = b''
+    owned[json_package(minimal, full)][stdlib / 'json/__init__.py'] = b'from .decoder import JSONDecoder\n'
+    owned[json_package(minimal, full)][stdlib / 'json/decoder.py'] = b'import re\n'
+    owned[full][stdlib / 'ctypes/__init__.py'] = b'from _ctypes import Union\nfrom ctypes._endian import BigEndianStructure\n'
+    owned[full][stdlib / 'ctypes/_endian.py'] = b'import sys\n'
+    owned[full][stdlib / 'lib-dynload/_ctypes.cpython-313-x86_64-linux-gnu.so'] = b'\x7fELF'
+    if not stdlib_installed:
+        del owned[full]
+    for files in owned.values():
+        for path, data in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+    def dpkg_query(mode, argument):
+        if mode == '-S':
+            owners = [name for name, files in owned.items() if Path(argument) in files]
+            if not owners:
+                raise subprocess.CalledProcessError(1, ['dpkg-query', mode, argument])
+            return ''.join(owner + ': ' + argument + '\n' for owner in owners)
+        if argument not in owned:
+            raise subprocess.CalledProcessError(1, ['dpkg-query', mode, argument])
+        listing = {parent for path in owned[argument] for parent in path.parents if parent.is_relative_to(usr)}
+        return '\n'.join(map(str, sorted(listing | set(owned[argument])))) + '\n'
+    return python, stdlib, dpkg_query
+
+
 class ProvisionTests(unittest.TestCase):
+    def stage_fake(self, root, version, json_package, stdlib_installed=True):
+        python, stdlib, query = fake_distribution(root, version, json_package, stdlib_installed)
+        native = root / 'claude'; native.write_bytes(b'native'); native.chmod(0o755)
+        with patch.object(p, 'interpreter_layout', return_value=(python, stdlib)), \
+                patch.object(p, 'dpkg_query', side_effect=query), \
+                patch.object(p, 'dependencies', return_value=[]), \
+                patch.object(p, 'trusted_source', side_effect=Path.resolve):
+            p.stage_runtime(root / 'runtime', native)
+        return json.loads((root / 'runtime/manifest.json').read_text())
+
+    def test_stage_runtime_includes_stdlib_package_when_json_is_in_minimal(self):
+        # Debian 13: json and encodings live in libpython3.13-minimal, so the
+        # package owning json no longer drags in libpython3.13-stdlib.
+        with tempfile.TemporaryDirectory() as name:
+            manifest = self.stage_fake(Path(name).resolve(), '3.13', lambda minimal, full: minimal)
+            files = [entry['path'] for entry in manifest['files']]
+            self.assertIn('libpython3.13-stdlib', manifest['packages'])
+            self.assertTrue(any(path.endswith('/python3.13/ctypes/__init__.py') for path in files), files)
+            self.assertTrue(any(re.search(r'/python3\.13/lib-dynload/_ctypes\.[^/]*\.so$', path) for path in files), files)
+
+    def test_stage_runtime_package_set_unchanged_when_json_is_in_stdlib(self):
+        # Ubuntu 24.04: json already pulls in libpython3.12-stdlib.
+        with tempfile.TemporaryDirectory() as name:
+            manifest = self.stage_fake(Path(name).resolve(), '3.12', lambda minimal, full: full)
+            self.assertEqual(manifest['packages'], ['libpython3.12-minimal', 'libpython3.12-stdlib', 'python3.12-minimal'])
+
+    def test_stage_runtime_refuses_when_guest_import_is_missing(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            with self.assertRaisesRegex(ValueError, 'ctypes'):
+                self.stage_fake(root, '3.13', lambda minimal, full: minimal, stdlib_installed=False)
+            self.assertFalse((root / 'runtime').exists(), 'nothing may be staged for a broken runtime')
+
+    def test_complete_host_stdlib_satisfies_guest_imports(self):
+        # The import closure must not refuse a real, complete stdlib, and it
+        # must follow ctypes down to its compiled _ctypes extension.
+        stdlib = Path(sysconfig.get_paths()['stdlib']).resolve()
+        sources = {path for path in stdlib.rglob('*') if path.is_file() and 'site-packages' not in path.parts}
+        p.require_guest_imports(stdlib, sources)
+        if '_ctypes' not in sys.builtin_module_names:
+            without = {path for path in sources if not path.name.startswith('_ctypes.')}
+            with self.assertRaisesRegex(ValueError, '_ctypes'):
+                p.require_guest_imports(stdlib, without)
+
     def test_codex_companion_is_manifest_bound_and_launchable_without_host_fallback(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
