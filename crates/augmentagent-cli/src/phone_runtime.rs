@@ -44,7 +44,9 @@ pub async fn start(
         return Ok(None);
     };
     let configured = settings.build(store.clone())?;
-    let listener = tokio::net::TcpListener::bind(configured.bind).await?;
+    // A systemd socket unit holds the port across restarts (calls arriving
+    // mid-deploy queue instead of failing); without one this binds as before.
+    let listener = augmentagent_sd_listen::tcp_listener(configured.bind).await?;
     let router = AgentRouter::new(store);
     let runtime = PhoneRuntime::start(
         configured.service.clone(),
