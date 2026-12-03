@@ -3243,6 +3243,11 @@ enum WikiOp {
         /// Uses AUGMENTAGENT_PHONE_LOCAL_SOCKET and the daemon's configured wiki.
         #[arg(long, conflicts_with = "post")]
         daemon: bool,
+        /// Graph neighbours of the top search hits to add to the question's
+        /// wiki context (#3099), ranked by edge weight and freshness. 0 turns
+        /// expansion off. Ignored with --daemon.
+        #[arg(long, default_value_t = augmentagent_wiki::ask_context::DEFAULT_NEIGHBORS)]
+        neighbors: usize,
     },
     /// Backfill v2 schema fields onto cold person pages via Haiku. See #78.
     ///
@@ -5101,13 +5106,13 @@ async fn main() -> Result<()> {
         },
         Cmd::Wiki { ref op } => match op {
             WikiOp::Lint { out } => run_wiki_lint(&cli, Arc::clone(&store), out.clone()).await,
-            WikiOp::Ask { question, stdin, post, daemon } => {
+            WikiOp::Ask { question, stdin, post, daemon, neighbors } => {
                 let question = if *stdin { read_wiki_question(std::io::stdin().lock())? }
                     else { question.clone().context("question or --stdin is required")? };
                 if *daemon {
                     println!("{}", local_phone::ask(question).await?);
                     Ok(())
-                } else { run_wiki_ask(&cli, question, *post).await }
+                } else { run_wiki_ask(&cli, &store, question, *post, *neighbors).await }
             },
             WikiOp::Migrate {
                 to,
@@ -10370,11 +10375,12 @@ mod wiki_question_stdin_tests {
     }
 }
 
-async fn run_wiki_ask(cli: &Cli, question: String, post: bool) -> Result<()> {
+async fn run_wiki_ask(cli: &Cli, store: &Store, question: String, post: bool, neighbors: usize) -> Result<()> {
     let wiki_root = cli
         .wiki_dir
         .clone()
         .context("--wiki-dir is required for wiki ask")?;
+    let question = format!("{}{question}", wiki_ask_context(&wiki_root, store, &question, neighbors));
 
     let reasoner = build_reasoner();
     let repo_root = std::env::current_dir().context("current_dir")?;
@@ -10641,6 +10647,24 @@ fn run_wiki_graph(cli: &Cli, store: Arc<Store>, json: bool, include_memory: bool
         println!("wiki graph: {nodes} nodes, {edges} edges");
     }
     Ok(())
+}
+
+/// #3099 — search hits plus graph neighbours as a bounded `<wiki_context>`
+/// block, touching each page as `wiki_ask`. Empty on any graph failure.
+fn wiki_ask_context(wiki_root: &std::path::Path, store: &Store, question: &str, neighbors: usize) -> String {
+    use augmentagent_wiki::ask_context::{build_ask_context, AskContextOpts};
+    let resolve = |id: &str| store.evidence_first_seen_at(id).ok().flatten();
+    let graph = match augmentagent_wiki::build_graph(wiki_root, &resolve) {
+        Ok(graph) => graph,
+        Err(error) => {
+            warn!(%error, "wiki ask: graph context skipped");
+            return String::new();
+        }
+    };
+    let touch = |event| augmentagent_wiki::touch::record(store, event);
+    let opts = AskContextOpts { neighbors, ..Default::default() };
+    let context = build_ask_context(wiki_root, &graph, question, opts, &touch).render();
+    if context.is_empty() { context } else { format!("{context}\n") }
 }
 
 fn run_wiki_gaps(cli: &Cli, store: &Store, json: bool, limit: usize) -> Result<()> {
