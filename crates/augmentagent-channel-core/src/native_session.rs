@@ -248,6 +248,20 @@ impl Lease {
         Ok(())
     }
 
+    /// #2802 — the provider refused this turn (a quota wall) and no tool
+    /// ran: nothing happened on the native side, so release the writer
+    /// without marking the session uncertain. A session ID the CLI reported
+    /// is kept, so the conversation resumes it. Callers must not use this
+    /// once a tool ran; dropping the lease then keeps inspect-first.
+    pub fn release_refused(mut self) {
+        let mut state = self.session.state.lock().expect("native session mutex poisoned");
+        if let (Some(observed), None) = (&self.observed_id, &state.id) {
+            state.id = Some(observed.clone());
+        }
+        state.active = false;
+        self.finished = true;
+    }
+
     /// Only a successful completed native turn may clear the active writer.
     pub fn finish(mut self) -> anyhow::Result<String> {
         let id = self.observed_id.as_ref()

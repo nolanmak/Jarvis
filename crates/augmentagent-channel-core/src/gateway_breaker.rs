@@ -266,6 +266,8 @@ impl GatewayBreaker {
                     format!("{failures} consecutive routed {} failure(s) at the model gateway", outcome.label())
                 },
                 strikes: None,
+                // The breaker drives its own probes off an elapsed `until`.
+                probe_after: None,
                 breaker: Some(BreakerState { failures, cooldown_secs }),
             })
         });

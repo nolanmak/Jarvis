@@ -35,11 +35,63 @@ pub struct CooldownEntry {
     /// strikes has an `until` in the past. Older binaries ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strikes: Option<Strikes>,
+    /// #2802 — a long latch (a quota wall days out) may still end early: a
+    /// usage reset, a credit top-up. From this instant one caller may probe
+    /// the provider ([`CooldownLatch::claim_probe`]); a success clears the
+    /// latch, a failure leaves it and the next probe is one interval later.
+    /// Older binaries ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_after: Option<DateTime<Utc>>,
     /// #2400 — breaker bookkeeping for the reserved key the
     /// [`gateway_breaker`](crate::gateway_breaker) writes. Provider entries
     /// never carry one, and older binaries ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaker: Option<BreakerState>,
+}
+
+tokio::task_local! {
+    /// #2802 — a due probe already claimed by an outer caller and not yet
+    /// spent. A surface turn claims the probe to decide WHICH provider runs
+    /// (see `surface_turn`), then dispatches through the fallback chain,
+    /// which checks the same latch: without the handover the chain would
+    /// find the claim gone and skip the very provider the turn is running
+    /// on. The claim is spent by the first matching
+    /// [`CooldownLatch::claim_probe`] inside the scope, so one claim is
+    /// still exactly one probe.
+    static PROBE_CLAIM: std::cell::Cell<Option<&'static str>>;
+}
+
+/// #2802 — run `call` holding a claimed probe for `provider` (nothing when
+/// `None`). Only the task that scopes it sees the claim, exactly like the
+/// native-session scope the same turn carries.
+pub async fn with_probe_claim<F: std::future::Future>(
+    provider: Option<&'static str>,
+    call: F,
+) -> F::Output {
+    PROBE_CLAIM.scope(std::cell::Cell::new(provider), call).await
+}
+
+/// Take an outer caller's unspent claim for `provider`, if it holds one.
+fn take_probe_claim(provider: &str) -> bool {
+    PROBE_CLAIM
+        .try_with(|held| {
+            let mine = held.get().is_some_and(|claimed| claimed == provider);
+            if mine {
+                held.set(None);
+            }
+            mine
+        })
+        .unwrap_or(false)
+}
+
+/// #2802 — how often a long latch is re-probed. Env-tunable.
+pub fn probe_interval() -> chrono::Duration {
+    let secs = std::env::var("AUGMENTAGENT_COOLDOWN_PROBE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(1800);
+    chrono::Duration::seconds(secs)
 }
 
 /// A run of consecutive unrecognised failures for one provider.
@@ -183,9 +235,37 @@ impl CooldownLatch {
             .chars()
             .take(160)
             .collect();
+        // A latch longer than one probe interval is re-probed (#2802).
+        let now = Utc::now();
+        let probe_after = (until - now > probe_interval()).then(|| now + probe_interval());
         // A latch starts a new run: earlier strikes are spent.
-        map.insert(provider.to_string(), CooldownEntry { until, reason, strikes: None, breaker: None });
+        map.insert(
+            provider.to_string(),
+            CooldownEntry { until, reason, strikes: None, probe_after, breaker: None },
+        );
         self.write_all(&map);
+    }
+
+    /// #2802 — may this caller probe latched `provider` now? True at most
+    /// once per probe interval: the claim moves the next probe one interval
+    /// on before returning, so concurrent callers do not all spawn it. A
+    /// short latch (no probe instant) is never probed early. A claim an
+    /// outer caller already took for this provider
+    /// ([`with_probe_claim`]) is handed over here rather than competing
+    /// with it for the next interval's probe.
+    pub fn claim_probe(&self, provider: &str) -> bool {
+        if take_probe_claim(provider) {
+            return true;
+        }
+        let now = Utc::now();
+        let mut map = self.read_all();
+        let Some(entry) = map.get_mut(provider) else { return false };
+        if entry.until <= now || !entry.probe_after.is_some_and(|at| at <= now) {
+            return false;
+        }
+        entry.probe_after = Some(now + probe_interval());
+        self.write_all(&map);
+        true
     }
 
     /// #1040 — count one more consecutive unrecognised failure for `provider`
@@ -200,6 +280,7 @@ impl CooldownLatch {
             until: now,
             reason: "unrecognised failures (not latched)".into(),
             strikes: None,
+            probe_after: None,
             breaker: None,
         });
         let count = match entry.strikes {
@@ -337,6 +418,7 @@ mod tests {
                 until: Utc::now() - chrono::Duration::minutes(1),
                 reason: "expired cooldown".into(),
                 strikes: None,
+                probe_after: None,
                 breaker: Some(state),
             })
         });
@@ -365,5 +447,46 @@ mod tests {
         let until = Utc::now() + chrono::Duration::minutes(1);
         latch.latch("claude", until, "x");
         assert_eq!(latch.latched_until("claude"), Some(until));
+    }
+
+    /// #2802 — a weekly wall latches for days, but Claude may come back
+    /// early. One caller per interval may probe; the claim is exclusive.
+    #[test]
+    fn a_long_latch_is_probed_once_per_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        assert!(!latch.claim_probe("claude"), "not before the first interval");
+        // A short latch is never probed early.
+        latch.latch("codex", Utc::now() + chrono::Duration::minutes(1), "outage");
+        assert!(latch.read_all()["codex"].probe_after.is_none());
+        // The interval passes.
+        let mut map = latch.read_all();
+        map.get_mut("claude").unwrap().probe_after = Some(Utc::now() - chrono::Duration::seconds(1));
+        latch.write_all(&map);
+        assert!(latch.claim_probe("claude"), "the probe is due");
+        assert!(!latch.claim_probe("claude"), "and claimed once");
+        assert!(latch.latched_until("claude").is_some(), "probing does not clear the latch");
+    }
+
+    /// #2802 — a caller that claimed the probe to decide which provider runs
+    /// hands that claim to the inner caller which actually spawns it, so the
+    /// provider is not skipped as latched. Exactly one probe per claim, and
+    /// only for the named provider.
+    #[tokio::test]
+    async fn a_scoped_claim_is_handed_to_the_inner_caller_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let latch = CooldownLatch::at(dir.path().join("cooldowns.json"));
+        latch.latch("claude", Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        latch.latch("codex", Utc::now() + chrono::Duration::hours(40), "weekly limit");
+        assert!(!latch.claim_probe("claude"), "the first interval has not passed");
+        with_probe_claim(Some("claude"), async {
+            assert!(latch.claim_probe("claude"), "the outer claim is handed over");
+            assert!(!latch.claim_probe("claude"), "one claim is one probe");
+            assert!(!latch.claim_probe("codex"), "and belongs to one provider");
+        })
+        .await;
+        // Outside the scope nothing is borrowed from an outer caller.
+        assert!(!latch.claim_probe("claude"));
     }
 }

@@ -98,8 +98,11 @@ fn reset_touches_only_its_own_conversation_and_is_a_no_op_when_unbound() {
     assert_eq!(again.resolved_turns, 0);
 }
 
+/// #2802 — a Discord text channel left uncertain (Claude's weekly wall cut
+/// a turn off) had no way out: the reset refused Discord. It now resets the
+/// channel through its own tables, so the next turn starts fresh.
 #[test]
-fn reset_refuses_discord_channels_which_keep_their_own_tables() {
+fn reset_clears_a_wedged_discord_channel_through_its_own_tables() {
     let (_dir, store) = store();
     let discord = SurfaceConversationRef::new(
         SurfaceAccountRef::new(SurfacePlatform::new("discord").unwrap(), "guild").unwrap(),
@@ -107,7 +110,31 @@ fn reset_refuses_discord_channels_which_keep_their_own_tables() {
         None,
     )
     .unwrap();
-    assert!(store.reset_surface_conversation(&discord).is_err());
+    let binding = NativeConversation {
+        conversation: discord.clone(),
+        provider: "claude".into(),
+        native_session_id: "claude-session".into(),
+        cwd: "/wiki".into(),
+        uncertain: false,
+    };
+    store.bind_surface_conversation(&binding).unwrap();
+    let wedged = SurfaceTurnRef::new(discord.clone(), "turn-1").unwrap();
+    store.claim_surface_turn(&wedged).unwrap();
+    store.finish_surface_turn(&wedged, false).unwrap();
+    store.mark_surface_conversation_uncertain(&discord).unwrap();
+    let next = SurfaceTurnRef::new(discord.clone(), "turn-2").unwrap();
+    assert!(store.claim_surface_turn(&next).is_err(), "wedged before the reset");
+
+    let reset = store.reset_surface_conversation(&discord).unwrap();
+    assert_eq!(reset.previous.map(|p| (p.provider, p.uncertain)), Some(("claude".into(), true)));
+    assert_eq!(reset.resolved_turns, 1);
+    assert_eq!(store.surface_conversation(&discord).unwrap(), None);
+    assert_eq!(store.discord_conversation("guild", "channel").unwrap(), None);
+    store.claim_surface_turn(&next).unwrap();
+    // A fresh binding is accepted again.
+    store.bind_surface_conversation(&NativeConversation {
+        native_session_id: "codex-thread".into(), provider: "codex".into(), ..binding
+    }).unwrap();
 }
 
 fn record(store: &Store, lane: &SurfaceConversationRef, event_id: &str, at: i64) -> i64 {

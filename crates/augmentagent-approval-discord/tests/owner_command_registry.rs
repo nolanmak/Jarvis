@@ -13,7 +13,7 @@ use augmentagent_approval_discord::owner_commands::{
 
 const EVENT_HANDLER: &str = include_str!("../src/event_handler.rs");
 
-const KNOWN_DISCORD_TRIGGERS: [&str; 10] = [
+const KNOWN_DISCORD_TRIGGERS: [&str; 11] = [
     "!autoship",
     "model",
     "loop",
@@ -24,6 +24,8 @@ const KNOWN_DISCORD_TRIGGERS: [&str; 10] = [
     "button:loop_dismiss",
     "/search",
     "/yolo",
+    // #2802 — `reset` / `new`, through the owner text command hook.
+    "reset",
 ];
 
 #[test]

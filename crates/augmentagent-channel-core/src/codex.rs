@@ -483,6 +483,7 @@ impl CodexCliReasoner {
             self.usage_log.clone(),self.kind,model.as_str(),capability,call_started,
         );
         let mut observed_usage: Option<crate::token_usage::TokenUsage> = None;
+        let mut tools_ran = false;
         while let Some(line) = lines.next_line().await? {
             let line = line.trim();
             if line.is_empty() {
@@ -506,6 +507,14 @@ impl CodexCliReasoner {
             }
             if kind.is_some_and(|k| k.starts_with("turn.") || k.starts_with("item.")) {
                 turn_began = true;
+            }
+            // #2802 — any item but the agent's own text or reasoning is a
+            // tool (command, file change, MCP call) that may have acted.
+            if kind.is_some_and(|k| k.starts_with("item."))
+                && !matches!(v.pointer("/item/type").and_then(|t| t.as_str()),
+                    Some("agent_message" | "reasoning") | None)
+            {
+                tools_ran = true;
             }
             if let Some(usage) = crate::token_usage::codex_turn_usage(&v) {
                 observed_usage = Some(usage);
@@ -594,6 +603,7 @@ impl CodexCliReasoner {
             // Defensive: some limiter builds have surfaced the refusal as
             // ordinary text (the claude failure shape). Catch it here too.
             if crate::reasoner::is_rate_limited(&final_text) {
+                crate::reasoner::release_refused_lease(native_lease, tools_ran);
                 return Err(turn_error(provider, FailureClass::Quota, capability, final_text));
             }
             if let Some(lease) = native_lease {
@@ -608,6 +618,10 @@ impl CodexCliReasoner {
             warn!("{provider} exec stopped by signal {signal}");
             return Err(crate::reasoner::interrupted_error(provider, signal));
         }
+        // #2802 — the turn failed and the whole stream has been read: when no
+        // tool ran, nothing happened on the native side, so the conversation
+        // stays certain. After a tool, the dropped lease keeps inspect-first.
+        crate::reasoner::release_refused_lease(native_lease, tools_ran);
         // #1040 — which failure this is decides latching and failover, so it
         // goes through one table (crate::turn_failure), not ad-hoc checks.
         let detail = match turn_failed {
