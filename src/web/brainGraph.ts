@@ -83,11 +83,14 @@ function cliBinary(): string {
   return process.env.AUGMENTAGENT_BIN || path.join(REPO, "target/release/augmentagent");
 }
 
-/** Runs `augmentagent --wiki-dir <wiki> wiki graph --json` and parses its stdout. */
+/**
+ * Runs `augmentagent --wiki-dir <wiki> wiki graph --json --include-memory` and
+ * parses its stdout. Memory nodes (#3098) carry labels only, never values.
+ */
 export async function runGraphCli(wikiDir: string): Promise<unknown> {
   const binary = cliBinary();
   if (!path.isAbsolute(binary)) throw new Error("Jarvis CLI path must be absolute");
-  const out = await run(binary, ["--wiki-dir", wikiDir, "wiki", "graph", "--json"], MAX_GRAPH_BYTES);
+  const out = await run(binary, ["--wiki-dir", wikiDir, "wiki", "graph", "--json", "--include-memory"], MAX_GRAPH_BYTES);
   return JSON.parse(out);
 }
 
