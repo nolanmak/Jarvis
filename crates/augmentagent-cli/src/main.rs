@@ -23092,6 +23092,9 @@ async fn run_voice_serve(
 ) -> Result<()> {
     match build_voice_listener(cli, store, dry_run) {
         Some(vl) => {
+            vl.transcriber
+                .readiness()
+                .context("voice transcriber is not ready")?;
             let shutdown = CancellationToken::new();
             let s2 = shutdown.clone();
             tokio::spawn(async move {

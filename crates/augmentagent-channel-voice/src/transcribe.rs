@@ -17,6 +17,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum TranscribeError {
+    #[error("whisper {what} not found at {}; run scripts/build-whisper.sh", path.display())]
+    NotInstalled { what: &'static str, path: PathBuf },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("transcription timed out after {0:?}")]
@@ -62,11 +64,57 @@ impl WhisperCppTranscriber {
             base.join("models/ggml-medium.en.bin"),
         )
     }
+
+    /// Verify the vendored whisper executable and model are available.
+    pub fn readiness(&self) -> Result<(), TranscribeError> {
+        let binary = std::fs::metadata(&self.bin).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                TranscribeError::NotInstalled {
+                    what: "binary",
+                    path: self.bin.clone(),
+                }
+            } else {
+                TranscribeError::Io(err)
+            }
+        })?;
+        #[cfg(unix)]
+        let binary_is_usable = binary.is_file()
+            && (std::os::unix::fs::PermissionsExt::mode(&binary.permissions()) & 0o111 != 0);
+        #[cfg(not(unix))]
+        let binary_is_usable = binary.is_file();
+        if !binary_is_usable {
+            return Err(TranscribeError::NotInstalled {
+                what: "binary",
+                path: self.bin.clone(),
+            });
+        }
+
+        let model = std::fs::metadata(&self.model).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                TranscribeError::NotInstalled {
+                    what: "model",
+                    path: self.model.clone(),
+                }
+            } else {
+                TranscribeError::Io(err)
+            }
+        })?;
+        if !model.is_file() {
+            return Err(TranscribeError::NotInstalled {
+                what: "model",
+                path: self.model.clone(),
+            });
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Transcriber for WhisperCppTranscriber {
     async fn transcribe(&self, audio_path: &Path) -> Result<String, TranscribeError> {
+        self.readiness()?;
+
         let stem = audio_path.with_extension("");
         let out_txt = audio_path.with_extension("txt");
 
@@ -123,14 +171,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn readiness_names_the_missing_binary_or_model() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("main");
+        let model = dir.path().join("model.bin");
+
+        let transcriber = WhisperCppTranscriber::new(&binary, &model);
+        let err = transcriber.readiness().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "whisper binary not found at {}; run scripts/build-whisper.sh",
+                binary.display()
+            )
+        );
+        assert!(matches!(
+            err,
+            TranscribeError::NotInstalled { what: "binary", path } if path == binary
+        ));
+
+        std::fs::write(&binary, "").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = transcriber.readiness().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "whisper binary not found at {}; run scripts/build-whisper.sh",
+                binary.display()
+            )
+        );
+        assert!(matches!(
+            err,
+            TranscribeError::NotInstalled { what: "binary", path } if path == binary
+        ));
+
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = transcriber.readiness().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "whisper model not found at {}; run scripts/build-whisper.sh",
+                model.display()
+            )
+        );
+        assert!(matches!(
+            err,
+            TranscribeError::NotInstalled { what: "model", path } if path == model
+        ));
+    }
+
     #[tokio::test]
-    async fn missing_binary_is_io_error() {
+    async fn missing_binary_is_not_installed_not_io() {
         let t = WhisperCppTranscriber::new("/nonexistent/whisper-bin", "/dev/null");
         let err = t
             .transcribe(Path::new("/tmp/does-not-matter.ogg"))
             .await
             .unwrap_err();
-        assert!(matches!(err, TranscribeError::Io(_)));
+        assert!(matches!(
+            err,
+            TranscribeError::NotInstalled { what: "binary", .. }
+        ));
+        assert!(err.to_string().contains("scripts/build-whisper.sh"));
     }
 
     #[tokio::test]
