@@ -168,7 +168,7 @@ impl AskResolveMode {
 fn extract_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: ASK_EXTRACT_PROMPT.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some("haiku".into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
