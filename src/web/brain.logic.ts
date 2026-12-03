@@ -11,7 +11,9 @@ export interface GraphNode {
   id: string;
   title: string;
   group: string;
-  kind: "page" | "ghost";
+  kind: "page" | "ghost" | "memory";
+  /** Memory nodes only (#3098). */
+  subtype?: "fact" | "call" | "finding";
   degree: number;
   freshness: Freshness;
   as_of_ms?: number | null;
@@ -65,15 +67,16 @@ export interface BrainData {
   generatedAtMs: number | null;
 }
 
-/** Wiki sections in legend order, coloured from the dashboard chart palette. */
+/** Wiki sections, then memory (#3098), in legend order, coloured from the dashboard chart palette. */
 export const SECTION_COLORS: Readonly<Record<string, string>> = {
   people: SERIES_COLORS[0],
   orgs: SERIES_COLORS[1],
   threads: SERIES_COLORS[4],
   projects: SERIES_COLORS[5],
   finance: SERIES_COLORS[6],
+  memory: SERIES_COLORS[7],
 };
-export const EXTRA_COLORS: readonly string[] = [SERIES_COLORS[7], SERIES_COLORS[3], SERIES_COLORS[2]];
+export const EXTRA_COLORS: readonly string[] = [SERIES_COLORS[3], SERIES_COLORS[2]];
 
 /** Amber ring for stale pages: the `--j-warn` token of the dark theme the graph surface always uses. */
 export const STALE_RING = "#fbbf24";
