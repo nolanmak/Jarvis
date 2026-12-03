@@ -126,3 +126,123 @@ fn never_emits_bodies() {
     assert_eq!(value["nodes"][3]["kind"], "ghost");
     assert_eq!(value["edges"][2]["kind"], "cosource");
 }
+
+// #3098 — memory nodes.
+use crate::graph::{MemoryInput, MemorySubtype};
+
+fn memory(id: &str, label: &str, subtype: MemorySubtype, evidence: &[&str]) -> MemoryInput {
+    MemoryInput {
+        id: id.into(),
+        label: label.into(),
+        subtype,
+        as_of_ms: Some(NOW_MS - DAY_MS),
+        evidence: evidence.iter().map(|e| e.to_string()).collect(),
+    }
+}
+
+fn with_call_note(root: &Path) -> &'static str {
+    let rel = "phone/calls/2026-11-30-abc12345.md";
+    std::fs::create_dir_all(root.join("phone/calls")).unwrap();
+    let note = format!("---\ntype: phone-call\ncall_id: abc12345\ndate: 2026-11-30\n---\n\n# Phone call 2026-11-30\n\nTalked about ada lovelace's launch. {SENTINEL}\n");
+    std::fs::write(root.join(rel), note).unwrap();
+    rel
+}
+
+#[test]
+fn memory_nodes_link_by_evidence() {
+    let dir = fixture();
+    let mut graph = build(dir.path());
+    let call = with_call_note(dir.path());
+    let call_evidence = graph.note_evidence(dir.path(), call);
+    assert_eq!(call_evidence, ["people/ada.md"], "people mentioned by full name");
+
+    graph.add_memory(vec![
+        memory("memory/fact/favorite_color", "favorite_color", MemorySubtype::Fact, &[call]),
+        MemoryInput { evidence: call_evidence, ..memory(call, "Phone call 2026-11-30", MemorySubtype::Call, &[]) },
+        memory(
+            "memory/finding/f00d",
+            "launch-date",
+            MemorySubtype::Finding,
+            &["wiki:people/bob.md (v3), m: msg-shared1; threads/gone.md, ../escape.md, nope.md"],
+        ),
+        memory("people/ada.md", "collides", MemorySubtype::Fact, &[]),
+    ]);
+
+    let finding = graph.node("memory/finding/f00d").unwrap();
+    assert_eq!(
+        (finding.kind, finding.subtype, finding.group.as_str(), finding.title.as_str()),
+        (NodeKind::Memory, Some(MemorySubtype::Finding), "memory", "launch-date")
+    );
+    assert_eq!(finding.freshness, Freshness::Fresh);
+    assert_eq!(graph.node("people/ada.md").unwrap().kind, NodeKind::Page, "pages win id collisions");
+    assert_eq!(graph.groups, ["people", "orgs", "threads", "memory"]);
+
+    let near = |id: &str| -> Vec<(String, EdgeKind)> {
+        (graph.neighbors(id).into_iter())
+            .map(|(node, edge)| (node.id.clone(), edge.kind))
+            .collect()
+    };
+    let (ada, bob) = ("people/ada.md".to_string(), "people/bob.md".to_string());
+    // Explicit page paths link (ghost targets too, nothing new is made); a
+    // cited message id reuses cosource with every page citing it.
+    assert_eq!(
+        near("memory/finding/f00d"),
+        [
+            (ada.clone(), EdgeKind::Cosource),
+            (bob.clone(), EdgeKind::Link),
+            (bob.clone(), EdgeKind::Cosource),
+            ("threads/gone.md".into(), EdgeKind::Link),
+        ]
+    );
+    assert_eq!(near("memory/fact/favorite_color"), [(call.to_string(), EdgeKind::Link)]);
+    assert_eq!(
+        near(call),
+        [("memory/fact/favorite_color".into(), EdgeKind::Link), (ada.clone(), EdgeKind::Link)]
+    );
+    assert!(graph.node("nope.md").is_none() && graph.node("escape.md").is_none());
+    let ada_node = graph.node("people/ada.md").unwrap();
+    assert_eq!(ada_node.degree, 4 + 2, "degree recounted with memory edges");
+}
+
+#[test]
+fn memory_cosource_respects_the_mass_mail_cap() {
+    let dir = fixture();
+    let mut graph = build(dir.path());
+    let crowd: Vec<_> = (0..crate::graph::COSOURCE_MAX_PAGES)
+        .map(|i| memory(&format!("memory/finding/{i:03}"), "x", MemorySubtype::Finding, &["msg-shared1"]))
+        .collect();
+    graph.add_memory(crowd);
+    assert!(
+        graph.edges.iter().all(|e| e.kind != EdgeKind::Cosource || !e.source.starts_with("memory/")),
+        "an id cited past the cap adds no memory cosource edges"
+    );
+}
+
+#[test]
+fn memory_nodes_have_no_values() {
+    let dir = fixture();
+    let mut graph = build(dir.path());
+    let call = with_call_note(dir.path());
+    let evidence = graph.note_evidence(dir.path(), call);
+    graph.add_memory(vec![
+        MemoryInput { evidence, ..memory(call, "Phone call 2026-11-30", MemorySubtype::Call, &[]) },
+        memory("memory/fact/first_name", "first_name", MemorySubtype::Fact, &[call]),
+    ]);
+    let json = serde_json::to_string(&graph).unwrap();
+    assert!(!json.contains(SENTINEL), "call summary leaked: {json}");
+    assert!(!json.contains("msg-shared1"), "message ids are edges, not payload: {json}");
+    assert!(!json.contains("\"cites\""), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let node = |id: &str| (value["nodes"].as_array().unwrap().iter()).find(|n| n["id"] == id).unwrap();
+    let fact = node("memory/fact/first_name");
+    assert_eq!((fact["kind"].as_str(), fact["subtype"].as_str()), (Some("memory"), Some("fact")));
+    let page = node("people/ada.md");
+    assert!(page.get("subtype").is_none(), "pages carry no subtype: {page}");
+    // A note path that escapes the root or is a symlink yields nothing.
+    assert!(graph.note_evidence(dir.path(), "../outside.md").is_empty());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("private.md"), dir.path().join("phone/calls/link.md")).unwrap();
+        assert!(graph.note_evidence(dir.path(), "phone/calls/link.md").is_empty());
+    }
+}
