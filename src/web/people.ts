@@ -147,6 +147,22 @@ function readPages(wikiDir: string, signature: string): Snapshot {
 
 const isLive = (p: Page) => p.data.status !== "deprecated" && p.data.status !== "draft" && !p.data.redirect;
 
+let paletteCache: { key: string; people: Array<{ slug: string; name: string }> } | null = null;
+
+/** Live person pages as {slug, name} for the ⌘K palette (#3097); re-read only when a page changes. */
+export function palettePeople(wikiDir: string = defaultWikiDir()): Array<{ slug: string; name: string }> {
+  const signature = peopleSignature(wikiDir);
+  const key = `${wikiDir}\n${signature}`;
+  if (!paletteCache || paletteCache.key !== key) {
+    const t = Date.now();
+    const people = [...readPages(wikiDir, signature).pages.values()]
+      .filter(isLive)
+      .map((p) => ({ slug: p.slug, name: toPerson(p.slug, p.data, p.body, t).name }));
+    paletteCache = { key, people };
+  }
+  return paletteCache.people;
+}
+
 // ---------------------------------------------------------------------------
 // SSE: person-page change watcher (poll; starts with the first subscriber)
 // ---------------------------------------------------------------------------
