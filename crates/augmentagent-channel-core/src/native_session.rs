@@ -248,6 +248,18 @@ impl Lease {
         Ok(())
     }
 
+    /// The CLI refused the turn (a quota refusal) before any tool acted, so
+    /// nothing ran on the native side: release the writer without marking the
+    /// session uncertain, whether or not the CLI reported its ID first.
+    pub fn release_refused(mut self) {
+        let mut state = self.session.state.lock().expect("native session mutex poisoned");
+        if state.id.is_none() {
+            state.id = self.observed_id.clone();
+        }
+        state.active = false;
+        self.finished = true;
+    }
+
     /// Only a successful completed native turn may clear the active writer.
     pub fn finish(mut self) -> anyhow::Result<String> {
         let id = self.observed_id.as_ref()
