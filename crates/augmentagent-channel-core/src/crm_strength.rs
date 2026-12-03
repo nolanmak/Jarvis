@@ -98,9 +98,7 @@ pub fn score(t: &Tally) -> f64 {
     round1((volume + recency + balance + channels + groups).clamp(0.0, 100.0))
 }
 
-/// The page's mirror of a scored tally. Never heard from leaves
-/// `days_since_last` off the page: unknown, not quiet, so nothing reads them
-/// as a contact gone silent 27 years ago.
+/// The page's mirror of a scored tally.
 pub fn snapshot(t: &Tally, today: &str) -> Strength {
     Strength {
         score: score(t).round(),
