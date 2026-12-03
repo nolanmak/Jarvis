@@ -22,6 +22,12 @@ class PolicyTests(unittest.TestCase):
   for runner in ['self-hosted','windows-latest','${{ inputs.runner }}']:
    c=self.contract();c['workflows']['.github/workflows/test.yml']['jobs']['privacy']['runs-on']=runner
    with self.assertRaises(ValueError):hosted.expected_jobs(c,[],'pull_request')
+ def test_only_linux_job_conditions_hold(self):
+  c=self.contract();jobs=c['workflows']['.github/workflows/test.yml']['jobs']
+  jobs['mac']={'runs-on':'macos-latest','needs':['privacy'],'if':"needs.privacy.outputs.macos == 'true'"}
+  self.assertEqual(hosted.expected_jobs(c,['src/a.rs'],'pull_request'),{'.github/workflows/test.yml':{'tests (ubuntu-latest)','privacy','node-release'}})
+  jobs['privacy']['if']='always()'
+  with self.assertRaises(ValueError):hosted.expected_jobs(c,['src/a.rs'],'pull_request')
  def test_missing_pending_skipped_cancelled_and_neutral_never_pass(self):
   for status,conclusion in [('queued',None),('in_progress',None),('completed','skipped'),('completed','cancelled'),('completed','neutral')]:
    state,failures=hosted.job_verdict({'tests'},[{'id':1,'name':'tests','status':status,'conclusion':conclusion}])
