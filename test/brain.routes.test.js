@@ -164,7 +164,7 @@ test("wikiCacheKey works on a wiki that is not a git repo", async () => {
   }
 });
 
-test("runGraphCli runs `--wiki-dir <wiki> wiki graph --json` and parses stdout", async (t) => {
+test("runGraphCli runs `--wiki-dir <wiki> wiki graph --json --include-memory` and parses stdout", async (t) => {
   const bin = path.join(dir, "fake-augmentagent");
   fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s' '${JSON.stringify({ argv: "ARGS" })}' | sed "s|ARGS|$*|"\n`, { mode: 0o755 });
   const prev = process.env.AUGMENTAGENT_BIN;
@@ -173,5 +173,5 @@ test("runGraphCli runs `--wiki-dir <wiki> wiki graph --json` and parses stdout",
     if (prev === undefined) delete process.env.AUGMENTAGENT_BIN;
     else process.env.AUGMENTAGENT_BIN = prev;
   });
-  assert.deepEqual(await runGraphCli("/w"), { argv: "--wiki-dir /w wiki graph --json" });
+  assert.deepEqual(await runGraphCli("/w"), { argv: "--wiki-dir /w wiki graph --json --include-memory" });
 });
