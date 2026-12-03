@@ -527,6 +527,10 @@
       "body": "python3 -m unittest discover -s scripts/runpod-adapter -p test_verify_deployment.py -v",
       "shell": "bash"
     },
+    "model-router/mac-paths/1": {
+      "body": "if [ -z \"${MACOS_PATHS_BASE:-}\" ]; then\n  echo \"macos=true\" | tee -a \"$GITHUB_OUTPUT\"\n  exit 0\nfi\nchanged=\"$(git diff --name-only \"${MACOS_PATHS_BASE}...${MACOS_PATHS_HEAD}\")\"\nmacos=false\nwhile IFS= read -r path; do\n  case \"$path\" in\n    scripts/*omniroute*|scripts/*runpod-adapter*|scripts/*model-router*|scripts/tests/model_router*|\\\n    scripts/lib/install-launchd-plist.sh|scripts/macos_parity_inventory.py|scripts/tests/macos_parity_inventory_test.py|\\\n    docs/macos-parity-inventory.json|.github/workflows/model-router.yml|\\\n    scripts/ci-contract.py|scripts/ci-contract.json|scripts/ci-contract-sync.py|scripts/tests/ci_contract_test.py)\n      echo \"macOS-relevant: $path\"\n      macos=true ;;\n  esac\ndone <<< \"$changed\"\necho \"macos=$macos\" | tee -a \"$GITHUB_OUTPUT\"\n",
+      "shell": "bash"
+    },
     "model-router/pinned-gateway/1": {
       "body": "python3 -B -m unittest discover -s scripts/tests -p model_router_retirement_test.py -v",
       "shell": "bash"
@@ -2373,9 +2377,11 @@
             "cancel-in-progress": false,
             "group": "${{ github.workflow }}-installer-macos-${{ github.event.pull_request.number || github.ref }}"
           },
+          "if": "needs.mac-paths.outputs.macos == 'true'",
           "name": "installer (macos-latest)",
           "needs": [
-            "installer"
+            "installer",
+            "mac-paths"
           ],
           "runs-on": "macos-latest",
           "steps": [
@@ -2423,6 +2429,30 @@
           ],
           "timeout-minutes": 5
         },
+        "mac-paths": {
+          "outputs": {
+            "macos": "${{ steps.paths.outputs.macos }}"
+          },
+          "runs-on": "ubuntu-latest",
+          "steps": [
+            {
+              "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+              "with": {
+                "fetch-depth": 0,
+                "persist-credentials": false
+              }
+            },
+            {
+              "command_id": "model-router/mac-paths/1",
+              "env": {
+                "MACOS_PATHS_BASE": "${{ github.event.pull_request.base.sha }}",
+                "MACOS_PATHS_HEAD": "${{ github.event.pull_request.head.sha }}"
+              },
+              "id": "paths"
+            }
+          ],
+          "timeout-minutes": 5
+        },
         "pinned-gateway": {
           "runs-on": "ubuntu-latest",
           "steps": [
@@ -2445,7 +2475,7 @@
         }
       },
       "role": "validation",
-      "sha256": "14ba00232f5c139a185b401874336ec0c21cac03e1d0697b4a313c3d1bd78315"
+      "sha256": "991e5ba16700f0b664c9ab10dcb592b858de73a4f3ef5fada2ee1eb76373bda2"
     },
     ".github/workflows/no-gmail-authors.yml": {
       "defaults": {},
