@@ -1398,6 +1398,64 @@ def load_guest():
     return module
 
 
+class NativeGuestExportTests(unittest.TestCase):
+    """#3201: codex's per-process arg0 helper links are scratch; every other link still fails export."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(os.path.realpath(temporary.name))
+        self.guest = load_guest()
+
+    def export(self):
+        frames = []
+        self.guest.export_home(frames.append, self.home)
+        return [frame['path'] for frame in frames if frame['type'] == 'runtime_start']
+
+    def test_export_skips_codex_arg0_linux_helper_symlinks(self):
+        helpers = self.home / '.codex' / 'tmp' / 'arg0-linux' / 'codex-arg0abc'
+        helpers.mkdir(parents=True)
+        for name in ('apply_patch', 'applypatch', 'codex-linux-sandbox'):
+            (helpers / name).symlink_to('/native/cli')
+        (self.home / '.codex' / 'tmp' / 'arg0' / 'codex-arg0old').mkdir(parents=True)
+        (self.home / '.codex' / 'tmp' / 'arg0' / 'codex-arg0old' / 'apply_patch').symlink_to('/native/cli')
+        (self.home / '.codex' / 'sessions').mkdir()
+        (self.home / '.codex' / 'sessions' / 'rollout.jsonl').write_bytes(b'{}\n')
+        self.assertEqual(self.export(), ['.codex/sessions/rollout.jsonl'])
+
+    def test_export_still_refuses_other_symlinks(self):
+        (self.home / '.codex' / 'sessions').mkdir(parents=True)
+        (self.home / '.codex' / 'sessions' / 'x').symlink_to('/etc/passwd')
+        with self.assertRaises(OSError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_kind, 'symlink')
+        self.assertEqual(raised.exception.export_area, 'other')
+
+    def test_export_still_refuses_symlinks_beside_codex_arg0_dirs(self):
+        tmp = self.home / '.codex' / 'tmp'
+        tmp.mkdir(parents=True)
+        (tmp / 'other').symlink_to('/etc/passwd')
+        with self.assertRaises(OSError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_area, 'other')
+        (tmp / 'other').unlink()
+        (tmp / 'arg0-linux').mkdir()
+        (self.home / '.codex' / 'arg0-linux').symlink_to('/etc')
+        with self.assertRaises(ValueError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_kind, 'directory_symlink')
+        self.assertEqual(raised.exception.export_area, 'other')
+
+    def test_arg0_linux_failure_is_classified_codex_arg0(self):
+        for relative in ('.codex/tmp/arg0/codex-arg0abc/apply_patch',
+                         '.codex/tmp/arg0-linux/codex-arg0abc/apply_patch',
+                         '.codex/tmp/arg0-linux'):
+            self.assertEqual(self.guest.export_area(self.home, self.home / relative), 'codex_arg0', relative)
+        for relative in ('.codex/sessions/x', '.codex/tmp/other/apply_patch', 'tmp/arg0-linux/x',
+                         '.codex/tmp/notarg0/x'):
+            self.assertEqual(self.guest.export_area(self.home, self.home / relative), 'other', relative)
+
+
 class NativeGuestStdioTests(unittest.TestCase):
     """gVisor D4: the native runner's control channel is its own stdin/stdout."""
 

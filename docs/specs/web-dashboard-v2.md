@@ -324,7 +324,11 @@ semaphore). Storage is in `web_chat.rs` (§5.1).
   - `POST /api/web/threads/:id/turns {turn_id, text}` → `turn.submit` → 202 `{turn_id,status}`
     or the mapped error. Node rejects text over 32 KiB itself with 413 before calling the socket.
   - `POST /api/web/turns/:id/cancel` → `turn.cancel`
-  - `GET /api/web/events` → SSE: `changed` `{thread_id}` and `threads_changed`, heartbeat every 25 s
+  - `GET /api/web/events` → SSE: `changed` `{thread_id}` and `threads_changed`, heartbeat every 25 s.
+    Brain (#3095): `wiki_touch` `{path,kind,actor,at_ms}` per `wiki_touches` row, and `wiki_changed`
+    `{}` when the graph cache key (wiki git HEAD + newest page mtime) moves.
+  - `GET /api/web/brain/graph` → `augmentagent wiki graph --json`, unchanged, cached on that key;
+    concurrent requests during a rebuild share one CLI run.
   - `GET /api/web/approvals` → `{actions:[...], scheduled:[...]}`. `actions`: `status='pending'`,
     newest first, max 100. `scheduled`: `status='scheduled'` with `scheduledAtMs`, soonest first,
     max 100 (empty until the daemon has added the column).

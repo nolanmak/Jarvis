@@ -4038,6 +4038,20 @@
     "evidence": null
   },
   {
+    "id": "route:web/routes:GET:/api/web/brain/graph",
+    "source": "src/web/routes.ts",
+    "linux_baseline": "Linux dashboard serves GET /api/web/brain/graph with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /api/web/brain/graph with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /api/web/brain/graph in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
     "id": "route:web/routes:GET:/api/web/events",
     "source": "src/web/routes.ts",
     "linux_baseline": "Linux dashboard serves GET /api/web/events with its current auth and response contract.",
