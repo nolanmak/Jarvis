@@ -26,6 +26,7 @@ TEST_ONLY_EMBEDS=(
   docs/reasoner-capabilities.json
   eval/autopr-cases.json
   eval/last-run.json
+  eval/wiki-ask-multihop.json
   scripts/tests/fixtures/scoped-document.pdf
   scripts/tests/fixtures/grep_timeout_observer.py
   scripts/tests/fixtures/code-mode-compute/numbers.xlsx
@@ -184,6 +185,7 @@ expect_rebuild .env.example
 expect_no_rebuild docs/BUILD-VM.md
 expect_no_rebuild scripts/check-no-personal-data.sh
 expect_no_rebuild eval/last-run.json
+expect_no_rebuild eval/wiki-ask-multihop.json
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/numbers.xlsx
 expect_no_rebuild scripts/tests/fixtures/code-mode-compute/sum-xlsx.ts
 expect_no_rebuild scripts/tests/fixtures/grep_timeout_observer.py
