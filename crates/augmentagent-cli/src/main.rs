@@ -12637,7 +12637,7 @@ impl QueryHandler for WikiQuerier {
         self.conversation_scheduler
             .submit(&conversation, &ctx.session_id, || async {
                 use augmentagent_channel_core::surface_turn::{
-                    run_surface_turn, SurfaceTurnOutcome, SurfaceTurnRequest,
+                    run_surface_turn_with_fallback, SurfaceTurnOutcome, SurfaceTurnRequest,
                 };
                 // #1288 — the same transport-neutral turn Slack runs. A Discord
                 // text channel maps onto the original Discord tables (account =
@@ -12653,7 +12653,7 @@ impl QueryHandler for WikiQuerier {
                 )?;
                 let turn = augmentagent_store::SurfaceTurnRef::new(chat, ctx.session_id.clone())?;
                 let cwd = self.wiki_root.to_string_lossy().into_owned();
-                let outcome = run_surface_turn(
+                let outcome = run_surface_turn_with_fallback(
                     store,
                     SurfaceTurnRequest {
                         turn: &turn,
@@ -12667,8 +12667,13 @@ impl QueryHandler for WikiQuerier {
                         )
                         .selected(Some(&channel))
                     },
+                    // #2812 — a latched native provider (e.g. Claude out of
+                    // credits) falls back to the next provider instead of
+                    // resubmitting to the bound session and failing.
+                    |provider| self.native_provider_ready(provider.name()),
                     Some(&cancel),
                     |prompt| async move { self.answer(ctx, &prompt).await },
+                    || async { Ok(history.to_string()) },
                 )
                 .await?;
                 match outcome {
