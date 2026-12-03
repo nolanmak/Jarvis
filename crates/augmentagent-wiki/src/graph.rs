@@ -6,15 +6,16 @@
 //!
 //! JSON shape:
 //! ```text
-//! { "nodes": [{ "id", "title", "group", "kind": "page"|"ghost", "degree",
-//!               "freshness": "fresh"|"stale"|"unknown", "as_of_ms", "tags" }],
+//! { "nodes": [{ "id", "title", "group", "kind": "page"|"ghost"|"memory", "degree",
+//!               "freshness": "fresh"|"stale"|"unknown", "as_of_ms", "tags",
+//!               "subtype"?: "fact"|"call"|"finding" }],
 //!   "edges": [{ "source", "target", "kind": "link"|"org"|"cosource", "weight" }],
 //!   "groups": ["people", ...], "generated_at_ms": 0 }
 //! ```
 //!
 //! Edges reference nodes by **id** (the wiki-relative path, e.g.
 //! `people/ada.md`), not by array index, so later producers (memory nodes,
-//! #3098) can append nodes without renumbering. Edges are undirected: each
+//! #3098, [`WikiGraph::add_memory`]) can append nodes without renumbering. Edges are undirected: each
 //! `(pair, kind)` appears once with `source < target`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +29,9 @@ use crate::freshness::{self, PageStatus};
 use crate::index::{FirstSeenResolver, SECTIONS};
 use crate::migrate::split_frontmatter;
 use crate::tags::PageTags;
+
+mod memory;
+pub use memory::{MemoryInput, MemorySubtype};
 
 /// Evidence older than this is stale (shared with the lint freshness report).
 pub const STALE_DAYS: i64 = 90;
@@ -43,6 +47,9 @@ pub enum NodeKind {
     Page,
     /// A link or org target with nothing on disk (a broken link).
     Ghost,
+    /// Something Jarvis remembers outside the core sections (#3098); see
+    /// [`MemoryInput`]. Carries a `subtype`.
+    Memory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -81,6 +88,9 @@ pub struct GraphNode {
     pub as_of_ms: Option<i64>,
     /// Effective tags through `public_tags` (owner-only tags removed).
     pub tags: Vec<String>,
+    /// Set on [`NodeKind::Memory`] nodes only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<MemorySubtype>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +110,9 @@ pub struct WikiGraph {
     /// Groups present, in `SECTIONS` order, then `other`.
     pub groups: Vec<String>,
     pub generated_at_ms: i64,
+    /// Message id -> node ids citing it, for memory `cosource` edges.
+    #[serde(skip)]
+    cites: BTreeMap<String, Vec<String>>,
 }
 
 impl WikiGraph {
@@ -162,6 +175,7 @@ pub fn build_graph_at(root: &Path, resolve: FirstSeenResolver, now_ms: i64) -> R
                     freshness,
                     as_of_ms,
                     tags: PageTags::from_page(&page).effective_public(),
+                    subtype: None,
                     id,
                 },
             );
@@ -226,6 +240,7 @@ pub fn build_graph_at(root: &Path, resolve: FirstSeenResolver, now_ms: i64) -> R
             .collect(),
         groups,
         generated_at_ms: now_ms,
+        cites,
     })
 }
 
@@ -279,6 +294,7 @@ fn ghost(id: &str) -> GraphNode {
         freshness: Freshness::Unknown,
         as_of_ms: None,
         tags: Vec::new(),
+        subtype: None,
     }
 }
 
