@@ -2,8 +2,8 @@
 //! selection and the narrow write rules the MCP server and Discord share.
 
 use augmentagent_wiki::crm_contacts::{
-    self, append_interaction, append_note, drifting, load_contacts, resolve, search, set_tags_user,
-    stats, Audience, CrmError, Resolved, SearchQuery,
+    self, append_interaction, append_note, drifting, load_contacts, resolve, search, set_ship_lead,
+    set_tags_user, stats, Audience, CrmError, Resolved, SearchQuery, ShipLead,
 };
 use chrono::NaiveDate;
 
@@ -65,6 +65,25 @@ strength:
 ---
 
 # Casey Placeholder
+";
+
+const DREW: &str = "---
+kind: person
+key: drew-fixture
+tags: [entrepreneur]
+tags_user: [entrepreneur, romantic]
+roles: [founder]
+topics: [logistics]
+affiliations:
+  - org: harbor-works
+    role: COO
+  - org: old-venture
+    until: 2024-02-29
+ship_lead: {offering: fleet-ops, fit: 0.2, why: \"stale\", computed: 2026-10-01, stage: contacted}
+cadence: monthly
+---
+
+# Drew Fixture
 ";
 
 const OLD: &str = "---
@@ -401,6 +420,56 @@ fn page_path_rejects_traversal_and_follows_redirects() {
     ));
     let p = crm_contacts::page_path(&dir, "alex-old").unwrap();
     assert!(p.ends_with("alex-example.md"));
+}
+
+#[test]
+fn set_ship_lead_rewrites_only_the_lead_object_and_the_classifier_tag() {
+    let drew = crm_contacts::parse_contact(std::path::Path::new("drew-fixture.md"), DREW).unwrap();
+    assert_eq!(
+        drew.orgs,
+        vec!["harbor-works"],
+        "an ended affiliation is not a current company signal"
+    );
+    assert!(!drew.crm_exclude);
+    assert_eq!(
+        drew.ship_lead,
+        Some(ShipLead::new("fleet-ops", 0.2, "stale", "2026-10-01").unwrap()),
+        "valid persisted lead objects are parsed"
+    );
+
+    let lead = ShipLead::new("fleet-ops", 0.8, "tags: entrepreneur", "2026-11-28").unwrap();
+    let next = set_ship_lead(DREW, &lead, true);
+    assert!(
+        next.contains("ship_lead: {offering: fleet-ops, fit: 0.80, why: \"tags: entrepreneur\", computed: 2026-11-28, stage: \"contacted\"}\n"),
+        "the owner's stage survives a rewrite: {next}"
+    );
+    assert!(next.contains("tags: [entrepreneur, ship-lead]\n"), "{next}");
+    for owner_line in [
+        "tags_user: [entrepreneur, romantic]\n",
+        "roles: [founder]\n",
+        "topics: [logistics]\n",
+        "cadence: monthly\n",
+        "  - org: harbor-works\n",
+        "    until: 2024-02-29\n",
+    ] {
+        assert!(next.contains(owner_line), "lost {owner_line}: {next}");
+    }
+    assert!(next.ends_with("---\n\n# Drew Fixture\n"), "{next}");
+
+    // A repeat run rewrites in place; dropping the tag flag never un-tags.
+    let again = set_ship_lead(&next, &lead, false);
+    assert_eq!(again.matches("ship_lead:").count(), 1);
+    assert_eq!(again.matches("ship-lead").count(), 1, "{again}");
+
+    // On a page that never earned the tag, a low fit does not add it.
+    let low = ShipLead::new("fleet-ops", 0.3, "tags: industry", "2026-11-28").unwrap();
+    let fresh = set_ship_lead(CASEY, &low, false);
+    assert!(!fresh.contains("ship-lead"), "{fresh}");
+    assert!(fresh.contains("tags: [industry]\n"), "{fresh}");
+    assert!(
+        fresh.contains("ship_lead: {offering: fleet-ops, fit: 0.30"),
+        "{fresh}"
+    );
 }
 
 #[test]
