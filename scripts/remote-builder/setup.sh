@@ -36,7 +36,7 @@ set -euo pipefail
 [ "$#" -eq 1 ] || { echo 'usage: setup.sh UPDATER_PUBLIC_KEY' >&2; exit 1; }
 base=$(cd "$(dirname "$0")" && pwd)
 apt-get update
-apt-get install -y --no-install-recommends docker.io git openssh-server python3 util-linux
+apt-get install -y --no-install-recommends docker.io docker-cli git openssh-server python3 util-linux
 # Require a single plain key; reject injected authorized_keys options/newlines.
 key=$(python3 - "$1" <<'PY'
 import base64,pathlib,sys

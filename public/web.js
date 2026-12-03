@@ -478,6 +478,7 @@
       fig.hidden = true;
       delete fig.querySelector("img").dataset.src;
     }
+    if (live) readyStream(panel, a);
     if (!live) {
       var meta = panel.closest(".j-trace");
       meta = meta && meta.querySelector(".j-trace-meta");
@@ -490,6 +491,18 @@
       }
     }
     return grew;
+  }
+  // The browser Live panel (#3210) stays hidden with no stream open until the
+  // turn uses the browser: a browser step, or a TabAgent recording.
+  function readyStream(panel, a) {
+    var stream = panel.querySelector(".j-stream");
+    if (!stream) return;
+    if (a.browser) stream.dataset.liveRecorded = "1";
+    if (stream.dataset.liveReady) return;
+    if (!a.browser && !a.steps.some(function (s) { return s.group === "browser"; })) return;
+    stream.dataset.liveReady = "1";
+    stream.hidden = false;
+    if (window.jarvisLive) window.jarvisLive.attach(stream);
   }
   function loadActivity(panel) {
     var controller = new AbortController();

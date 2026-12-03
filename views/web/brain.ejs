@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0e14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Brain · Jarvis</title>
+  <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/tailwind.css">
+  <link rel="stylesheet" href="/vendor/brain-graph/graph.css" integrity="sha384-s03tOo4zTpyEAblcUSPP/6bnTVqFrk1qZBwx3brAKvCYrU7myfP9oGTVp265v1Oq">
+  <link rel="stylesheet" href="/brain.css">
+  <script src="/js/brain.js" defer></script>
+  <script src="/vendor/brain-graph/graph.js" integrity="sha384-IybelFu7j6MEvrq3GumAvuqznu2NK7WsC3xtN90XxcEN634vdMJlCKvosxQQKML3" defer></script>
+  <script src="/js/brain-page.js" defer></script>
+</head>
+<body class="j-body j-brain">
+  <header class="j-head">
+    <a href="/" class="j-brand" style="flex:none"><img src="/logo.svg" class="j-logo" width="28" height="28" alt="">Jarvis</a>
+    <div class="j-head-title"><h1>Brain</h1></div>
+    <a href="/people" class="j-btn-text">People</a>
+  </header>
+  <main id="brain-page" class="brain-page" data-focus="<%= focus %>" data-config="<%= config %>">
+    <section class="brain-now" aria-label="Now">
+      <span class="brain-now-label">Now</span>
+      <ol id="brain-now" aria-live="off"><li class="brain-now-empty">Waiting for agent activity</li></ol>
+    </section>
+    <div id="graph-wrap">
+      <canvas id="graph" aria-label="Wiki graph"></canvas>
+      <div class="g-top">
+        <input id="g-find" type="search" placeholder="Find a page" aria-label="Find a page" autocomplete="off" enterkeyhint="search">
+        <button type="button" class="g-btn" id="g-names" aria-pressed="true" aria-label="Show names" title="Show names">Aa</button>
+        <button type="button" class="g-btn" id="g-filter-btn" aria-pressed="false" aria-label="Filters" title="Filters"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg></button>
+        <button type="button" class="g-btn" id="g-fit" aria-label="Reset view" title="Reset view"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
+      </div>
+      <div class="g-sugg" id="g-sugg" hidden></div>
+      <div class="g-panel" id="g-panel" hidden></div>
+      <div class="g-card" id="g-card" hidden></div>
+      <div class="g-status" id="g-status" role="status">Loading graph…</div>
+    </div>
+    <section id="brain-detail" class="brain-detail" aria-label="Selected page" hidden></section>
+  </main>
+</body>
+</html>

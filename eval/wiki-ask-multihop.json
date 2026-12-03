@@ -1,0 +1,22 @@
+{
+  "description": "Multi-hop wiki ask retrieval cases (#3099). Synthetic pages only. Each fact lives on a one-hop neighbour of the page the question names, so it reaches the <wiki_context> primer only with graph expansion. Checked by augmentagent-wiki ask_context::wiki_ask_tests::multihop_eval_cases_need_expansion (before: --neighbors 0, after: default 3).",
+  "pages": {
+    "orgs/northwind.md": "# Northwind Labs\n\nPartner lab. Team: [Ana Ruiz](../people/ana-ruiz.md).\n",
+    "people/ana-ruiz.md": "# Ana Ruiz\n\nPilot budget approved at 40k (m: msg-ev0001).\n",
+    "projects/harbor.md": "# Harbor Migration\n\nOwner: [Ben Ito](../people/ben-ito.md).\n",
+    "people/ben-ito.md": "# Ben Ito\n\nCutover scheduled for June 9.\n",
+    "orgs/bluefin.md": "# Bluefin Studio\n\nDesign agency.\n",
+    "people/cy-dale.md": "---\naffiliations:\n  - org: bluefin\n---\n\n# Cy Dale\n\nPrefers calls on Tuesdays.\n",
+    "threads/q3-offsite.md": "# Q3 Offsite\n\nVenue: see [Pine Lodge](../orgs/pine-lodge.md).\n",
+    "orgs/pine-lodge.md": "# Pine Lodge\n\nDeposit due October 12.\n",
+    "threads/grant-review.md": "# Grant Review\n\nApplication submitted (m: msg-gr0001), panel met (m: msg-gr0002).\n",
+    "people/di-fox.md": "# Di Fox\n\nScored it 87 of 100 (m: msg-gr0001) (m: msg-gr0002).\n"
+  },
+  "cases": [
+    { "id": "W1", "question": "What's the status of Northwind?", "hop": "link", "expect_page": "people/ana-ruiz.md", "fact": "40k" },
+    { "id": "W2", "question": "When does the Harbor project ship?", "hop": "link", "expect_page": "people/ben-ito.md", "fact": "June 9" },
+    { "id": "W3", "question": "How should I contact Bluefin?", "hop": "org", "expect_page": "people/cy-dale.md", "fact": "Tuesdays" },
+    { "id": "W4", "question": "Is the offsite venue paid?", "hop": "link", "expect_page": "orgs/pine-lodge.md", "fact": "October 12" },
+    { "id": "W5", "question": "How did the grant review go?", "hop": "cosource", "expect_page": "people/di-fox.md", "fact": "87 of 100" }
+  ]
+}
