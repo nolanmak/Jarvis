@@ -1,5 +1,5 @@
 use augmentagent_store::web_chat::{
-    web_turn_ref, WebChatError, WebTurnEnd, WebTurnErrorCode, WebTurnStatus,
+    web_turn_ref, WebChatError, INBOX_THREAD_ID, WebTurnEnd, WebTurnErrorCode, WebTurnStatus,
 };
 use augmentagent_store::{Store, SurfaceTurnResolution, SurfaceTurnStatus};
 
@@ -411,4 +411,38 @@ fn web_chat_notice_is_a_done_jarvis_message_kept_out_of_fallback_history() {
         store.web_post_notice(&t.id, "  "),
         Err(WebChatError::BadRequest(_))
     ));
+}
+
+/// #3232 — Discord-only notices (flags, digests, owner alerts, autonomy and
+/// trust notices) are mirrored into one pinned Inbox thread, so the app shows
+/// everything Discord does. The thread is created on first use, exactly once.
+#[test]
+fn inbox_notices_land_in_one_pinned_inbox_thread() {
+    let (_dir, store) = store();
+    assert!(store.web_threads().unwrap().iter().all(|t| t.id != INBOX_THREAD_ID));
+    let first = store.web_post_inbox("🚩 **Important**: from `a@example.com`").unwrap();
+    let second = store.web_post_inbox("⏰ Owner alert: call the bank").unwrap();
+    assert_ne!(first, second);
+    let threads = store.web_threads().unwrap();
+    let inbox: Vec<_> = threads.iter().filter(|t| t.id == INBOX_THREAD_ID).collect();
+    assert_eq!(inbox.len(), 1, "one inbox thread");
+    assert_eq!(inbox[0].title, "Inbox");
+    assert!(inbox[0].pinned && inbox[0].title_set && !inbox[0].archived);
+    // Notices are `done` turns, never queued work.
+    assert_eq!(store.web_turn(&first).unwrap().status, WebTurnStatus::Done);
+    assert!(store.web_post_inbox("   ").is_err(), "empty notices are refused");
+}
+
+/// The owner may archive or rename the inbox; a new notice brings it back
+/// (unarchived) without clobbering the owner's title.
+#[test]
+fn a_new_notice_unarchives_the_inbox_and_keeps_its_title() {
+    let (_dir, store) = store();
+    store.web_post_inbox("first").unwrap();
+    store.web_set_thread(INBOX_THREAD_ID, None, Some(true)).unwrap();
+    store.web_rename_thread(INBOX_THREAD_ID, "Alerts").unwrap();
+    store.web_post_inbox("second").unwrap();
+    let inbox = store.web_thread(INBOX_THREAD_ID).unwrap();
+    assert!(!inbox.archived, "a new notice must be visible");
+    assert_eq!(inbox.title, "Alerts");
 }
