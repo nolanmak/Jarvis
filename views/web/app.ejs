@@ -32,6 +32,7 @@
           <div class="j-menu-panel" role="menu">
             <% legacyPages.forEach((p) => { %><a role="menuitem" href="<%= p.href %>"><%= p.label %></a><% }) %>
             <% if (kbUrl) { %><a role="menuitem" href="<%= kbUrl %>" target="_blank" rel="noopener noreferrer">Knowledge base <%- include('icon', { name: 'external' }) %></a><% } %>
+            <button type="button" role="menuitem" data-action="enable-push">Turn on notifications</button>
           </div>
         </details>
         <button type="button" id="new-thread" class="j-btn j-btn-primary" hx-post="/web/threads" hx-target="#threads" hx-swap="outerHTML" aria-label="New thread (⌘N)" title="New thread (⌘N)"><%- include('icon', { name: 'plus' }) %></button>
