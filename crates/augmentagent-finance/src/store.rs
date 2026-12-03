@@ -84,6 +84,17 @@ pub(crate) fn field<'a>(v: &'a Value, name: &str) -> Result<&'a str> {
         .as_str()
         .with_context(|| format!("Plaid response missing {name}"))
 }
+/// The next slot of the history-readiness schedule, or no due time at all
+/// once every slot has been spent.
+fn next_history_retry(attempt: i64) -> (i64, Option<String>) {
+    match HISTORY_RETRY_MINUTES.get(usize::try_from(attempt).unwrap_or(usize::MAX)) {
+        Some(minutes) => (
+            attempt + 1,
+            Some(stamp(Utc::now() + Duration::minutes(*minutes))),
+        ),
+        None => (attempt, None),
+    }
+}
 pub(crate) fn money(v: &Value) -> Result<Decimal> {
     Decimal::from_str_exact(
         v.as_str()
@@ -276,6 +287,23 @@ impl FinanceStore {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
+    /// Claim the next retry slot for an Item whose sync failed. Without this
+    /// a failure during the initial import would leave no due time behind, so
+    /// the completion worker would never look at the Item again. The item's
+    /// recorded error status is left untouched.
+    pub(crate) fn retry_after_failure(&self, env: &str, item: &str) -> Result<()> {
+        let attempt: i64 = self.conn.query_row(
+            "SELECT history_attempt FROM finance_items WHERE env=?1 AND id=?2",
+            params![env, item],
+            |r| r.get(0),
+        )?;
+        let (attempt, due_at) = next_history_retry(attempt);
+        self.conn.execute(
+            "UPDATE finance_items SET history_attempt=?3,history_due_at=?4 WHERE env=?1 AND id=?2",
+            params![env, item, attempt, due_at],
+        )?;
+        Ok(())
+    }
     pub fn history_retries_due(&self, env: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
         let mut q=self.conn.prepare("SELECT id FROM finance_items WHERE env=?1 AND history_due_at IS NOT NULL AND history_due_at<=?2 ORDER BY id")?;
         let ids = q
@@ -422,13 +450,7 @@ impl FinanceStore {
         let (attempt, due_at) = if history == "HISTORICAL_UPDATE_COMPLETE" {
             (0, None)
         } else {
-            match HISTORY_RETRY_MINUTES.get(usize::try_from(attempt).unwrap_or(usize::MAX)) {
-                Some(minutes) => (
-                    attempt + 1,
-                    Some(stamp(Utc::now() + Duration::minutes(*minutes))),
-                ),
-                None => (attempt, None),
-            }
+            next_history_retry(attempt)
         };
         tx.execute("UPDATE finance_items SET cursor=?3,status='ok',synced_at=?4,history_status=?5,history_attempt=?6,history_due_at=?7 WHERE env=?1 AND id=?2",params![env,item,field(last,"next_cursor")?,chrono::Utc::now().to_rfc3339(),history,attempt,due_at])?;
         tx.commit()?;

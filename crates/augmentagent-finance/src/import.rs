@@ -43,6 +43,9 @@ pub async fn import_items(
         };
         if let Err(e) = result {
             failed += 1;
+            // The session that linked this Item is already complete, so the
+            // retry schedule is the only thing that brings the worker back.
+            store.retry_after_failure(env, id)?;
             eprintln!("finance sync failed: {e}");
         }
     }

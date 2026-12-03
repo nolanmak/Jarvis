@@ -202,3 +202,111 @@ async fn import_reschedules_when_history_not_ready() {
         vec!["new-item".to_owned()]
     );
 }
+#[tokio::test]
+async fn failed_import_is_retried_until_history_completes() {
+    let server = MockServer::start().await;
+    reply(
+        &server,
+        "/transactions/sync",
+        sync_page("HISTORICAL_UPDATE_COMPLETE"),
+    )
+    .await;
+    let client = Client::for_test(&server.uri());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("data.db");
+    let vault = MemoryVault::default();
+    vault
+        .put("sandbox/item/ready-item", "fixture-access")
+        .unwrap();
+    let both = ["ready-item".to_owned(), "stuck-item".to_owned()];
+    {
+        let mut store = FinanceStore::open(&db).unwrap();
+        store
+            .add_item("sandbox", "ready-item", "Household")
+            .unwrap();
+        store.add_item("sandbox", "stuck-item", "Savings").unwrap();
+        let failed = import_items(
+            &client,
+            &mut store,
+            &vault,
+            "sandbox",
+            None,
+            &|_, _| Ok(()),
+            Some(&both),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed, 1);
+        let status = store.status("sandbox").unwrap();
+        assert_eq!(status[0]["item_id"], "ready-item");
+        assert_eq!(status[0]["status"], "ok");
+        assert_eq!(status[1]["item_id"], "stuck-item");
+        assert_eq!(status[1]["status"], "CREDENTIAL_UNAVAILABLE");
+        let (attempt, due) = store.history_retry("sandbox", "stuck-item").unwrap();
+        assert_eq!(attempt, 1);
+        assert!(due.is_some());
+    }
+    // The schedule is durable, so the completion worker resumes it.
+    let mut store = FinanceStore::open(&db).unwrap();
+    let now = chrono::Utc::now();
+    assert!(store
+        .history_retries_due("sandbox", now)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .history_retries_due("sandbox", now + chrono::Duration::minutes(3))
+            .unwrap(),
+        vec!["stuck-item".to_owned()]
+    );
+    vault
+        .put("sandbox/item/stuck-item", "fixture-access")
+        .unwrap();
+    assert_eq!(
+        import_items(
+            &client,
+            &mut store,
+            &vault,
+            "sandbox",
+            None,
+            &|_, _| Ok(()),
+            Some(&both)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(store.status("sandbox").unwrap()[1]["status"], "ok");
+    assert_eq!(
+        store.history_retry("sandbox", "stuck-item").unwrap(),
+        (0, None)
+    );
+}
+#[tokio::test]
+async fn failed_import_retries_stop_once_the_schedule_is_exhausted() {
+    let server = MockServer::start().await;
+    let client = Client::for_test(&server.uri());
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = FinanceStore::open(&dir.path().join("data.db")).unwrap();
+    store
+        .add_item("sandbox", "stuck-item", "Household")
+        .unwrap();
+    let vault = MemoryVault::default();
+    for (expected, scheduled) in [(1, true), (2, true), (3, true), (3, false)] {
+        let failed = import_items(
+            &client,
+            &mut store,
+            &vault,
+            "sandbox",
+            None,
+            &|_, _| Ok(()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed, 1);
+        let (attempt, due) = store.history_retry("sandbox", "stuck-item").unwrap();
+        assert_eq!(attempt, expected);
+        assert_eq!(due.is_some(), scheduled);
+    }
+}
