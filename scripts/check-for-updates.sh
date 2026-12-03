@@ -716,6 +716,10 @@ auto_register() {
       fi
       ;;
     Linux)
+      # Mirror of the Darwin guard: a launchd label is never a systemd unit,
+      # so without this its installer re-ran after every deploy (and
+      # install-dashboard.sh restarted the dashboard each time).
+      case "$unit_id" in com.*) return 0 ;; esac
       if ! systemctl --user list-unit-files "$unit_id" 2>/dev/null | grep -q "$unit_id"; then
         log "auto-registering $unit_id via $script_name"
         "$script_path" >> "$LOG" 2>&1 || log "auto-register $unit_id failed (continuing)"
