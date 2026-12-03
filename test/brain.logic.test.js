@@ -87,8 +87,8 @@ test('groups: known sections first in legend order with fixed colours, then extr
   assert.deepEqual(groups[1].prefixes, ['orgs/']);
   for (const g of groups) assert.match(g.color, /^#[0-9a-f]{6}$/i);
   assert.notEqual(groups[3].color, STALE_RING);
-  assert.deepEqual(Object.keys(SECTION_COLORS), ['people', 'orgs', 'threads', 'projects', 'finance']);
-  assert.equal(new Set(Object.values(SECTION_COLORS)).size, 5);
+  assert.deepEqual(Object.keys(SECTION_COLORS), ['people', 'orgs', 'threads', 'projects', 'finance', 'memory']);
+  assert.equal(new Set(Object.values(SECTION_COLORS)).size, 6);
 });
 
 test('the 200-node fixture maps cleanly', () => {
@@ -105,4 +105,25 @@ test('the 200-node fixture maps cleanly', () => {
   assert.equal(data.notes.filter((n) => n.href).length, 80);
   // Payload is names and links only: no tags or page content.
   assert.ok(data.notes.every((n) => !('tags' in n)));
+});
+
+test('memory nodes (#3098) get their own legend group and fixed colour after the sections', () => {
+  const graph = {
+    nodes: [
+      node('memory/fact/first_name', 'memory', { kind: 'memory', subtype: 'fact' }),
+      node('phone/calls/2026-11-30-abc.md', 'memory', { kind: 'memory', subtype: 'call', freshness: 'stale' }),
+      node('people/ada.md', 'people'),
+      node('misc/x.md', 'misc'),
+    ],
+    edges: [{ source: 'memory/fact/first_name', target: 'phone/calls/2026-11-30-abc.md', kind: 'link' }],
+    groups: ['people', 'memory'],
+  };
+  const groups = brainGroups(graph);
+  assert.deepEqual(groups.map((g) => g.name), ['people', 'memory', 'misc']);
+  assert.equal(groups[1].color, SECTION_COLORS.memory);
+  assert.notEqual(groups[2].color, SECTION_COLORS.memory, 'extras never reuse the memory colour');
+  const data = toBrainData(graph);
+  assert.deepEqual(data.notes.slice(0, 2).map((n) => [n.group, n.unresolved, n.href]), [[1, false, ''], [1, false, '']]);
+  assert.equal(data.notes[1].ring, STALE_RING);
+  assert.deepEqual(data.edges, [[0, 1, 0]]);
 });

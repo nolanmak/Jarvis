@@ -321,12 +321,14 @@ test("a running turn gets the live panel with same-origin URLs; finished turns g
     { turnId: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c", owner: { text: "hi", created_at: Date.now() }, answerHtml: "<p>ok</p>", answerAt: Date.now(), turn: null, cancellable: false, resettable: false },
   ];
   const html = await ejs.renderFile(path.join(root, "views", "web", "log.ejs"), { thread, rows, clockTime: () => "9:41 AM", inPage: true });
-  const panels = [...html.matchAll(/<div class="j-stream" data-live-stream="([^"]+)" data-replay="([^"]+)" data-fps="2">/g)];
+  const panels = [...html.matchAll(/<div class="j-stream" data-live-stream="([^"]+)" data-replay="([^"]+)" data-fps="2" hidden>/g)];
   assert.deepEqual(panels.map((m) => [m[1], m[2]]), [[`/web/turns/${TURN}/live`, `/web/turns/${TURN}/replay`]]);
   // Inside the preserved live section, so log refreshes keep the stream.
   const section = html.indexOf(`id="live-${TURN}"`);
   assert.ok(section >= 0 && section < html.indexOf("j-stream"));
   assert.ok(!/127\.0\.0\.1|47615|Bearer/.test(html));
+  // #3210: hidden and not ready until the turn's activity shows the browser.
+  assert.ok(!html.includes("data-live-ready"));
 });
 
 test("the CSP allows the panel's blob: images and nothing new for scripts", () => {
@@ -346,7 +348,7 @@ test("the app shell loads web-live.js from this origin", () => {
 
 // --- web-live.js in a fake DOM ---
 
-function fakePanel() {
+function fakePanel({ ready = true, recorded = true } = {}) {
   const mk = (extra = {}) => {
     const attrs = {};
     return { hidden: false, textContent: "", dataset: {}, classList: { set: new Set(), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, contains(c) { return this.set.has(c); } },
@@ -368,6 +370,8 @@ function fakePanel() {
     closest: (s) => (s === ".j-live" ? section : null),
   });
   panel.dataset = { liveStream: `/web/turns/${TURN}/live`, replay: `/web/turns/${TURN}/replay`, fps: "2" };
+  if (ready) panel.dataset.liveReady = "1";
+  if (recorded) panel.dataset.liveRecorded = "1";
   return { panel, fig, img, cap, badge, note, recFig };
 }
 
@@ -386,7 +390,10 @@ function loadWebLive(panel) {
   let n = 0;
   const context = {
     window: {},
-    document: { querySelectorAll: (s) => (s === "[data-live-stream]" ? [panel] : []), body: { addEventListener() {} } },
+    document: {
+      querySelectorAll: (s) => (s === "[data-live-stream]" || (s === "[data-live-stream][data-live-ready]" && panel.dataset.liveReady) ? [panel] : []),
+      body: { addEventListener() {} },
+    },
     EventSource: FakeEventSource,
     URL: { createObjectURL: (b) => { created.push(b); return `blob:fake/${++n}`; }, revokeObjectURL: (u) => revoked.push(u) },
     Blob, atob: (s) => Buffer.from(s, "base64").toString("latin1"), Uint8Array, JSON,
@@ -396,7 +403,7 @@ function loadWebLive(panel) {
   context.window.htmx = { ajax: (method, url, opts) => ajax.push({ method, url, opts }) };
   const src = fs.readFileSync(path.join(root, "public", "web-live.js"), "utf8");
   vm.runInNewContext(src, context);
-  return { sources, created, revoked, ajax, timers };
+  return { sources, created, revoked, ajax, timers, window: context.window };
 }
 
 test("web-live.js shows frames through object URLs, revoking the previous one, with a caption", () => {
@@ -471,4 +478,48 @@ test("web-live.js stops a panel that left the page", () => {
   w.timers.filter((t) => t.every).forEach((t) => t.fn());
   assert.equal(w.sources[0].closed, true);
   assert.deepEqual(w.revoked, ["blob:fake/1"]);
+});
+
+// --- #3210: only turns that use the browser get the Live panel ---
+
+test("web-live.js opens no stream and shows nothing for a turn that has not used the browser", () => {
+  const p = fakePanel({ ready: false, recorded: false });
+  const w = loadWebLive(p.panel);
+  w.window.jarvisLive.scan();
+  assert.equal(w.sources.length, 0, "no /live request");
+  assert.equal(p.note.hidden, true, "no note");
+  assert.equal(p.fig.hidden, true);
+  assert.equal(w.timers.filter((t) => !t.every).length, 0);
+});
+
+test("web-live.js attaches once the panel is marked ready, and only once", () => {
+  const p = fakePanel({ ready: false });
+  const w = loadWebLive(p.panel);
+  assert.equal(w.sources.length, 0);
+  p.panel.dataset.liveReady = "1";
+  w.window.jarvisLive.attach(p.panel);
+  w.window.jarvisLive.scan();
+  assert.equal(w.sources.length, 1);
+  assert.equal(w.sources[0].url, `/web/turns/${TURN}/live`);
+});
+
+test("web-live.js shows a disabled note on a browser turn once and never reconnects", () => {
+  const p = fakePanel();
+  const w = loadWebLive(p.panel);
+  w.sources[0].emit("note", { code: "disabled", text: "Live view is off in TabAgent (tabagent config live.enabled on).", retry: false });
+  assert.match(p.note.textContent, /Live view is off/);
+  w.window.jarvisLive.scan();
+  w.window.jarvisLive.attach(p.panel);
+  w.timers.filter((t) => !t.every).forEach((t) => t.fn());
+  assert.equal(w.sources.length, 1, "no retry loop");
+  assert.equal(w.sources[0].closed, true);
+});
+
+test("web-live.js drops the panel on end when the turn has no recording, instead of an empty replay", () => {
+  const p = fakePanel({ recorded: false });
+  const w = loadWebLive(p.panel);
+  w.sources[0].emit("end", { seq: 1, reason: "session-ended" });
+  assert.equal(w.ajax.length, 0);
+  assert.equal(p.panel.hidden, true);
+  assert.equal(w.sources[0].closed, true);
 });

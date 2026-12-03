@@ -3,7 +3,9 @@
 // <img> through object URLs (the previous one is revoked), the caption shows
 // the page, the last step and the status, and on `end` the panel swaps to the
 // turn's replay with htmx. Problems arrive as `note` events and show as one
-// muted line. The panel stops when it leaves the page.
+// muted line. The panel stops when it leaves the page. A panel attaches only
+// once web.js marks it data-live-ready, when the turn's activity shows the
+// browser (#3210): other turns open no stream and show nothing.
 (function () {
   "use strict";
   var RETRY_MS = 15000;
@@ -29,7 +31,7 @@
   var active = [];
 
   function attach(panel) {
-    if (panel.dataset.liveStarted) return;
+    if (panel.dataset.liveStarted || !panel.dataset.liveReady) return;
     panel.dataset.liveStarted = "1";
     var fig = panel.querySelector(".j-live-screen");
     var img = fig && fig.querySelector("img");
@@ -113,6 +115,8 @@
       if (s.reason === "timeout" && !state.frames) { reconnect(1000); return; }
       stop();
       panel.classList.remove("is-streaming");
+      // No frames and no TabAgent recording: there is nothing to replay.
+      if (!state.frames && !panel.dataset.liveRecorded) { panel.hidden = true; return; }
       if (window.htmx && panel.dataset.replay) {
         window.htmx.ajax("GET", panel.dataset.replay, { target: panel, swap: "outerHTML" });
       }
@@ -149,7 +153,7 @@
   }
 
   function scan() {
-    document.querySelectorAll("[data-live-stream]").forEach(attach);
+    document.querySelectorAll("[data-live-stream][data-live-ready]").forEach(attach);
   }
   scan();
   document.body.addEventListener("htmx:afterSettle", scan);
