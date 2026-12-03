@@ -13,6 +13,8 @@ for (const level of ["log", "info", "warn", "error"] as const) {
 }
 
 import express from "express";
+import http from "http";
+import { listen } from "./socketActivation";
 import path from "path";
 import { initDb } from "./db";
 import dashboardRouter from "./dashboard";
@@ -71,9 +73,20 @@ function main(): void {
   app.use(apiV1Router);
   app.use(dashboardRouter);
 
-  app.listen(DASHBOARD_PORT, DASHBOARD_HOST, () => {
-    console.log(`Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`);
-  });
+  // Adopt the port held by augmentagent-dashboard.socket when systemd passes
+  // it (restarts then queue requests instead of refusing them); else bind.
+  listen(http.createServer(app), DASHBOARD_PORT, DASHBOARD_HOST).then(
+    ({ activated }) => {
+      console.log(
+        `Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}` +
+          (activated ? " (systemd socket)" : ""),
+      );
+    },
+    (err) => {
+      console.error(`Dashboard failed to listen: ${err.message}`);
+      process.exit(1);
+    },
+  );
 }
 
 main();
