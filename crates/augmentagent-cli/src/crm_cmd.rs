@@ -4,9 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use augmentagent_channel_core::crm_review::{self, ReviewOpts};
 use augmentagent_channel_core::crm_tags::{self, TagRunOpts};
 use augmentagent_store::Store;
 use clap::Subcommand;
+
+/// Default-off gate for the nightly review (#2792).
+const REVIEW_ENV: &str = "AUGMENTAGENT_CRM_REVIEW";
 
 #[derive(Subcommand, Debug)]
 pub enum CrmOp {
@@ -32,6 +36,22 @@ pub enum CrmOp {
         /// Reclassify pages reviewed within the last 7 days too.
         #[arg(long)]
         force: bool,
+    },
+    /// Nightly communication review (#2792): create a page for any contact
+    /// that crosses the significance threshold, refresh the pages that
+    /// already exist, and report a candidate whose slug is taken by an
+    /// unrelated page rather than write to it. Disarmed unless `--enable` or
+    /// `AUGMENTAGENT_CRM_REVIEW=1`; dry run unless `--apply`.
+    Review {
+        /// Arm the review for this run, like `AUGMENTAGENT_CRM_REVIEW=1`.
+        #[arg(long)]
+        enable: bool,
+        /// Write pages and run the refresh calls. Without it, report only.
+        #[arg(long)]
+        apply: bool,
+        /// Most candidates acted on this run.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
     },
 }
 
@@ -67,6 +87,35 @@ pub async fn run(op: &CrmOp, store: Arc<Store>, wiki_dir: Option<&Path>) -> Resu
                 &opts,
                 now.timestamp_millis(),
                 &today,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        CrmOp::Review { enable, apply, limit } => {
+            let wiki = wiki_dir.context("crm review needs --wiki-dir")?;
+            anyhow::ensure!(wiki.is_dir(), "wiki dir {} does not exist", wiki.display());
+            let opts = ReviewOpts {
+                enabled: *enable
+                    || std::env::var(REVIEW_ENV)
+                        .is_ok_and(|v| crate::channel_router::is_truthy(&v)),
+                apply: *apply,
+                limit: *limit,
+                ..ReviewOpts::default()
+            };
+            let now = chrono::Utc::now();
+            // Same schema the channels maintain the wiki with; without it the
+            // review still reports, and each refresh is counted as a failure.
+            let schema = std::fs::read_to_string("schema/wiki-skill.md").ok();
+            let reasoner = augmentagent_channel_core::build_reasoner();
+            let report = crm_review::run(
+                &store,
+                reasoner.as_ref(),
+                wiki,
+                schema.as_deref(),
+                &opts,
+                now.timestamp_millis(),
+                &now.format("%Y-%m-%d").to_string(),
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
