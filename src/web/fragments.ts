@@ -17,6 +17,7 @@ import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviat
 import {
   cancelTurn,
   createThread,
+  readConversation,
   listApprovals,
   listThreads,
   resolveApproval,
@@ -269,6 +270,21 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
     const freshId = outcome.kind === "revised" ? actionId : undefined;
     res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome });
+  }));
+
+  router.get("/web/approvals/:id/conversation", handle(async (req, res) => {
+    const before = req.query.before;
+    const c = await readConversation(String(req.params.id), before);
+    const zone = ownerZone();
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    res.render("web/conversation", {
+      c,
+      first: before === undefined,
+      link: c.open_link && /^https?:\/\//i.test(c.open_link) ? c.open_link : null,
+      platform: platformLabel(c.platform ?? ""),
+      when: (ms: number) => fmt.format(ms),
+      renderPlainText,
+    });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {

@@ -221,6 +221,39 @@ export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opt
   return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
 }
 
+/** #3234 — one page of the conversation an approval answers (conversation.read, #3106). */
+export interface ConversationMessage {
+  message_id: string;
+  sender: string;
+  body: string;
+  timestamp_ms: number;
+  from_me: boolean;
+  is_trigger: boolean;
+}
+export interface ConversationPage {
+  action_id: string;
+  status: string;
+  platform: string | null;
+  counterpart: string;
+  subject: string;
+  compose: boolean;
+  messages: ConversationMessage[];
+  has_more: boolean;
+  next_before: number | null;
+  partial: boolean;
+  reason: string | null;
+  source: string;
+  open_link: string | null;
+}
+
+export async function conversationRead(
+  args: { action_id: string; before?: number },
+  opts?: RequestOptions,
+): Promise<ConversationPage> {
+  const res = await request("conversation.read", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return res.conversation as ConversationPage;
+}
+
 /** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
 export async function actionFillAsk(
   args: { action_id: string; answers: string[] },
