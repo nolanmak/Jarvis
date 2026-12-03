@@ -25,9 +25,12 @@ def dependencies(path):
     return [Path(match) for match in re.findall(r'(?:=>\s+|^\s*)(/[^\s]+)\s+\(', result.stdout, re.M)]
 
 
+def dpkg_query(*args):
+    return subprocess.run(['dpkg-query', *args], capture_output=True, text=True, check=True).stdout
+
+
 def package(path):
-    result = subprocess.run(['dpkg-query', '-S', str(path)], capture_output=True, text=True, check=True)
-    matches = [line.rsplit(': ', 1)[0] for line in result.stdout.splitlines() if line.endswith(': ' + str(path))]
+    matches = [line.rsplit(': ', 1)[0] for line in dpkg_query('-S', str(path)).splitlines() if line.endswith(': ' + str(path))]
     if len(matches) != 1:
         raise RuntimeError('runtime source package identity unavailable')
     return matches[0]
@@ -80,21 +83,37 @@ def native_companions(native):
     return [companion]
 
 
-def stage_runtime(destination, native, bases=()):
+def interpreter_layout():
     python = Path(sys.executable).resolve()
     if not str(python).startswith('/usr/bin/python3.'):
         raise ValueError('provision with distribution /usr/bin/python3')
-    stdlib = Path('/usr/lib') / ('python' + '.'.join(map(str, sys.version_info[:2])))
+    return python, Path('/usr/lib') / ('python' + '.'.join(map(str, sys.version_info[:2])))
+
+
+def runtime_sources(python, stdlib):
     packages = {package(python), package(stdlib / 'json/__init__.py'), package(stdlib / 'encodings/__init__.py')}
     sources = {python}
     for name in sorted(packages):
-        listing = subprocess.run(['dpkg-query', '-L', name], capture_output=True, text=True, check=True).stdout
-        for raw in listing.splitlines():
+        for raw in dpkg_query('-L', name).splitlines():
             path = Path(raw)
             if path.name in ('sitecustomize.py', 'usercustomize.py'):
                 continue
             if path.is_file() and (path == python or path.is_relative_to(stdlib)):
                 sources.add(path)
+    return packages, sources
+
+
+def trusted_source(source):
+    canonical = source.resolve()
+    info = canonical.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or not canonical.is_relative_to('/usr'):
+        raise ValueError('runtime source is not a trusted distribution file')
+    return canonical
+
+
+def stage_runtime(destination, native, bases=()):
+    python, stdlib = interpreter_layout()
+    packages, sources = runtime_sources(python, stdlib)
     companions = native_companions(native)
     binaries = [python, Path(native).resolve(), *companions, *[path for path in sources if '.so' in path.name]]
     for binary in binaries:
@@ -106,10 +125,7 @@ def stage_runtime(destination, native, bases=()):
         companion_manifest.update(json.loads((Path(base) / 'manifest.json').read_text()).get('native_companions', {}))
         packages.update(copy_base_runtime(base, destination, records))
     for source in sorted(sources):
-        canonical = source.resolve()
-        info = canonical.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022 or not canonical.is_relative_to('/usr'):
-            raise ValueError('runtime source is not a trusted distribution file')
+        canonical = trusted_source(source)
         relative = str(source).removeprefix('/usr/').removeprefix('/')
         if str(source).startswith('/lib'):
             relative = str(source).lstrip('/')
