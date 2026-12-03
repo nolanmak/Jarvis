@@ -59,7 +59,7 @@ per commit, because Linux runners are not the bottleneck.
 | `macos.yml` | `platform-macos` (`platform (macos-latest)`) | 60 min | same | workflow | nothing |
 | `rust.yml` | `macos-check` (`check (macos-latest)`) | 45 min | PR (full-suite paths), main, dispatch | job | nothing |
 | `dashboard-sessions.yml` | `sessions-macos` (`sessions (macos-latest)`) | 20 min | PR (paths), main, nightly 09:13 UTC | job | `sessions` |
-| `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR and main (paths), nightly 09:23 UTC | job | `installer` |
+| `model-router.yml` | `installer-macos` (`installer (macos-latest)`) | 5 min | PR (installer paths, see `mac-paths`) and main (paths), nightly 09:23 UTC | job | `installer`, `mac-paths` |
 | `browser-sidecar.yml` | `synthetic-page-macos` (`synthetic-page (macos-latest)`) | 30 min | PR and main (paths), nightly 09:33 UTC | job | `synthetic-page` |
 | `computer-use.yml` | `browser-macos` (`browser (macos-latest)`) | 15 min | PR (paths) only | job | `browser` |
 | `rust-cache.yml` | `warm (macos-latest)` | 90 min | main, nightly 07:23 UTC, dispatch | workflow (already batched) | nothing |
@@ -145,6 +145,22 @@ cancelled the macOS job is skipped and no macOS runner is requested.
 `macos.yml` runs on pull requests only when macOS-sensitive paths change.
 `model-router.yml`, `browser-sidecar.yml` and `computer-use.yml` have path
 filters. `rust.yml` skips crate-only changes.
+
+`model-router.yml`'s workflow filter covers all of `README.md`, `docs/`,
+`scripts/` and `crates/`, because `model_router_retirement_test.py` scans
+them, so its Linux checks run on most pull requests. Its macOS leg has a
+narrower gate: the Linux job `mac-paths` diffs the pull request against its
+base, as GitHub path filters do, and `installer-macos` runs only when a file
+its steps exercise changed: `scripts/*omniroute*`, `scripts/*runpod-adapter*`
+(the adapter directory and its tests included), `scripts/*model-router*`,
+`scripts/tests/model_router*`, `scripts/lib/install-launchd-plist.sh`, the
+macOS parity inventory script, test and manifest, the workflow itself and the
+CI contract files. Otherwise `installer (macos-latest)` reports as skipped
+and requests no runner. Pushes to main and the nightly run have no base and
+always run it. When an installer step starts reading a new file, add it to
+the list in `mac-paths` and to
+`test_model_router_macos_leg_runs_on_prs_only_for_macos_paths` in
+`scripts/tests/ci_contract_test.py`.
 
 `dashboard-sessions.yml` runs on pull requests only when the Node app or a
 file its tests read changes: `src/`, `test/`, `views/`, `public/`, the npm,

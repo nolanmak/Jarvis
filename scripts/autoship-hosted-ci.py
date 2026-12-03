@@ -71,8 +71,6 @@ def expected_jobs(contract, changed, event):
             continue
         names = set()
         for key, job in workflow['jobs'].items():
-            if job.get('if'):
-                raise ValueError('unsupported hosted CI job condition')
             matrix = job.get('strategy', {}).get('matrix', {})
             if matrix.get('include'):
                 raise ValueError('unsupported hosted CI matrix include')
@@ -84,6 +82,10 @@ def expected_jobs(contract, changed, event):
                 runner = resolve(job['runs-on'], row)
                 if runner.startswith('macos-'):
                     continue
+                # macOS jobs are not evaluated, so only a Linux job's
+                # condition could make an expected job never run.
+                if job.get('if'):
+                    raise ValueError('unsupported hosted CI job condition')
                 if not re.fullmatch(r'ubuntu-(latest|[0-9]+\.[0-9]+)(-arm)?', runner):
                     raise ValueError('unsupported hosted CI runner')
                 name = resolve(job.get('name', key), row)
