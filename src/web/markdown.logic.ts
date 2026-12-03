@@ -31,8 +31,37 @@ export function renderPlainText(text: string): string {
   return escapeHtml(normalize(text)).replace(/\n/g, '<br>');
 }
 
-export function renderMarkdown(text: string): string {
+export interface RenderOptions {
+  /** Link for the n-th `ATTACH:` line (0-based, in `attachmentPaths` order). Without
+   *  it the line renders as a pointer to Discord. */
+  attachmentHref?: (n: number) => string;
+}
+
+/** The `ATTACH:` paths of an answer in link order, skipping fenced code exactly as
+ *  `renderMarkdown` does, so link n always names the n-th path here. */
+export function attachmentPaths(text: string): string[] {
+  const lines = normalize(text).split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (FENCE_OPEN.test(lines[i])) {
+      for (i++; i < lines.length && !FENCE_CLOSE.test(lines[i]); i++);
+      continue;
+    }
+    if (lines[i].startsWith('ATTACH:')) out.push(lines[i].slice('ATTACH:'.length).trim());
+  }
+  return out;
+}
+
+/** The last path segment, for display; the directory never reaches the page. */
+function fileName(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || 'attachment';
+}
+
+export function renderMarkdown(text: string, opts: RenderOptions = {}): string {
   const lines = escapeHtml(normalize(text)).split('\n');
+  const paths = opts.attachmentHref ? attachmentPaths(text) : [];
+  let attachment = 0;
   const blocks: string[] = [];
   let paragraph: string[] = [];
   let list: { tag: 'ul' | 'ol'; items: string[] } | null = null;
@@ -64,7 +93,13 @@ export function renderMarkdown(text: string): string {
     }
     if (line.startsWith('ATTACH:')) {
       flush();
-      blocks.push(ATTACHMENT_HTML);
+      const n = attachment++;
+      if (opts.attachmentHref && n < paths.length) {
+        const href = escapeHtml(opts.attachmentHref(n));
+        blocks.push(`<p class="attachment"><a href="${href}" download>${escapeHtml(fileName(paths[n]))}</a></p>`);
+      } else {
+        blocks.push(ATTACHMENT_HTML);
+      }
       continue;
     }
     if (!line.trim()) {
