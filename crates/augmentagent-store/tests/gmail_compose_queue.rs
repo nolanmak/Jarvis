@@ -101,14 +101,16 @@ fn a_reopen_keeps_one_row_per_key_and_one_post_receipt() {
 }
 
 #[test]
-fn due_selection_takes_retryable_rows_and_skips_terminal_and_future_ones() {
+fn due_selection_takes_queued_rows_and_skips_in_flight_terminal_and_future_ones() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
     assert!(park(&store, "due-queued", T0 - 1));
-    assert!(park(&store, "due-retrying", T0 - 1));
-    assert!(store.claim_gmail_compose("due-retrying", Queued, 0, T0 - 1, LEASE).unwrap());
-    // that attempt failed and re-parked itself, releasing its lease.
-    let reparked = store.transition_gmail_compose("due-retrying", Retrying, 1, Retrying, Some(T0), T0);
+    assert!(park(&store, "in-flight", T0 - 1));
+    assert!(store.claim_gmail_compose("in-flight", Queued, 0, T0 - 1, LEASE).unwrap());
+    assert!(park(&store, "requeued", T0 - 1));
+    assert!(store.claim_gmail_compose("requeued", Queued, 0, T0 - 1, LEASE).unwrap());
+    // that attempt failed and put its own row back in the rotation (#2553).
+    let reparked = store.transition_gmail_compose("requeued", Retrying, 1, Queued, Some(T0), T0);
     assert!(reparked.unwrap());
     assert!(park(&store, "future", T0 + 1));
     for terminal in [Landed, GaveUp, Unknown] {
@@ -119,8 +121,10 @@ fn due_selection_takes_retryable_rows_and_skips_terminal_and_future_ones() {
     }
 
     assert!(due_keys(&store, T0 - 2).is_empty());
-    assert_eq!(due_keys(&store, T0), ["due-queued", "due-retrying"]);
-    assert_eq!(due_keys(&store, T0 + 1), ["due-queued", "due-retrying", "future"]);
+    assert_eq!(due_keys(&store, T0), ["due-queued", "requeued"]);
+    assert_eq!(due_keys(&store, T0 + 1), ["due-queued", "requeued", "future"]);
+    let past_deadline = due_keys(&store, T0 + LEASE + 1);
+    assert!(!past_deadline.iter().any(|k| k == "in-flight"), "{past_deadline:?} swept an owned row");
 }
 
 #[test]
@@ -152,31 +156,42 @@ fn competing_and_stale_compare_and_swaps_leave_the_row_untouched() {
     assert_eq!(landed.retry_after_ms, T0 + 90_000, "retry_after is kept when none is supplied");
 }
 
-/// A claim is a lease. The row the winner leaves behind carries the state a
-/// second sweep would read, so that state must not be claimable: a compose in
-/// flight may not be attempted twice. The lease lapsing is what puts an
-/// attempt whose process died back in the rotation.
+/// #2553 — a claim is ownership of the attempt, not a lease that lapses. A
+/// slow sender still talking to Gmail keeps its row out of every sweep and
+/// out of reach of every competing claim, at and past the deadline the claim
+/// wrote, until the holder itself records the outcome.
 #[test]
-fn a_second_sweep_cannot_reclaim_a_compose_that_is_in_flight() {
+fn a_slow_in_flight_compose_stays_owned_past_its_former_lease_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
     assert!(park(&store, "rate-limited", T0));
     assert!(store.claim_gmail_compose("rate-limited", Queued, 0, T0, LEASE).unwrap());
-    let leased = store.gmail_compose("rate-limited").unwrap().unwrap();
-    assert_eq!((leased.status, leased.attempt, leased.retry_after_ms), (Retrying, 1, T0 + LEASE));
+    let owned = store.gmail_compose("rate-limited").unwrap().unwrap();
+    assert_eq!((owned.status, owned.attempt, owned.retry_after_ms), (Retrying, 1, T0 + LEASE));
 
-    let mid_lease = T0 + LEASE - 1;
-    assert!(due_keys(&store, mid_lease).is_empty(), "a leased row must not be swept");
-    let second = store.claim_gmail_compose("rate-limited", Retrying, 1, mid_lease, LEASE);
-    assert!(!second.unwrap(), "the state the winner wrote must not be reclaimable");
-    assert_eq!(store.gmail_compose("rate-limited").unwrap().unwrap(), leased);
+    for now in [T0 + LEASE - 1, T0 + LEASE, T0 + LEASE + 1, T0 + 10 * LEASE] {
+        assert!(due_keys(&store, now).is_empty(), "an owned row was swept at {now}");
+        let second = store.claim_gmail_compose("rate-limited", Retrying, 1, now, LEASE);
+        assert!(!second.unwrap(), "a second worker claimed an in-flight compose at {now}");
+        let stale = store.claim_gmail_compose("rate-limited", Queued, 1, now, LEASE);
+        assert!(!stale.unwrap(), "a stale reader claimed an in-flight compose at {now}");
+        assert_eq!(store.gmail_compose("rate-limited").unwrap().unwrap(), owned);
+    }
 
-    assert_eq!(due_keys(&store, T0 + LEASE), ["rate-limited"]);
-    assert!(store.claim_gmail_compose("rate-limited", Retrying, 1, T0 + LEASE, LEASE).unwrap());
+    let soft = store.transition_gmail_compose("rate-limited", Retrying, 1, Retrying, Some(T0), T0 + 1);
+    assert!(matches!(soft, Err(StoreError::InvalidInput(_))), "a repark must requeue, not re-own");
+
+    let boundary = T0 + 5 * LEASE;
+    let requeued =
+        store.transition_gmail_compose("rate-limited", Retrying, 1, Queued, Some(boundary), T0 + 2);
+    assert!(requeued.unwrap(), "the holder's retryable outcome must release the row");
+    assert!(due_keys(&store, boundary - 1).is_empty(), "the retry boundary must be honored");
+    assert_eq!(due_keys(&store, boundary), ["rate-limited"]);
+    assert!(store.claim_gmail_compose("rate-limited", Queued, 1, boundary, LEASE).unwrap());
     let retaken = store.gmail_compose("rate-limited").unwrap().unwrap();
-    assert_eq!((retaken.attempt, retaken.retry_after_ms), (2, T0 + 2 * LEASE));
+    assert_eq!((retaken.attempt, retaken.retry_after_ms), (2, boundary + LEASE));
 
-    let unleased = store.claim_gmail_compose("rate-limited", Retrying, 2, T0 + 2 * LEASE, 0);
+    let unleased = store.claim_gmail_compose("rate-limited", Queued, 2, boundary + LEASE, 0);
     assert!(matches!(unleased, Err(StoreError::InvalidInput(_))), "a lease must be positive");
 }
 
