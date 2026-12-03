@@ -6719,7 +6719,7 @@ async fn run_gmail_search(
                     emails.len()
                 );
                 for (i, hit) in emails.iter().enumerate() {
-                    print!("{}", format_gmail_search_hit(i + 1, hit, full));
+                    print!("{}", format_gmail_search_hit(i + 1, hit, full, &account.email));
                 }
                 println!();
             }
@@ -6734,10 +6734,23 @@ async fn run_gmail_search(
 /// One `gmail search` result. #2040 — a saved draft reply rendered exactly
 /// like a sent one, so the first line now says UNSENT DRAFT and every hit
 /// lists its Gmail labels.
+/// A Gmail web link to `id` (a thread or message id) in the mailbox `account`.
+/// `authuser` picks the signed-in account by address; `u/0` would open whichever
+/// account happens to be first in the browser, which is usually the wrong one.
+fn gmail_web_link(account: &str, id: &str) -> String {
+    let mut url = reqwest::Url::parse("https://mail.google.com/mail/").expect("static url");
+    if !account.is_empty() {
+        url.query_pairs_mut().append_pair("authuser", account);
+    }
+    url.set_fragment(Some(&format!("all/{id}")));
+    url.to_string()
+}
+
 fn format_gmail_search_hit(
     n: usize,
     hit: &augmentagent_channel_email::gmail::SearchHit,
     full: bool,
+    account: &str,
 ) -> String {
     use std::fmt::Write as _;
     let email = &hit.email;
@@ -6757,6 +6770,9 @@ fn format_gmail_search_hit(
     if !hit.labels.is_empty() {
         let _ = writeln!(out, "     labels: {}", hit.labels.join(", "));
     }
+    // The only link to give the owner for this email: copy it, never build one.
+    let id = email.thread_id.as_deref().unwrap_or(&email.message_id);
+    let _ = writeln!(out, "     link: {}", gmail_web_link(account, id));
     // #629 — the full recipient set, so reply-all / compose callers can
     // enumerate everyone on the chain, not only addresses seen as senders.
     if !email.to.is_empty() {
@@ -6779,6 +6795,23 @@ fn format_gmail_search_hit(
 #[cfg(test)]
 mod gmail_search_hit_format_tests {
     use super::format_gmail_search_hit;
+
+    /// A hand-built `mail.google.com/mail/u/0/#all/<id>` opens whichever Google
+    /// account is first in the browser, not the mailbox that holds the email.
+    /// Every hit carries a link pinned to its own account with `authuser`.
+    #[test]
+    fn every_hit_links_to_its_thread_in_its_own_mailbox() {
+        let out = format_gmail_search_hit(1, &hit(&["INBOX"]), false, "n.second@example.com");
+        assert!(
+            out.contains("     link: https://mail.google.com/mail/?authuser=n.second%40example.com#all/t1\n"),
+            "{out}"
+        );
+        // No thread id: fall back to the message id, which Gmail also opens.
+        let mut lone = hit(&["INBOX"]);
+        lone.email.thread_id = None;
+        let out = format_gmail_search_hit(1, &lone, false, "owner@example.com");
+        assert!(out.contains("link: https://mail.google.com/mail/?authuser=owner%40example.com#all/m1"), "{out}");
+    }
     use augmentagent_channel_email::gmail::SearchHit;
     use augmentagent_store::Email;
 
@@ -6804,11 +6837,11 @@ mod gmail_search_hit_format_tests {
 
     #[test]
     fn a_draft_reply_is_marked_unsent_and_a_sent_reply_is_not() {
-        let draft = format_gmail_search_hit(1, &hit(&["DRAFT"]), false);
+        let draft = format_gmail_search_hit(1, &hit(&["DRAFT"]), false, "owner@example.com");
         assert!(draft.starts_with("[ 1] UNSENT DRAFT (never sent) — from: Owner"), "{draft}");
         assert!(draft.contains("\n     labels: DRAFT\n"), "{draft}");
 
-        let sent = format_gmail_search_hit(1, &hit(&["SENT", "INBOX"]), false);
+        let sent = format_gmail_search_hit(1, &hit(&["SENT", "INBOX"]), false, "owner@example.com");
         assert!(sent.starts_with("[ 1] from: Owner"), "{sent}");
         assert!(!sent.contains("DRAFT"), "{sent}");
         assert!(sent.contains("\n     labels: SENT, INBOX\n"), "{sent}");
