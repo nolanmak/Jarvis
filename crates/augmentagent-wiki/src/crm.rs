@@ -86,6 +86,12 @@ impl PersonPatch {
         self
     }
 
+    /// Add an explicit affiliation fact from a matched social profile. Like
+    /// all profile fields this fills only a missing `Affiliation` row.
+    pub fn affiliation(self, value: impl Into<String>) -> Self {
+        self.profile_row("Affiliation", value)
+    }
+
     pub fn source(mut self, line: impl Into<String>) -> Self {
         let line = line.into();
         if !line.trim().is_empty() {
@@ -980,6 +986,18 @@ mod tests {
         assert_eq!(index.len(), 1, "page must parse");
         assert!(index.lookup("imessage", "+12012757410").is_some());
         assert!(index.lookup("phone", "+12012757410").is_some());
+    }
+
+    #[test]
+    fn affiliation_fills_a_blank_without_replacing_existing_content() {
+        let page = "# Person\n\n## Profile\n\n- **Affiliation:** Existing group\n";
+        let patch = PersonPatch::new().affiliation("Profile company");
+        let out = merge_person_page(Some(page), &patch);
+        assert!(!out.changed);
+        assert_eq!(out.content, page);
+        let filled = merge_person_page(Some("# Person\n\n## Profile\n\n"), &patch);
+        assert!(filled.content.contains("- **Affiliation:** Profile company"));
+        assert!(!merge_person_page(Some(&filled.content), &patch).changed);
     }
 
     #[test]

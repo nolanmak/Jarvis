@@ -1,5 +1,15 @@
 # LinkedIn DM Channel
 
+## CRM social enrichment
+
+Run `augmentagent crm enrich` as the manual daily job. It performs a dry-run
+LinkedIn connections sync first, then reports the bounded enrichment plan; the
+TabAgent lookup backend is disabled by default and this command makes no social
+lookup or CRM write. A future qualified backend must stop the run immediately
+on its daily limit, CAPTCHA, or lookup error; only matched X handles and
+explicit profile headline/company facts may be used.
+
+
 The daemon polls LinkedIn every 4 hours, runs each inbound DM through the same triage → draft → Discord approval flow as Gmail, and sends via the voyager API when you approve. Outbound messages you send yourself are filtered out so you don't triage your own replies.
 
 ## One-time setup
