@@ -50,6 +50,7 @@ members = [
     "crates/augmentagent-docs",
     "crates/augmentagent-tools",
     "crates/augmentagent-mcp-memory",
+    "crates/augmentagent-sd-listen",
 ]
 
 [workspace.package]

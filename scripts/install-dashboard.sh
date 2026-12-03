@@ -110,6 +110,19 @@ PLIST_EOF
   log "  Logs:      $LOG_DIR/"
 }
 
+# A dashboard setting as the dashboard sees it: the process environment, else
+# the checkout's .env (dotenv does not override the environment).
+dashboard_setting() {
+  local key="$1"
+  if [ -n "${!key+x}" ]; then printf '%s' "${!key}"; return 0; fi
+  [ -r "$REPO_ROOT/.env" ] || return 0
+  awk -v k="$key" '
+    { sub(/^[ \t]*export[ \t]+/, "") }
+    index($0, k "=") == 1 { v = substr($0, length(k) + 2) }
+    END { sub(/[ \t\r]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v); printf "%s", v }
+  ' "$REPO_ROOT/.env"
+}
+
 install_linux() {
   local UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   local UNIT="$UNIT_DIR/$UNIT_NAME"
@@ -120,20 +133,54 @@ install_linux() {
     || die "systemctl not found — this installer needs systemd"
 
   local SERVICE_PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+  local DASHBOARD_PORT=3000
+
+  # A socket unit owns the port so a dashboard restart queues requests in
+  # the backlog instead of refusing them (src/socketActivation.ts adopts it).
+  # Only for the default loopback bind: a custom AUGMENTAGENT_BIND_HOST is
+  # bound by the dashboard itself and would collide with a held 127.0.0.1.
+  local SOCKET_NAME="augmentagent-dashboard.socket"
+  local SOCKET="$UNIT_DIR/$SOCKET_NAME"
+  local UNIT_DEPS="network-online.target" SOCKETS_LINE="" USE_SOCKET=0
+  case "$(dashboard_setting AUGMENTAGENT_BIND_HOST)" in
+    ''|127.0.0.1) USE_SOCKET=1 ;;
+  esac
+  if [ "$USE_SOCKET" -eq 1 ]; then
+    UNIT_DEPS="network-online.target $SOCKET_NAME"
+    SOCKETS_LINE="Sockets=$SOCKET_NAME"
+    log "Writing socket: $SOCKET"
+    cat > "$SOCKET" <<SOCKET_EOF
+[Unit]
+Description=AugmentAgent dashboard listener (held across dashboard restarts)
+
+[Socket]
+ListenStream=127.0.0.1:$DASHBOARD_PORT
+FileDescriptorName=dashboard
+Service=$UNIT_NAME
+
+[Install]
+WantedBy=sockets.target
+SOCKET_EOF
+  elif [ -e "$SOCKET" ]; then
+    log "Retiring $SOCKET_NAME (custom AUGMENTAGENT_BIND_HOST)"
+    systemctl --user disable --now "$SOCKET_NAME" >/dev/null 2>&1 || true
+    rm -f "$SOCKET"
+  fi
 
   log "Writing unit: $UNIT"
   cat > "$UNIT" <<UNIT_EOF
 [Unit]
 Description=AugmentAgent dashboard (Node/Express)
-After=network-online.target
-Wants=network-online.target
+After=$UNIT_DEPS
+Wants=$UNIT_DEPS
 
 [Service]
 Type=simple
 WorkingDirectory=$REPO_ROOT
 ExecStart=$REPO_ROOT/scripts/run-dashboard.sh
+$SOCKETS_LINE
 Environment=PATH=$SERVICE_PATH
-Environment=DASHBOARD_PORT=3000
+Environment=DASHBOARD_PORT=$DASHBOARD_PORT
 Environment=AUGMENTAGENT_WIKI_DIR=$REPO_ROOT/wiki
 Restart=on-failure
 RestartSec=10
@@ -149,6 +196,9 @@ UNIT_EOF
 
   log "Enabling + (re)starting $UNIT_NAME"
   systemctl --user enable "$UNIT_NAME" >/dev/null
+  # Enable only: the running dashboard still holds the port. The restart
+  # stops it first, then its start pulls the socket in on a free port.
+  [ "$USE_SOCKET" -eq 0 ] || systemctl --user enable "$SOCKET_NAME" >/dev/null
   systemctl --user restart "$UNIT_NAME"
 
   log "Installed."

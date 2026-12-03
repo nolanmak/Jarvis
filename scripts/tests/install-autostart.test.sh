@@ -235,6 +235,91 @@ MODE_CHECK
   rm -rf "$TMP"
 done
 
+# --- phone listener held by a socket unit across restarts ---------------------
+# Twilio webhooks hit the phone listener. A plain bind leaves the port closed
+# for the ~2 s of every daemon restart, so a call arriving mid-deploy is
+# refused. With phone enabled, augmentagent-phone.socket owns the port and
+# passes it to serve (augmentagent-sd-listen adopts it); connections queue in
+# the kernel backlog during the restart instead of failing.
+echo "install-autostart.sh phone socket unit:"
+SOCKET_NAME="augmentagent-phone.socket"
+# Each case sets these itself; the environment wins over .env, so a CI job
+# that exports AUGMENTAGENT_PHONE_ENABLED=0 must not leak into the cases.
+unset AUGMENTAGENT_PHONE_ENABLED AUGMENTAGENT_PHONE_BIND
+phone_case() {  # phone_case <.env body>
+  make_case
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/systemctl.calls"\nexit 0\n' "$TMP" > "$TMP/bin/systemctl"
+  chmod +x "$TMP/bin/systemctl"
+  printf '%s\n' "$1" > "$TMP/repo/.env"
+  SOCKET="$TMP/home/.config/systemd/user/$SOCKET_NAME"
+}
+in_section() {  # in_section <file> <section> <line>
+  awk -v sec="[$2]" -v want="$3" '$0==sec{s=1;next} /^\[/{s=0} s && $0==want{f=1} END{exit !f}' "$1"
+}
+
+phone_case "AUGMENTAGENT_PHONE_ENABLED=1"
+run_installer install-autostart.sh || bad "phone-enabled install succeeds" "$(tail -3 "$TMP/install.out")"
+[ -s "$SOCKET" ] && ok "phone enabled renders $SOCKET_NAME" || bad "phone enabled renders $SOCKET_NAME" "no file at $SOCKET"
+in_section "$SOCKET" Socket "ListenStream=127.0.0.1:8878" && ok "socket listens on the default phone bind" \
+  || bad "socket listens on the default phone bind" "$(cat "$SOCKET" 2>/dev/null)"
+in_section "$SOCKET" Socket "Service=augmentagent.service" && ok "socket hands its port to the daemon" \
+  || bad "socket hands its port to the daemon"
+in_section "$UNIT" Service "Sockets=$SOCKET_NAME" && ok "daemon receives the phone socket" \
+  || bad "daemon receives the phone socket" "$(grep -n Sockets "$UNIT")"
+in_section "$UNIT" Unit "Wants=network-online.target $SOCKET_NAME" && in_section "$UNIT" Unit "After=network-online.target $SOCKET_NAME" \
+  && ok "daemon starts after its socket" || bad "daemon starts after its socket" "$(sed -n '/^\[Unit\]/,/^\[Service\]/p' "$UNIT")"
+grep -qx -- "--user enable $SOCKET_NAME" "$TMP/systemctl.calls" && ok "socket unit is enabled" \
+  || bad "socket unit is enabled" "$(cat "$TMP/systemctl.calls")"
+# The port must be free when the socket binds it: enable only, then the
+# daemon restart (stop, then start pulling the socket in) brings it up.
+grep -q -- "start $SOCKET_NAME\|enable --now $SOCKET_NAME" "$TMP/systemctl.calls" \
+  && bad "socket is not started while the old daemon still holds the port" "$(cat "$TMP/systemctl.calls")" \
+  || ok "socket is not started while the old daemon still holds the port"
+grep -qiE 'TWILIO_|AUGMENTAGENT_PHONE_' "$SOCKET" && bad "socket unit carries no phone settings" \
+  || ok "socket unit carries no phone settings"
+if command -v systemd-analyze >/dev/null 2>&1; then
+  VERIFY_OUT=$(cd "$TMP/home/.config/systemd/user" && systemd-analyze --user verify "$SOCKET" "$UNIT" 2>&1); rc=$?
+  # Only our two files count: verify also loads the host's other user units.
+  { [ "$rc" -eq 0 ] && ! printf '%s\n' "$VERIFY_OUT" | grep -E "$SOCKET_NAME|augmentagent\.service" | grep -qiE "failed to parse|unknown key"; } \
+    && ok "systemd-analyze verify accepts the socket + daemon pair" \
+    || bad "systemd-analyze verify accepts the socket + daemon pair" "exit $rc: $VERIFY_OUT"
+fi
+rm -rf "$TMP"
+
+phone_case "$(printf 'AUGMENTAGENT_PHONE_ENABLED=1\nAUGMENTAGENT_PHONE_BIND=127.0.0.1:9911')"
+run_installer install-autostart.sh
+in_section "$SOCKET" Socket "ListenStream=127.0.0.1:9911" && ok "socket follows AUGMENTAGENT_PHONE_BIND" \
+  || bad "socket follows AUGMENTAGENT_PHONE_BIND" "$(cat "$SOCKET" 2>/dev/null)"
+rm -rf "$TMP"
+
+# serve refuses a non-loopback phone bind; never hold a public port for it.
+phone_case "$(printf 'AUGMENTAGENT_PHONE_ENABLED=1\nAUGMENTAGENT_PHONE_BIND=0.0.0.0:8878')"
+run_installer install-autostart.sh || bad "non-loopback bind still installs the daemon" "$(tail -3 "$TMP/install.out")"
+[ ! -e "$SOCKET" ] && ! grep -q "^Sockets=" "$UNIT" && ok "non-loopback bind gets no socket unit" \
+  || bad "non-loopback bind gets no socket unit"
+rm -rf "$TMP"
+
+for body in "" "AUGMENTAGENT_PHONE_ENABLED=0"; do
+  phone_case "$body"
+  # A socket left behind by an earlier phone-enabled install is retired.
+  mkdir -p "$(dirname "$SOCKET")"; printf '[Socket]\nListenStream=127.0.0.1:8878\n' > "$SOCKET"
+  run_installer install-autostart.sh || bad "phone-disabled install succeeds ($body)" "$(tail -3 "$TMP/install.out")"
+  [ ! -e "$SOCKET" ] && ok "phone disabled (${body:-unset}) retires the socket unit" \
+    || bad "phone disabled (${body:-unset}) retires the socket unit"
+  grep -q "^Sockets=\|$SOCKET_NAME" "$UNIT" && bad "phone disabled (${body:-unset}) daemon has no socket" "$(grep -n "$SOCKET_NAME" "$UNIT")" \
+    || ok "phone disabled (${body:-unset}) daemon has no socket"
+  grep -qx -- "--user disable --now $SOCKET_NAME" "$TMP/systemctl.calls" && ok "phone disabled (${body:-unset}) stops the old socket" \
+    || bad "phone disabled (${body:-unset}) stops the old socket" "$(cat "$TMP/systemctl.calls")"
+  rm -rf "$TMP"
+done
+
+# The process environment wins over the checkout .env, as for serve itself.
+phone_case "AUGMENTAGENT_PHONE_ENABLED=0"
+( export AUGMENTAGENT_PHONE_ENABLED=1; run_installer install-autostart.sh )
+[ -s "$SOCKET" ] && ok "environment AUGMENTAGENT_PHONE_ENABLED=1 overrides .env" \
+  || bad "environment AUGMENTAGENT_PHONE_ENABLED=1 overrides .env"
+rm -rf "$TMP"
+
 # --- tenant unit ------------------------------------------------------------
 echo "install-tenant.sh unit resource limits (#902):"
 make_case
