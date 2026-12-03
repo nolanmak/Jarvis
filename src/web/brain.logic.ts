@@ -73,7 +73,7 @@ export const SECTION_COLORS: Readonly<Record<string, string>> = {
   projects: SERIES_COLORS[5],
   finance: SERIES_COLORS[6],
 };
-const EXTRA_COLORS = [SERIES_COLORS[7], SERIES_COLORS[3], SERIES_COLORS[2]];
+export const EXTRA_COLORS: readonly string[] = [SERIES_COLORS[7], SERIES_COLORS[3], SERIES_COLORS[2]];
 
 /** Amber ring for stale pages: the `--j-warn` token of the dark theme the graph surface always uses. */
 export const STALE_RING = "#fbbf24";

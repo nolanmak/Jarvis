@@ -76,7 +76,8 @@ import { createFragmentRoutes } from "./web/fragments";
 import { createReplayRoutes } from "./web/replay";
 import { createActivityRoutes } from "./web/activity";
 import { createLiveRoutes } from "./web/live";
-import { createPeopleRoutes } from "./web/people";
+import { createPeopleRoutes, palettePeople } from "./web/people";
+import { createBrainRoutes } from "./web/brainPage";
 import { createSessionManager } from "./sessionProcesses";
 // Auto-update signature gate (security #298). Shared with the 5-min poller in
 // index.ts so both auto-update paths enforce the same owner-signature
@@ -160,7 +161,7 @@ router.use((_req, res, next) => {
 router.use(createModelRouterRoutes());
 router.use(createWebRoutes());
 // GET / serves the Jarvis Dashboard app (#2717); legacy pages sit under "More".
-router.use(createFragmentRoutes());
+router.use(createFragmentRoutes({ people: () => palettePeople() }));
 // A turn's TabAgent browser replay (#2845), loaded lazily by the log.
 router.use(createReplayRoutes());
 // A turn's live activity (tool calls, thinking, browser frame) for the loader.
@@ -169,6 +170,8 @@ router.use(createActivityRoutes());
 router.use(createLiveRoutes());
 // People / CRM view and relationship stats (#2797).
 router.use(createPeopleRoutes());
+// The Brain view of the wiki graph with live agent activity (#3097).
+router.use(createBrainRoutes());
 
 function getComposioClient(): Composio | null {
   const apiKey = getConfig("composio_api_key") || process.env.COMPOSIO_API_KEY;
