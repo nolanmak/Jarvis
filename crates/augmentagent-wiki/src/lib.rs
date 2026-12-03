@@ -10,6 +10,7 @@ pub mod crm_contacts;
 pub mod crm_mcp;
 pub mod duplicates;
 pub mod freshness;
+pub mod gaps;
 pub mod graph;
 #[cfg(test)]
 mod graph_tests;
