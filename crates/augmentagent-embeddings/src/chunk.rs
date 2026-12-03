@@ -10,7 +10,7 @@
 //! open tail is sealed and keeps its id and text. Deleting a message
 //! re-chunks only its conversation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use augmentagent_store::rusqlite::{params, Connection, OptionalExtension};
@@ -284,10 +284,12 @@ fn write_chunks_in_tx(
     chunks: &[Chunk],
     p: &ChunkParams,
 ) -> augmentagent_store::rusqlite::Result<ChunkReport> {
-    let existing: Vec<(String, String)> = {
+    // Keyed by chunk id: a conversation can hold hundreds of thousands of
+    // chunks, and a per-chunk linear scan here held the store lock for minutes.
+    let existing: HashMap<String, String> = {
         let mut s =
             c.prepare("SELECT chunk_id, text_hash FROM message_chunks WHERE conversation_id = ?1")?;
-        let rows: Vec<(String, String)> = s
+        let rows: HashMap<String, String> = s
             .query_map([conversation_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         rows
@@ -316,10 +318,7 @@ fn write_chunks_in_tx(
              params_version = excluded.params_version",
     )?;
     for k in chunks {
-        let prev = existing
-            .iter()
-            .find(|(id, _)| id == &k.chunk_id)
-            .map(|(_, h)| h.as_str());
+        let prev = existing.get(&k.chunk_id).map(String::as_str);
         if prev != Some(k.text_hash.as_str()) {
             report.changed.push(k.chunk_id.clone());
         }
@@ -676,6 +675,53 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(text_uses_speakers, "3");
+    }
+
+    #[test]
+    fn rewriting_a_huge_conversation_is_linear_in_its_chunk_count() {
+        // A runaway conversation reached ~200k chunks; matching each new chunk
+        // against every stored one by a linear scan held the store lock for
+        // minutes and starved the daemon. Rewriting must stay roughly linear.
+        let (_d, s) = store();
+        let p = ChunkParams::default();
+        let n = 40_000;
+        let chunks: Vec<Chunk> = (0..n)
+            .map(|i| Chunk {
+                chunk_id: format!("conv-big:chunk-{i:08}"),
+                conversation_id: "conv-big".into(),
+                first_message_id: format!("m{i}"),
+                last_message_id: format!("m{i}"),
+                message_count: 1,
+                start_ts_ms: i as i64,
+                end_ts_ms: i as i64,
+                text: String::new(),
+                text_hash: format!("h{i}"),
+                sealed: i + 1 < n,
+            })
+            .collect();
+        let write = |chunks: &[Chunk]| {
+            s.with_conn(|c| {
+                ensure_tables(c)?;
+                c.execute_batch("BEGIN IMMEDIATE")?;
+                let r = write_chunks_in_tx(c, "conv-big", chunks, &p)?;
+                c.execute_batch("COMMIT")?;
+                Ok(r)
+            })
+            .unwrap()
+        };
+        let first = write(&chunks);
+        assert_eq!(first.changed.len(), n);
+        let mut grown = chunks.clone();
+        grown.last_mut().unwrap().text_hash = "h-tail-grew".into();
+        let started = std::time::Instant::now();
+        let again = write(&grown);
+        let took = started.elapsed();
+        assert_eq!(again.changed, vec![format!("conv-big:chunk-{:08}", n - 1)]);
+        assert_eq!(again.removed, 0);
+        assert!(
+            took < Duration::from_secs(5),
+            "rewriting {n} existing chunks took {took:?}"
+        );
     }
 
     #[test]
