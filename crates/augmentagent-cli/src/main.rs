@@ -3408,6 +3408,34 @@ async fn drain_daemon_tasks(
     })
 }
 
+/// How long the phone transport gets to stop once the other runners have drained: its own
+/// `SHUTDOWN_BUDGET` plus slack for the abort that ends it.
+const PHONE_STOP_BUDGET: Duration =
+    Duration::from_secs(augmentagent_phone::runtime::SHUTDOWN_BUDGET.as_secs() + 2);
+
+/// Drain the runners, then stop the phone transport last. Twilio gives a webhook 15s, and the
+/// drain can take `DRAIN_BUDGET` (20s): stopping the phone listener at SIGTERM left mid-deploy
+/// calls queued in the systemd socket past that timeout. Serving through the drain keeps the
+/// queue for the next process down to its own stop and start.
+async fn drain_then_stop_phone(
+    tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+    shutdown: CancellationToken,
+    budget: Duration,
+    phone: Option<(tokio::task::JoinHandle<Result<()>>, CancellationToken)>,
+) -> Result<()> {
+    let result = drain_daemon_tasks(tasks, shutdown, budget).await;
+    if let Some((handle, stop)) = phone {
+        stop.cancel();
+        match tokio::time::timeout(PHONE_STOP_BUDGET, handle).await {
+            Ok(Ok(Err(e))) => warn!("phone transport stopped with an error: {e:#}"),
+            Ok(Err(e)) => warn!("phone transport task failed: {e}"),
+            Err(_) => warn!("phone transport did not stop within its budget; exiting anyway"),
+            Ok(Ok(Ok(()))) => {}
+        }
+    }
+    result
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -4309,10 +4337,17 @@ async fn main() -> Result<()> {
             });
             // Collect the enabled channels' runners + optional digest scheduler.
             let mut tasks: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> = Vec::new();
+            // The phone transport is stopped last, after the other runners drain
+            // (`drain_then_stop_phone`), so Twilio webhooks are answered during a stop.
+            let mut phone_task = None;
             let phone = if cli.wiki_dir.is_some() {
                 match phone_runtime::start(Arc::clone(&store), dry_run).await {
                     Ok(Some((endpoint, runtime))) => {
-                        tasks.push(tokio::spawn(phone_runtime::supervise(runtime, shutdown.clone())));
+                        let phone_stop = CancellationToken::new();
+                        phone_task = Some((
+                            tokio::spawn(phone_runtime::supervise(runtime, phone_stop.clone())),
+                            phone_stop,
+                        ));
                         Some(endpoint)
                     }
                     Ok(None) => None,
@@ -5086,7 +5121,7 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-            drain_daemon_tasks(tasks, shutdown, DRAIN_BUDGET).await
+            drain_then_stop_phone(tasks, shutdown, DRAIN_BUDGET, phone_task).await
         }
         Cmd::Transcripts { ref op } => match op {
             TranscriptsOp::Sync {
@@ -25271,6 +25306,65 @@ async fn a_wedged_runner_cannot_hold_the_stop_open_past_the_budget() {
     // A failing runner still surfaces its error, as it did before the bound.
     let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
     assert!(drain_daemon_tasks(failed, CancellationToken::new(), DRAIN_BUDGET).await.is_err());
+}
+
+/// Twilio gives a webhook 15s. Stopping the phone listener at SIGTERM left calls queued in the
+/// systemd socket for the whole drain (~20s), so a call that arrived mid-deploy failed. The phone
+/// transport must keep answering until the other runners have drained, then stop last; a runner
+/// error or a wedged runner must still stop it.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_phone_transport_keeps_serving_until_the_other_runners_drain() {
+    let shutdown = CancellationToken::new();
+    let phone_stop = CancellationToken::new();
+    let (sd, ps) = (shutdown.clone(), phone_stop.clone());
+    let slow_runner = tokio::spawn(async move {
+        sd.cancelled().await;
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        Ok(())
+    });
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    let watcher = {
+        let ps = phone_stop.clone();
+        tokio::spawn(async move { ps.cancelled().await; tokio::time::Instant::now() })
+    };
+    let stop = tokio::time::Instant::now();
+    shutdown.cancel();
+    drain_then_stop_phone(vec![slow_runner], shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop)))
+        .await
+        .unwrap();
+    let phone_stopped = watcher.await.unwrap();
+    assert!(phone_stopped - stop >= Duration::from_secs(7),
+        "the phone must still answer while the other runners drain");
+
+    // A wedged runner: the phone stops when the drain budget expires, not never.
+    let (shutdown, phone_stop) = (CancellationToken::new(), CancellationToken::new());
+    let ps = phone_stop.clone();
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    shutdown.cancel();
+    let stop = tokio::time::Instant::now();
+    drain_then_stop_phone(vec![tokio::spawn(async { std::future::pending().await })],
+        shutdown.clone(), DRAIN_BUDGET, Some((phone, phone_stop.clone()))).await.unwrap();
+    assert!(phone_stop.is_cancelled() && stop.elapsed() >= DRAIN_BUDGET);
+
+    // A failing runner still surfaces its error, and the phone is still stopped.
+    let phone_stop = CancellationToken::new();
+    let ps = phone_stop.clone();
+    let phone = tokio::spawn(async move { ps.cancelled().await; Ok(()) });
+    let failed = vec![tokio::spawn(async { Err(anyhow::anyhow!("synthetic runner failure")) })];
+    assert!(drain_then_stop_phone(failed, CancellationToken::new(), DRAIN_BUDGET, Some((phone, phone_stop.clone())))
+        .await
+        .is_err());
+    assert!(phone_stop.is_cancelled());
+
+    // A phone transport that will not stop cannot hold the exit open past its own budget.
+    let stop = tokio::time::Instant::now();
+    let wedged_phone = tokio::spawn(async { std::future::pending().await });
+    drain_then_stop_phone(vec![], CancellationToken::new(), DRAIN_BUDGET,
+        Some((wedged_phone, CancellationToken::new()))).await.unwrap();
+    assert!(stop.elapsed() <= PHONE_STOP_BUDGET + Duration::from_secs(1));
+    assert!(DRAIN_BUDGET + PHONE_STOP_BUDGET < Duration::from_secs(90),
+        "drain plus phone stop must end before systemd's default TimeoutStopSec");
 }
 
 /// The 2026-09-30 outage: the budget bounded the daemon's whole lifetime, so `serve` returned
