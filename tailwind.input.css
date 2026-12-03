@@ -120,6 +120,19 @@
   .j-menu-panel > *:hover, .j-menu-panel > *:focus-visible { background: rgb(var(--j-elev)); }
   .j-menu-panel .j-icon { width: 18px; height: 18px; color: rgb(var(--j-muted)); }
 
+  /* #3233 owner alerts, above approvals in the rail */
+  .j-alert { border-left: 3px solid rgb(var(--j-warn)); }
+  .j-alert.is-critical { border-left-color: rgb(var(--j-danger)); }
+  .j-alert-status { font-size: 13px; font-weight: 600; color: rgb(var(--j-warn)); }
+  .j-alert.is-critical .j-alert-status { color: rgb(var(--j-danger)); }
+  .j-alert-facts { display: grid; gap: 4px; margin: 6px 0; font-size: 14px; }
+  .j-alert-facts > div { display: flex; gap: 8px; }
+  .j-alert-facts dt { flex: none; width: 64px; color: rgb(var(--j-muted)); }
+  .j-alert-facts dd { min-width: 0; overflow-wrap: anywhere; }
+  .j-alert-source { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: rgb(var(--j-accent)); }
+  .j-alert-source .j-icon { width: 14px; height: 14px; }
+  .j-alert-notice { margin: 8px 12px; font-size: 14px; color: rgb(var(--j-muted)); }
+
   /* Sidebar */
   .j-search { position: relative; display: flex; align-items: center; margin: 10px 12px 4px; flex: none; }
   .j-search .j-icon { position: absolute; left: 12px; width: 18px; height: 18px; color: rgb(var(--j-faint)); pointer-events: none; }

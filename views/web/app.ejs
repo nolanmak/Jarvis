@@ -86,6 +86,7 @@
         <button type="button" class="j-btn j-rail-toggle" data-action="toggle-rail" aria-label="Hide approvals" title="Hide approvals">×</button></header>
       <div class="j-scroll">
         <div id="approval-outcomes" class="j-outcomes"></div>
+        <%- include('alerts', locals) %>
         <%- include('approvals', { ...locals, oob: false, outcome: null }) %>
       </div>
     </aside>

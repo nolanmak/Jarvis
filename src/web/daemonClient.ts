@@ -46,6 +46,8 @@ export interface ThreadResult { thread: WebThread }
 export interface TurnResult { turn_id: string; status: TurnStatus }
 export interface ActionResult { outcome: ApprovalOutcome }
 export type LoopVerb = "ack" | "dismiss";
+export type AlertVerb = "ack" | "snooze" | "resolve";
+export interface AlertResult { alert_id: string; state: string; message: string }
 export interface LoopResult { turn_id: string; outcome: "acknowledged" | "dismissed" | "already_handled" }
 
 /** Test and tuning hooks; production callers pass nothing. */
@@ -219,6 +221,12 @@ export async function actionResolve(
 export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opts?: RequestOptions): Promise<LoopResult> {
   const res = await request("loop.resolve", args, RESPONSE_TIMEOUT_MS, opts);
   return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
+}
+
+/** #3233 — an owner alert's Mark as seen / Snooze / Mark done. */
+export async function alertControl(args: { alert_id: string; verb: AlertVerb }, opts?: RequestOptions): Promise<AlertResult> {
+  const res = await request("alert.control", args, RESPONSE_TIMEOUT_MS, opts);
+  return { alert_id: res.alert_id as string, state: res.state as string, message: res.message as string };
 }
 
 /** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
