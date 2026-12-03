@@ -329,11 +329,16 @@ impl FinanceStore {
                 |r| r.get(0),
             )?;
             if !known {
-                let mut q = self.conn.prepare("SELECT alias FROM finance_items WHERE env=?1 ORDER BY alias")?;
+                let mut q = self
+                    .conn
+                    .prepare("SELECT alias FROM finance_items WHERE env=?1 ORDER BY alias")?;
                 let aliases = q
                     .query_map([env], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                bail!("unknown account {name:?}; use an alias from `finance status` ({})", aliases.join(", "));
+                bail!(
+                    "unknown account {name:?}; use an alias from `finance status` ({})",
+                    aliases.join(", ")
+                );
             }
         }
         let mut q=self.conn.prepare("SELECT payload,item_id,amount,currency FROM finance_transactions WHERE env=?1 AND removed=0 AND (?2 IS NULL OR account_id=?2 OR item_id=?2 OR item_id IN (SELECT id FROM finance_items WHERE env=?1 AND lower(alias)=lower(?2))) AND (?3 IS NULL OR date>=?3) AND (?4 IS NULL OR date<=?4) ORDER BY date,id")?;

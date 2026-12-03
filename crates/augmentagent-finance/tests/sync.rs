@@ -323,11 +323,20 @@ async fn account_filter_accepts_the_alias_item_or_account_id_and_refuses_unknown
         let mut body = page(json!([row]), "done", false);
         body["accounts"] = json!([{"account_id":account,"name":"Card","mask":"0001"}]);
         reply(&server, "", body).await;
-        sync_item(&Client::for_test(&server.uri()), &mut s, "sandbox", item, "fixture-access")
-            .await
-            .unwrap();
+        sync_item(
+            &Client::for_test(&server.uri()),
+            &mut s,
+            "sandbox",
+            item,
+            "fixture-access",
+        )
+        .await
+        .unwrap();
     }
-    assert_eq!(s.transactions("sandbox", None, None, None).unwrap().len(), 2);
+    assert_eq!(
+        s.transactions("sandbox", None, None, None).unwrap().len(),
+        2
+    );
     let ids = |filter: &str| -> Vec<String> {
         s.transactions("sandbox", Some(filter), None, None)
             .unwrap()
@@ -336,16 +345,30 @@ async fn account_filter_accepts_the_alias_item_or_account_id_and_refuses_unknown
             .collect()
     };
     assert_eq!(ids("chase"), ["t-chase"], "the alias from finance status");
-    assert_eq!(ids("Chase"), ["t-chase"], "aliases match case-insensitively");
+    assert_eq!(
+        ids("Chase"),
+        ["t-chase"],
+        "aliases match case-insensitively"
+    );
     assert_eq!(ids("wellsfargo"), ["t-wf"]);
     assert_eq!(ids("item-wf"), ["t-wf"], "the item id");
-    assert_eq!(ids("acct-chase-checking"), ["t-chase"], "Plaid's account id still works");
+    assert_eq!(
+        ids("acct-chase-checking"),
+        ["t-chase"],
+        "Plaid's account id still works"
+    );
     assert_eq!(
         s.summary("sandbox", Some("chase"), None, None).unwrap()[0]["net_outflow"],
         "3"
     );
     // An unknown name is an error naming the choices, never a silent empty list
     // that reads as "no transactions".
-    let err = s.transactions("sandbox", Some("amex"), None, None).unwrap_err().to_string();
-    assert!(err.contains("amex") && err.contains("chase") && err.contains("wellsfargo"), "{err}");
+    let err = s
+        .transactions("sandbox", Some("amex"), None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("amex") && err.contains("chase") && err.contains("wellsfargo"),
+        "{err}"
+    );
 }
