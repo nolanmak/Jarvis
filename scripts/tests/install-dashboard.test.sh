@@ -34,6 +34,9 @@ in_section() {  # in_section <file> <section> <line>
   awk -v sec="[$2]" -v want="$3" '$0==sec{s=1;next} /^\[/{s=0} s && $0==want{f=1} END{exit !f}' "$1"
 }
 
+# Each case sets the bind host through .env; the environment would win.
+unset AUGMENTAGENT_BIND_HOST
+
 echo "install-dashboard.sh socket unit:"
 make_case ""
 run_installer && ok "installer runs against a throwaway HOME" || bad "installer runs against a throwaway HOME" "$(tail -3 "$TMP/install.out")"

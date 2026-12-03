@@ -243,6 +243,9 @@ done
 # the kernel backlog during the restart instead of failing.
 echo "install-autostart.sh phone socket unit:"
 SOCKET_NAME="augmentagent-phone.socket"
+# Each case sets these itself; the environment wins over .env, so a CI job
+# that exports AUGMENTAGENT_PHONE_ENABLED=0 must not leak into the cases.
+unset AUGMENTAGENT_PHONE_ENABLED AUGMENTAGENT_PHONE_BIND
 phone_case() {  # phone_case <.env body>
   make_case
   printf '#!/usr/bin/env bash\necho "$*" >> "%s/systemctl.calls"\nexit 0\n' "$TMP" > "$TMP/bin/systemctl"
