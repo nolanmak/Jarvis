@@ -13,6 +13,8 @@
 pub mod api;
 pub mod auth;
 pub mod channel;
+// #3112 — live history for the approval-card conversation view.
+pub mod conversation;
 pub mod digest;
 pub mod history;
 pub mod types;
