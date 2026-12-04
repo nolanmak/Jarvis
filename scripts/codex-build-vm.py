@@ -29,6 +29,9 @@ sandbox = importlib.util.module_from_spec(SANDBOX_SPEC)
 SANDBOX_SPEC.loader.exec_module(sandbox)
 
 MAX_OUTPUT = 8 * 1024 * 1024
+# #3259: the supervisor log tail kept as private evidence when it fails.
+FAILURE_LOG_TAIL = 4096
+FAILURE_EVIDENCE_KEEP = 16
 
 
 # One failure type across BVM and the launch module it boots guests through.
@@ -41,6 +44,7 @@ class CommandTimedOut(Unavailable):
 
 class ExecutionFailed(Unavailable):
     """Controller observed a failed supervisor after verified cleanup."""
+    evidence = None  # Private log-tail path; never part of the public text.
 
 
 class CleanupUnverified(Unavailable):
@@ -66,6 +70,41 @@ def command_paths(directory):
     finally:
         if not retained:
             shutil.rmtree(directory)
+
+
+def keep_failure_evidence(log, directory, status):
+    """Keep the supervisor log tail in an owner-only file; return its path.
+
+    #3259: the log held the only record of why the sandbox supervisor
+    failed, and it was discarded. The tail may contain guest output, so it
+    goes only to a private file. The worker log gets the path and status.
+    Evidence is best effort: it never replaces the execution failure.
+    """
+    kept = None
+    if directory is not None:
+        try:
+            directory = Path(directory)
+            directory.mkdir(mode=0o700, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OSError('failure evidence directory is not private')
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - FAILURE_LOG_TAIL))
+            tail = log.read(FAILURE_LOG_TAIL)
+            path = directory / f'supervisor-{time.time_ns():020d}-{os.getpid()}.log'
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(tail)
+            kept = path
+            old = sorted(entry for entry in directory.iterdir()
+                         if entry.name.startswith('supervisor-') and entry.name.endswith('.log'))
+            for entry in old[:-FAILURE_EVIDENCE_KEEP]:
+                entry.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    print(f'WARN jarvis build VM supervisor exited with status {status}; '
+          f'private log tail: {kept if kept is not None else "not kept"}', file=sys.stderr, flush=True)
+    return kept
 
 
 def cleanup_verified(path):
@@ -396,8 +435,12 @@ def validate_snapshot_links(workspace):
 
 
 def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, node_workspaces=(), download_info=None,
-        scratch_dir=None, build_cache=None, storage_lease=None, ci_context=None, cleanup_receipt=None):
+        scratch_dir=None, build_cache=None, storage_lease=None, ci_context=None, cleanup_receipt=None,
+        failure_evidence=None):
     """Execute argv in a disposable source snapshot; return after verified VM exit.
+
+    `failure_evidence` is an owner-only directory that keeps the supervisor
+    log tail when the supervisor exits non-zero (#3259).
 
     `scratch_dir` holds the VM's private control files (default temp dir when
     omitted). `build_cache` outlives this command, owned by the caller: its
@@ -612,7 +655,9 @@ poweroff -f
                 if not (cleanup_verified(cleanup) and sandbox.cleanup_proven(launch)):
                     raise CleanupUnverified('VM command cleanup could not be verified')
                 if status:
-                    raise ExecutionFailed('VM execution failed')
+                    failure = ExecutionFailed('VM execution failed')
+                    failure.evidence = keep_failure_evidence(log, failure_evidence, status)
+                    raise failure
                 try:
                     result = private_json(control / 'outcome.json', owners)
                 except (OSError, ValueError) as exc:

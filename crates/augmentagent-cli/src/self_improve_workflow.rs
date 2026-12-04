@@ -273,6 +273,9 @@ pub(super) struct WorkflowGuard {
     acceptance_source:Option<crate::autoship_contract::AcceptanceSource>,
     /// #2471: set only while an admitted own-PR witness regeneration runs.
     witness_regeneration:Arc<AtomicBool>,
+    /// #3259: the latest CI gate this run consumed was a real local pass,
+    /// not a deferral to hosted CI. Only then may a PR body claim one.
+    local_ci_gate_passed:bool,
 }
 
 #[derive(Debug)]
@@ -841,6 +844,7 @@ impl SweepGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:source_from_workflow(&id),
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
             family_wait_released: Arc::new(AtomicBool::new(false)),
             released: false,
         };
@@ -1320,6 +1324,7 @@ impl WorkflowGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::RecoveryOnly)),
             acceptance_source:source_from_workflow(&id),
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
         };
         if let Some(context)=guard.execution_context(&guard.binding)? {
             let result=guard.store.lock().map_err(|_|anyhow::anyhow!("workflow context lock poisoned"))?
@@ -1530,6 +1535,7 @@ impl WorkflowGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:None,
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
             heartbeat:tokio_util::sync::CancellationToken::new(),lease_failure:Arc::new(Mutex::new(None)),started:std::time::Instant::now(),accounted_ms:Arc::new(AtomicU64::new(0)),capacity_exhausted:Arc::new(AtomicBool::new(false)),family_budget_wait:Arc::new(AtomicBool::new(false)),family_wait_released:Arc::new(AtomicBool::new(false)),released:false };
         guard.install_model_accounting()?;
         guard.audit_event("observation_claimed",serde_json::json!({"key":key}))?;
@@ -2520,6 +2526,9 @@ impl WorkflowGuard {
             .last()
             .map(|r| r.evidence))
     }
+
+    pub(super) fn local_ci_gate_passed(&self)->bool { self.local_ci_gate_passed }
+    pub(super) fn set_local_ci_gate_passed(&mut self,passed:bool) { self.local_ci_gate_passed=passed; }
 
     pub(super) async fn verification_gate_passed(&mut self,domain:durable::VerificationDomain)->Result<()> {
         if self.audit.resource_capacity_seen() {return Ok(());}
@@ -4919,6 +4928,44 @@ mod tests {
             assert_eq!(after.checkpoint.binding,before.checkpoint.binding);assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
             drop(store);guard.finish().unwrap();
         }
+    }
+
+    /// #3259: a builder whose sandbox ran nothing defers like other
+    /// infrastructure (no attempt, retry after backoff, candidate kept), and
+    /// only a real local pass lets the PR body claim one.
+    #[tokio::test]
+    async fn unexecuted_builder_defers_as_infrastructure_and_hosted_preflight_is_not_a_local_pass() {
+        let directory=repo();let state=control_dir();let path=state.path().join("workflow.db");
+        let mut guard=WorkflowGuard::acquire_at(&path,Start {
+            repo_root:directory.path(),worktree:directory.path(),repository:"owner/repo",
+            source_issue:Some(3259),pr:None,branch:"fixture",contract:"C1",environment:"rust-a"
+        },millis()).await.unwrap().unwrap();
+        guard.checkpoint(Stage::Build,"criteria_registered","build",0,&["receipt".into()]).await.unwrap();
+        assert!(!guard.local_ci_gate_passed());
+        assert!(matches!(CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(!guard.local_ci_gate_passed(),"hosted preflight is not a local gate pass");
+        assert!(matches!(CiGateResult(Ok(())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(guard.local_ci_gate_passed());
+        assert!(matches!(CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(!guard.local_ci_gate_passed(),"the latest gate decides what the body says");
+        let before=WorkflowStore::open(&path).unwrap().snapshot(guard.id()).unwrap().unwrap();
+        let summary="TEST-PROOF\ntest: t\nred: unable to execute: isolated execution supervisor failed before Cargo output\ngreen: unable to execute: isolated execution supervisor failed before Cargo output\nEND-TEST-PROOF\n";
+        let outcome=CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).require_builder_execution(summary).for_workflow(&mut guard).await;
+        let error=outcome.expect_err("an unexecuted build must not proceed to publication");
+        assert!(error.downcast_ref::<CiInfrastructureDeferred>().is_some(),"{error:#}");
+        let store=WorkflowStore::open(&path).unwrap();
+        let after=store.snapshot(guard.id()).unwrap().unwrap();
+        assert_eq!(after.attempts,before.attempts,"no attempt is charged");
+        assert_eq!(after.checkpoint.stage,Stage::Build);
+        assert_eq!(after.checkpoint.binding,before.checkpoint.binding,"candidate kept");
+        assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
+        assert_eq!((after.checkpoint.next.reason.as_str(),after.checkpoint.next.action.as_str()),
+            ("verification_infrastructure_retry","retry_verification"));
+        assert!(after.checkpoint.next.eligible_at_ms>millis(),"retried after backoff");
+        let retry:Vec<serde_json::Value>=store.events(guard.id()).unwrap().into_iter()
+            .filter(|(_,kind,_,_)|kind=="verification_infrastructure_retry")
+            .map(|(_,_,raw,_)|serde_json::from_str(&raw).unwrap()).collect();
+        assert_eq!(retry.last().unwrap()["failure_code"],"builder execution sandbox");
     }
 
     #[tokio::test]
