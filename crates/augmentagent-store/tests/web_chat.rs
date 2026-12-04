@@ -446,3 +446,16 @@ fn a_new_notice_unarchives_the_inbox_and_keeps_its_title() {
     assert!(!inbox.archived, "a new notice must be visible");
     assert_eq!(inbox.title, "Alerts");
 }
+
+#[test]
+fn inbox_loop_messages_create_the_inbox_and_carry_controls() {
+    let (_dir, store) = store();
+    let turn = store
+        .web_post_inbox_loop_message("⏰ take meds", Some(("loop-1", 1_000)))
+        .unwrap();
+    let thread = store.web_thread(INBOX_THREAD_ID).unwrap();
+    assert!(thread.pinned);
+    let control = store.web_loop_control(&turn).unwrap();
+    assert_eq!(control.thread_id, INBOX_THREAD_ID);
+    assert_eq!(control.loop_id, "loop-1");
+}
