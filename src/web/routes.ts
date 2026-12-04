@@ -8,6 +8,7 @@ import { getActions, getDb, getScheduledActions } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
+import { isRefinePreset } from "./refinePresets";
 import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
@@ -27,6 +28,7 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "quick_refine",
   "recompose",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
@@ -171,6 +173,11 @@ export function resolveApproval(actionId: string, body: unknown): Promise<daemon
     if (!when) throw badRequest("schedule needs a send time");
     if (when.length > MAX_WHEN_CHARS) throw badRequest("send time is too long");
     return daemon.actionResolve({ action_id: actionId, verb, when });
+  }
+  if (verb === "quick_refine") {
+    const preset = optionalString(b, "preset")?.trim() ?? "";
+    if (!isRefinePreset(preset)) throw badRequest("Pick a refine preset.");
+    return daemon.actionResolve({ action_id: actionId, verb, preset });
   }
   const note = optionalString(b, "note");
   if (verb === "revise" && !note?.trim()) throw badRequest("revise needs a note");

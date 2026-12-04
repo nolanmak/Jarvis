@@ -100,7 +100,7 @@ pub use loops::{
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
-pub use presets::{Preset, MAX_REDRAFT_ITERATIONS, PRESETS};
+pub use presets::{redraft, refine as quick_refine, Preset, Refine, MAX_REDRAFT_ITERATIONS, PRESETS};
 // #1289 — what the Slack approval surface reuses unchanged from the Discord
 // card: the needs-input feedback shape and the Revise-result header.
 pub use layout::{fill_feedback, revise_result_prefix};
