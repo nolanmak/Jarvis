@@ -171,6 +171,29 @@ pub fn classify_outbound(
 /// both turn a stored `receivedAt` into the "only replies after this" cutoff,
 /// and both map a `0` (unknown) result to `i64::MAX` so an unparseable date
 /// never over-retires. Do not add a second date parser.
+/// Every address in a sent message's To and Cc, as bare lowercase emails.
+/// Quoted display names keep their commas (`"Doe, Jane" <j@x>`).
+pub fn sent_recipient_addresses(email: &augmentagent_store::Email) -> Vec<String> {
+    let mut out: Vec<String> = [&email.to, &email.cc]
+        .iter()
+        .flat_map(|field| crate::gmail::split_recipient_entries(field))
+        .map(|piece| crate::gmail::extract_bare_email(&piece).trim().to_ascii_lowercase())
+        .filter(|a| a.contains('@') && !a.starts_with('@') && !a.ends_with('@'))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn record_owner_recipients(store: &augmentagent_store::Store, email: &augmentagent_store::Email) {
+    let at_ms = parse_rfc2822_or_ms(&email.date);
+    for address in sent_recipient_addresses(email) {
+        if let Err(e) = store.record_owner_sent("gmail", &address, at_ms) {
+            warn!("outbound observer: could not record a sent recipient: {e:#}");
+        }
+    }
+}
+
 pub fn parse_rfc2822_or_ms(s: &str) -> i64 {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -327,6 +350,10 @@ impl<G: GmailApi> OutboundObserver<G> {
             }
             let mut newest_seen = last_seen;
             for email in fetched {
+                // Inbound trust stage 1 — who the owner writes to (To/Cc
+                // only; the body is never read). Approved sends count: the
+                // owner chose to write to them.
+                record_owner_recipients(&self.store, &email);
                 // Composio doesn't surface custom headers via
                 // GMAIL_FETCH_EMAILS today; pass an empty map so the
                 // classifier falls through to the message-id check.
@@ -798,6 +825,24 @@ mod tests {
     /// Second tick: cursor is set, fake returns one outbound message that
     /// is NOT in the daemon-sent set — observer must emit one event AND
     /// supersede pending drafts on its thread.
+    /// Inbound trust stage 1 — every sent message records its To/Cc
+    /// recipients for `owner_replied`, without reading the body.
+    #[tokio::test]
+    async fn poll_once_records_sent_recipients() {
+        let (store, _f) = mk_store(&["ent-1"]);
+        store.set_outbound_last_seen("ent-1", 1_000_000).unwrap();
+        let gmail = Arc::new(FakeGmail::new());
+        let mut sent = mk_email("sent-msg-9", Some("T9"), "ent-1");
+        sent.to = "\"Doe, Jane\" <Jane@Example.com>, bob@example.com".into();
+        sent.cc = "Carol <carol@example.com>".into();
+        gmail.sent_by_entity.lock().unwrap().insert("ent-1".into(), vec![sent]);
+        OutboundObserver::new(Arc::clone(&store), gmail, 50).poll_once().await.unwrap();
+        for a in ["jane@example.com", "bob@example.com", "carol@example.com"] {
+            assert!(store.owner_sent_recipient("gmail", a).unwrap().is_some(), "{a}");
+        }
+        assert!(store.owner_sent_recipient("gmail", "doe").unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn poll_once_emits_and_supersedes_on_user_reply() {
         let (store, _f) = mk_store(&["ent-1"]);

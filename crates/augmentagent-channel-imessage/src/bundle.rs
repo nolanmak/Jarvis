@@ -64,6 +64,13 @@ pub struct Conversation {
     /// How many messages the source counted but never stored, when known.
     #[serde(default)]
     pub missing_messages: Option<u64>,
+    /// Apple's `chat.is_filtered` (iMessageSync, inbound trust D5): 0 normal,
+    /// 1 filtered as an unknown sender, 2 junk. `None` when not exported.
+    #[serde(default)]
+    pub is_filtered: Option<u8>,
+    /// Participant handles that resolve to a name in the owner's Contacts.
+    #[serde(default)]
+    pub contacts: Vec<String>,
 }
 
 impl Conversation {
@@ -301,6 +308,23 @@ mod tests {
         assert!(!convs[0].is_group());
         let entries = bundle.entries(&convs[0]).unwrap();
         assert_eq!(entries.len(), 3);
+    }
+
+    /// Inbound trust D5 — the exporter's Apple filter flag and Contacts
+    /// list parse, and an index written before them still loads.
+    #[test]
+    fn trust_signals_parse_and_default_when_absent() {
+        let new: Conversation = serde_json::from_str(
+            r#"{"identifier":"+15555550100","dir":"a","title":"A","participants":["+15555550100"],
+                "service":"iMessage","is_filtered":1,"contacts":["+15555550100"]}"#, // pii-ok synthetic
+        )
+        .unwrap();
+        assert_eq!(new.is_filtered, Some(1));
+        assert_eq!(new.contacts, vec!["+15555550100".to_string()]); // pii-ok synthetic
+        let old: Conversation =
+            serde_json::from_str(r#"{"identifier":"x","dir":"x","title":"x","service":"iMessage"}"#).unwrap();
+        assert_eq!(old.is_filtered, None);
+        assert!(old.contacts.is_empty());
     }
 
     #[test]

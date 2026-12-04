@@ -18,6 +18,7 @@ pub mod alert_schedule;
 pub mod daemon_report;
 pub mod delivery;
 pub mod imessage;
+pub mod inbound_trust;
 pub mod imessage_owner;
 pub mod whatsapp_outbox;
 pub mod models;

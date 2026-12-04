@@ -456,6 +456,15 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
             if store.upsert_email_backfill(&email, ts_ms)? {
                 stats.emails_inserted += 1;
             }
+            // Inbound trust stage 1 — who the owner writes to (`owner_replied`).
+            // In a group, every participant; one-word and opt-out replies never count.
+            if entry.sender == "me"
+                && augmentagent_store::inbound_trust::qualifying_owner_message(&entry.body)
+            {
+                for handle in &conv.participants {
+                    store.record_owner_sent("imessage", handle, ts_ms)?;
+                }
+            }
             prior_inbound |= entry.sender != "me";
             new_entries.push((idx, entry.clone()));
         }
@@ -953,6 +962,33 @@ mod tests {
         assert!(store.email_first_seen_at("imessage:chat777:0").unwrap().is_some(),
             "the group itself is still stored");
         std::env::remove_var(dm_alert::POLICY_ENV);
+    }
+
+    /// Inbound trust stage 1 — owner messages record who the owner writes
+    /// to (every group participant), but a one-word or opt-out reply to a
+    /// spammer never makes them "replied to".
+    #[test]
+    fn owner_messages_record_their_recipients_except_brush_offs() {
+        let (dir, _layout, store) = fresh_env();
+        let spam = "---\n---\n\n### [2026-08-20T10:00:00-04:00] +14155550777\nwin a prize\n\n### [2026-08-20T10:01:00-04:00] me\nSTOP\n\n### [2026-08-20T10:02:00-04:00] me\nwho is this?\n\n### [2026-08-20T10:03:00-04:00] me\nok\n";
+        let group = "---\n---\n\n### [2026-08-21T09:00:00-04:00] me\nrunning ten minutes late\n";
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[
+                ("+14155550123", "John_Smith", "John Smith", DM_MD),
+                ("+14155550777", "Spam", "Spam", spam),
+                ("chat888", "Group", "Group", group),
+            ],
+        );
+        poll_once(&bundle, &store).unwrap();
+        let sent = |h: &str| store.owner_sent_recipient("imessage", h).unwrap();
+        // DM_MD's own message is one word ("hey"): not a reply that counts.
+        assert_eq!(sent("+14155550123").map(|r| r.count), Some(1), "group message counts for its members");
+        assert_eq!(sent("+14155550999").map(|r| r.count), Some(1));
+        assert_eq!(sent("+14155550777"), None, "STOP / who is this / ok never qualify");
+        // A second poll re-reads nothing new and counts nothing twice.
+        poll_once(&bundle, &store).unwrap();
+        assert_eq!(sent("+14155550999").map(|r| r.count), Some(1));
     }
 
     #[test]

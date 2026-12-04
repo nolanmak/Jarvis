@@ -323,9 +323,20 @@ impl GoogleGmail {
                 tracing::warn!(message_id = %msg.id, error = %e, "could not record List-Id");
             }
         }
+        // Inbound trust stage 1 — labels (categories, SPAM) for every fetched
+        // message, before and independent of the sender-auth early return.
+        if let Err(e) = store.record_email_labels(&msg.id, &msg.label_ids, now) {
+            tracing::warn!(message_id = %msg.id, error = %e, "could not record Gmail labels");
+        }
         let Some(auth) = msg.sender_auth() else { return };
         if let Err(e) = store.record_email_sender_auth(&msg.id, auth, now) {
             tracing::warn!(message_id = %msg.id, error = %e, "could not record sender authentication");
+            return;
+        }
+        if let Some((dmarc, arc)) = msg.auth_results() {
+            if let Err(e) = store.record_email_auth_results(&msg.id, dmarc.as_deref(), arc.as_deref()) {
+                tracing::warn!(message_id = %msg.id, error = %e, "could not record DMARC/ARC results");
+            }
         }
     }
 
@@ -1379,6 +1390,14 @@ impl GmailMessage {
         )
     }
 
+    /// Raw `dmarc=` / `arc=` results from the same Google header.
+    pub(crate) fn auth_results(&self) -> Option<(Option<String>, Option<String>)> {
+        let part = self.payload.as_ref()?;
+        crate::sender_auth::auth_results_from_headers(
+            part.headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
+        )
+    }
+
     pub(crate) fn into_email(self, account_entity_id: &str) -> Email {
         let from = self.header("From");
         let to = self.header("To");
@@ -1868,6 +1887,51 @@ mod tests {
         let a = store.email_sender_auth("m1").unwrap().expect("m1 carries Google's header");
         assert!(a.dmarc_pass && a.trusted());
         assert_eq!(store.email_sender_auth("m2").unwrap(), None, "no Google header => None");
+    }
+
+    /// Inbound trust stage 1 — every fetched message records its labels,
+    /// with or without Google's header, and the raw DMARC/ARC results ride
+    /// with the verdict.
+    #[tokio::test]
+    async fn gmail_direct_fetch_records_labels_and_raw_dmarc_results() {
+        let fail = "mx.google.com; dkim=pass header.i=@mailer.example.test; arc=pass (i=1); dmarc=fail (p=REJECT) header.from=bank.example.test";
+        let fake = FakeGoogle::start(vec![
+            token_route("at-1"),
+            ("GET", "/users/me/messages?", 200,
+             r#"{"messages":[{"id":"m1"},{"id":"m2"}],"resultSizeEstimate":2}"#.into()),
+            ("GET", "/users/me/messages/m1", 200,
+             serde_json::json!({"id":"m1","threadId":"t1","internalDate":"1792850400000",
+                 "labelIds":["INBOX","CATEGORY_PROMOTIONS","UNREAD"],"payload":{
+                 "mimeType":"text/plain","headers":[
+                     {"name":"Authentication-Results","value":fail},
+                     {"name":"From","value":"Bank <alerts@bank.example.test>"},{"name":"Subject","value":"One"}],
+                 "body":{"data": b64url("first")}}}).to_string()),
+            ("GET", "/users/me/messages/m2", 200,
+             serde_json::json!({"id":"m2","threadId":"t2","internalDate":"1792850300000",
+                 "labelIds":["INBOX","CATEGORY_UPDATES"],"payload":{
+                 "mimeType":"text/plain","headers":[
+                     {"name":"From","value":"b@example.test"},{"name":"Subject","value":"Two"}],
+                 "body":{"data": b64url("second")}}}).to_string()),
+        ])
+        .await;
+        let db = tempfile::NamedTempFile::new().unwrap();
+        let store = Arc::new(augmentagent_store::Store::open(db.path()).unwrap());
+        let g = client_with_token(&fake, Some(stored(MAILBOX))).with_sender_auth_store(Arc::clone(&store));
+        g.search(MAILBOX, "is:unread", 50).await.unwrap();
+        assert_eq!(
+            store.email_labels("m1").unwrap(),
+            Some(vec!["INBOX".to_string(), "CATEGORY_PROMOTIONS".into(), "UNREAD".into()])
+        );
+        assert_eq!(
+            store.email_labels("m2").unwrap(),
+            Some(vec!["INBOX".to_string(), "CATEGORY_UPDATES".into()]),
+            "labels land even without Google's Authentication-Results header"
+        );
+        assert_eq!(
+            store.email_auth_results("m1").unwrap(),
+            Some((Some("fail".to_string()), Some("pass".to_string())))
+        );
+        assert_eq!(store.email_auth_results("m2").unwrap(), None);
     }
 
     #[tokio::test]
