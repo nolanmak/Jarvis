@@ -42,7 +42,8 @@ export function logRows(log: ThreadLog, controls: LoopControl[] = []): LogRow[] 
     }
     if (m.role === "owner") row.owner = m;
     else {
-      row.answerHtml = renderMarkdown(m.text);
+      const turnId = encodeURIComponent(m.turn_id);
+      row.answerHtml = renderMarkdown(m.text, { attachmentHref: (n) => `/web/turns/${turnId}/attachments/${n}` });
       row.answerAt = m.created_at;
     }
   }
