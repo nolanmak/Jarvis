@@ -136,6 +136,16 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
+/** #3234 — a page of an approval's conversation; `before` is the previous page's cursor. */
+export function readConversation(actionId: string, before: unknown): Promise<daemon.ConversationPage> {
+  if (before === undefined || before === "") return daemon.conversationRead({ action_id: actionId });
+  const cursor = Number(before);
+  if (typeof before !== "string" || !/^-?\d+$/.test(before) || !Number.isSafeInteger(cursor)) {
+    throw badRequest("before must be an integer");
+  }
+  return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
 const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
 
 /** #3233 — run an owner alert control through the daemon. */
