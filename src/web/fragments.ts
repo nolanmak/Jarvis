@@ -3,6 +3,8 @@
 // routes.ts and renders HTML instead of JSON. Errors render inline with the
 // HTTP status from errors.ts.
 
+import { inboxSeenSeq, markInboxSeen } from "../db";
+import { INBOX_THREAD_ID } from "./inboxPush";
 import { Router, type Request, type Response } from "express";
 import type { WebThread } from "./daemonClient";
 import { DaemonError } from "./errors";
@@ -158,7 +160,10 @@ function formBool(value: unknown): boolean | undefined {
 
 function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
   const { threads } = listThreads(db, archived);
-  return { threads, archived, active, shortTime, now: Date.now() };
+  // #3232: an open Inbox is a read Inbox, including on each sidebar refresh.
+  if (active === INBOX_THREAD_ID) markInboxSeen(db.inboxMaxSeq());
+  const inboxUnread = db.inboxUnread(inboxSeenSeq());
+  return { threads, archived, active, shortTime, now: Date.now(), inboxId: INBOX_THREAD_ID, inboxUnread };
 }
 
 function logLocals(db: ReadDb, threadId: string) {

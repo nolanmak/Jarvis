@@ -269,14 +269,53 @@ impl DiscordApprovalBroker {
     }
 }
 
+impl DiscordApprovalBroker {
+    /// #3232 — mirror a notice into the app's Inbox thread, so everything Discord
+    /// shows the owner is also in the app. Best-effort and independent of the
+    /// Discord post: a failure on either side never blocks the other.
+    fn mirror_to_inbox(&self, text: &str) {
+        if let Some(store) = &self.store {
+            if let Err(error) = store.web_post_inbox(text) {
+                warn!("inbox mirror failed: {error}");
+            }
+        }
+    }
+}
+
+/// The Inbox text of a flag notice, or of a digest (which arrives as a
+/// `digest_item` flag notice through `ApprovalBroker::post_digest`).
+fn flag_inbox_text(email: &Email, reason: &str) -> String {
+    if email.kind == "digest_item" {
+        return format!("📰 **{}**\n\n{}", email.from, reason);
+    }
+    format!("🚩 **Important**: from `{}`\n**{}**\n*Reason: {}*", email.from, email.subject, reason)
+}
+
+fn owner_alert_inbox_text(notice: &augmentagent_store::alert_schedule::AlertNotice) -> String {
+    let alert = &notice.alert;
+    let mut text = format!(
+        "⏰ **{}** ({} urgency)\nFrom {}: {}",
+        alert.action,
+        alert.urgency.as_str(),
+        alert.sender,
+        alert.reason
+    );
+    if !alert.source_url.is_empty() {
+        text.push_str(&format!("\n{}", alert.source_url));
+    }
+    text
+}
+
 #[async_trait]
 impl ApprovalBroker for DiscordApprovalBroker {
     async fn post_imessage_owner_health(&self,id:i64,status:&str)->Result<(),ApprovalError> {
+        self.mirror_to_inbox(&format!("📱 **iMessage delivery needs attention**\n\n{}", crate::imessage_owner::health_description(id,status)));
         self.channel_id.send_message(&*self.http,crate::imessage_owner::health_message(id,status)).await?;
         Ok(())
     }
     async fn post_owner_alert(&self, notice:&augmentagent_store::alert_schedule::AlertNotice)
         -> Result<String,ApprovalError> {
+        self.mirror_to_inbox(&owner_alert_inbox_text(notice));
         let owner=self.owner_id.ok_or_else(||ApprovalError::Discord("DISCORD_ALLOWED_USER_ID is required for owner alerts".into()))?;
         let channel=self.channel_id.to_channel(&*self.http).await.map_err(|e|ApprovalError::Discord(e.to_string()))?;
         let guild=match channel {serenity::all::Channel::Guild(c)=>c.guild_id.to_string(),_=>"@me".into()};
@@ -339,6 +378,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
         &self,
         notice: &crate::autonomy::AutonomyNotice,
     ) -> Result<String, ApprovalError> {
+        self.mirror_to_inbox(&notice.text());
         let message = crate::autonomy::autonomy_notice_message(notice);
         let sent = self
             .channel_id
@@ -352,6 +392,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
         &self,
         notice: &crate::autonomy::TrustNotice,
     ) -> Result<(), ApprovalError> {
+        self.mirror_to_inbox(&notice.text());
         let message = crate::autonomy::trust_notice_message(notice);
         self.channel_id
             .send_message(&*self.http, message)
@@ -365,6 +406,7 @@ impl ApprovalBroker for DiscordApprovalBroker {
         email: &Email,
         reason: &str,
     ) -> Result<(), ApprovalError> {
+        self.mirror_to_inbox(&flag_inbox_text(email, reason));
         let message = flag_notice_message(email, reason);
         self.channel_id
             .send_message(&*self.http, message)
@@ -478,5 +520,108 @@ impl crate::sync::ApprovalCardSurface for DiscordApprovalBroker {
             Ok(false) => {}
             Err(e) => warn!(action_id, "discord redraw failed: {e:#}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod inbox_mirror_tests {
+    //! #3232 — every Discord-only notice is mirrored into the app's Inbox
+    //! thread, before and regardless of the Discord post.
+    use super::*;
+    use augmentagent_store::alert_schedule::AlertNotice;
+    use augmentagent_store::owner_alerts::{AlertState, OwnerAlert, Urgency};
+    use augmentagent_store::web_chat::INBOX_THREAD_ID;
+
+    /// A broker whose Discord HTTP goes to a closed local port, so every
+    /// Discord call fails fast: the inbox must not depend on it.
+    fn offline_broker(store: Arc<Store>) -> DiscordApprovalBroker {
+        let http = serenity::http::HttpBuilder::new("Bot fixture-token")
+            .proxy("http://127.0.0.1:9")
+            .ratelimiter_disabled(true)
+            .build();
+        DiscordApprovalBroker {
+            http: Arc::new(http),
+            bot_user_id: None,
+            channel_id: ChannelId::new(1),
+            owner_id: Some(UserId::new(2)),
+            store: Some(store),
+        }
+    }
+
+    /// The Inbox thread's messages, read the way the dashboard reads them.
+    fn inbox_texts(db: &std::path::Path) -> Vec<String> {
+        let conn = augmentagent_store::rusqlite::Connection::open(db).unwrap();
+        let mut q = conn
+            .prepare("SELECT text FROM web_chat_messages WHERE thread_id = ?1 ORDER BY seq")
+            .unwrap();
+        q.query_map([INBOX_THREAD_ID], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    fn email() -> Email {
+        Email {
+            attachments: Vec::new(),
+            to: String::new(),
+            cc: String::new(),
+            message_id: "m1".into(),
+            thread_id: None,
+            from: "Dana <dana@example.com>".into(),
+            subject: "Lease renewal".into(),
+            body: String::new(),
+            date: String::new(),
+            account_entity_id: None,
+            platform: "gmail".into(),
+            kind: "dm".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_notice_kind_reaches_the_inbox_even_when_discord_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Arc::new(Store::open(&db).unwrap());
+        let broker = offline_broker(store.clone());
+
+        assert!(broker.post_flag_notice(&email(), "asks to sign by Friday").await.is_err());
+        assert!(broker.post_digest("#general in Code & Coffee", "Three threads about the launch.").await.is_err());
+        assert!(broker
+            .post_trust_notice(&crate::autonomy::TrustNotice { newly_pending: vec![("dana".into(), "h".into())], alerts: vec![] })
+            .await
+            .is_err());
+        assert!(broker.post_imessage_owner_health(7, "unhealthy").await.is_err());
+        let alert = OwnerAlert {
+            id: "a1".into(),
+            source_url: "https://mail.google.com/mail/?authuser=o%40e.com#all/t1".into(),
+            sender: "Bank".into(),
+            action: "Call the bank about the hold".into(),
+            reason: "card frozen".into(),
+            urgency: Urgency::High,
+            due_at_ms: None,
+            timezone: "America/New_York".into(),
+            meeting_id: None,
+            expires_at_ms: 0,
+            text_after_ms: 0,
+            state: AlertState::Open,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            snoozed_until_ms: None,
+        };
+        let notice = AlertNotice { id: 1, alert, details: None, triggers: 1, attempt: 1 };
+        assert!(broker.post_owner_alert(&notice).await.is_err());
+
+        let texts = inbox_texts(&db);
+        assert_eq!(texts.len(), 5, "{texts:#?}");
+        assert!(texts[0].contains("Lease renewal") && texts[0].contains("dana@example.com") && texts[0].contains("asks to sign by Friday"), "{}", texts[0]);
+        assert!(texts[1].contains("#general in Code & Coffee") && texts[1].contains("Three threads"), "{}", texts[1]);
+        assert!(texts[2].contains("Trusted contacts changed") && texts[2].contains("dana"), "{}", texts[2]);
+        assert!(texts[3].contains("iMessage"), "{}", texts[3]);
+        assert!(texts[4].contains("Call the bank about the hold") && texts[4].contains("Bank")
+            && texts[4].contains("https://mail.google.com/mail/?authuser=o%40e.com#all/t1"), "{}", texts[4]);
+    }
+
+    #[tokio::test]
+    async fn a_broker_without_a_store_still_posts_to_discord_only() {
+        let mut broker = offline_broker(Arc::new(Store::open(tempfile::tempdir().unwrap().path().join("x.db")).unwrap()));
+        broker.store = None;
+        assert!(broker.post_flag_notice(&email(), "r").await.is_err(), "Discord is still attempted");
     }
 }
