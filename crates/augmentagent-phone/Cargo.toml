@@ -26,7 +26,7 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2.workspace = true
 base64 = "0.22"
-rand = "0.8"
+rand = "0.10"
 axum = { version = "0.8", features = ["ws"] }
 futures.workspace = true
 tokio-util.workspace = true
