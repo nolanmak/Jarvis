@@ -1,0 +1,21 @@
+<div id="alerts" class="j-alerts" hx-get="/web/alerts" hx-trigger="every 20s, jarvis:refresh" hx-swap="outerHTML">
+<% if (alertNotice) { %><p class="j-alert-notice" role="status"><%= alertNotice %></p><% } %>
+<% if (alerts.length) { %><h2 class="j-section">Alerts</h2><% } %>
+<% alerts.forEach((a) => { const href = alertSourceHref(a.source_url); %>
+  <form class="j-card j-alert<%= a.urgency === 'critical' ? ' is-critical' : '' %>" data-alert-id="<%= a.id %>" hx-post="/web/alerts/<%= encodeURIComponent(a.id) %>" hx-target="#alerts" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <p class="j-alert-status"><%= alertHeading(a, alertNow) %></p>
+    <p class="j-card-subject"><%= a.action %></p>
+    <dl class="j-alert-facts">
+      <div><dt>From</dt><dd><%= a.sender %></dd></div>
+      <div><dt>Due</dt><dd><%= alertDue(a) %></dd></div>
+      <div><dt>Why now</dt><dd><%= a.reason %></dd></div>
+    </dl>
+    <% if (href) { %><a class="j-alert-source" href="<%= href %>" target="_blank" rel="noopener noreferrer">Open source <%- include('icon', { name: 'external' }) %></a><% } %>
+    <div class="j-card-actions">
+      <button type="submit" name="verb" value="ack" class="j-btn-text"<% if (a.state === 'acknowledged') { %> disabled<% } %> data-busy-label="Saving…">Mark as seen</button>
+      <button type="submit" name="verb" value="snooze" class="j-btn-text" data-busy-label="Snoozing…">Snooze 10 min</button>
+      <button type="submit" name="verb" value="resolve" class="j-btn-text j-btn-solid" data-busy-label="Saving…">Mark done</button>
+    </div>
+  </form>
+<% }) %>
+</div>
