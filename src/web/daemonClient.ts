@@ -32,6 +32,8 @@ export type ApprovalVerb =
   | "send_now"
   | "cancel_schedule"
   | "back_to_queue"
+  // #3234 — a quick-refine preset (`preset`), the Discord select's.
+  | "quick_refine"
   // #3234 — restore a superseded draft (the Discord recovery button).
   | "recompose";
 
@@ -214,7 +216,7 @@ export async function turnCancel(args: { turn_id: string }, opts?: RequestOption
 }
 
 export async function actionResolve(
-  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string },
+  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string; preset?: string },
   opts?: RequestOptions,
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
