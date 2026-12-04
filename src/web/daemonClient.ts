@@ -32,6 +32,8 @@ export type ApprovalVerb =
   | "send_now"
   | "cancel_schedule"
   | "back_to_queue"
+  // #3234 — a quick-refine preset (`preset`), the Discord select's.
+  | "quick_refine"
   // #3234 — restore a superseded draft (the Discord recovery button).
   | "recompose";
 
@@ -214,7 +216,7 @@ export async function turnCancel(args: { turn_id: string }, opts?: RequestOption
 }
 
 export async function actionResolve(
-  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string },
+  args: { action_id: string; verb: ApprovalVerb; note?: string; when?: string; preset?: string },
   opts?: RequestOptions,
 ): Promise<ActionResult> {
   const res = await request("action.resolve", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
@@ -225,6 +227,39 @@ export async function actionResolve(
 export async function loopResolve(args: { turn_id: string; verb: LoopVerb }, opts?: RequestOptions): Promise<LoopResult> {
   const res = await request("loop.resolve", args, RESPONSE_TIMEOUT_MS, opts);
   return { turn_id: res.turn_id as string, outcome: res.outcome as LoopResult["outcome"] };
+}
+
+/** #3234 — one page of the conversation an approval answers (conversation.read, #3106). */
+export interface ConversationMessage {
+  message_id: string;
+  sender: string;
+  body: string;
+  timestamp_ms: number;
+  from_me: boolean;
+  is_trigger: boolean;
+}
+export interface ConversationPage {
+  action_id: string;
+  status: string;
+  platform: string | null;
+  counterpart: string;
+  subject: string;
+  compose: boolean;
+  messages: ConversationMessage[];
+  has_more: boolean;
+  next_before: number | null;
+  partial: boolean;
+  reason: string | null;
+  source: string;
+  open_link: string | null;
+}
+
+export async function conversationRead(
+  args: { action_id: string; before?: number },
+  opts?: RequestOptions,
+): Promise<ConversationPage> {
+  const res = await request("conversation.read", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
+  return res.conversation as ConversationPage;
 }
 
 /** #3233 — an owner alert's Mark as seen / Snooze / Mark done. */

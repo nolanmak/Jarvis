@@ -24,6 +24,10 @@
     <div class="j-revise" hidden>
       <textarea name="note" class="j-input j-note" rows="2" placeholder="What should Jarvis change?" aria-label="What to change"></textarea>
       <button type="submit" name="verb" value="revise" class="j-btn-text j-btn-solid" data-busy-label="Revising…">Send revision</button>
+      <p class="j-schedule-label">Or refine in one tap</p>
+      <div class="j-schedule-presets">
+      <% refinePresets.forEach((p) => { %><button type="button" class="j-chip" name="preset" value="<%= p.id %>" hx-post="/web/approvals/<%= id %>" hx-vals='{"verb":"quick_refine"}' hx-disabled-elt="this"><%= p.label %></button><% }) %>
+      </div>
     </div>
     <div class="j-schedule" hidden>
       <p class="j-schedule-label">Send at (<%= zoneLabel %>)</p>
@@ -35,6 +39,10 @@
         <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
       </div>
     </div>
+    <details class="j-conv" id="conv-<%= a.id %>" hx-preserve>
+      <summary>Show conversation</summary>
+      <div class="j-conv-log" hx-get="/web/approvals/<%= id %>/conversation" hx-trigger="toggle from:closest details once" hx-swap="innerHTML"><p class="j-conv-note">Loading…</p></div>
+    </details>
   </form>
 <% }) %>
 <% if (scheduled.length) { %>

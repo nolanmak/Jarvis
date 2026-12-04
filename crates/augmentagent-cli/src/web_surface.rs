@@ -63,6 +63,8 @@ enum Op {
         /// `fill_ask` only (#2818): one answer per open ask, in order.
         answers: Option<Vec<String>>,
         when: Option<String>,
+        /// `quick_refine` only (#3234): a quick-refine preset id.
+        preset: Option<String>,
     },
     /// #3106 — read-only: the full conversation behind a pending card.
     #[serde(rename = "conversation.read")]
@@ -198,11 +200,16 @@ impl WebOps for WebSurface {
             note,
             answers,
             when,
+            preset,
         } = op
         {
             let Some(actions) = &self.actions else {
                 return Err(OpError::new("internal", "approvals are not available"));
             };
+            if verb == "quick_refine" {
+                return refine_action(&self.store, actions.as_ref(), &action_id, preset.as_deref())
+                    .await;
+            }
             if verb == "fill_ask" {
                 let answers = answers.unwrap_or_default();
                 return crate::web_fill_ask::fill_ask(
@@ -353,6 +360,31 @@ pub async fn resolve_action(
         }
     };
     web_outcome_json(&outcome).map(|outcome| json!({ "outcome": outcome }))
+}
+
+/// `action.resolve` verb `quick_refine` (#3234): the Discord select's quick
+/// refine, through the shared [`augmentagent_approval_discord::quick_refine`].
+pub async fn refine_action(
+    store: &Store,
+    actions: &dyn ApprovalActionHandler,
+    action_id: &str,
+    preset: Option<&str>,
+) -> Result<Value, OpError> {
+    use augmentagent_approval_discord::{quick_refine as refine, Refine};
+    if action_id.is_empty() {
+        return Err(OpError::new("bad_request", "action_id is required"));
+    }
+    let Some(preset) = preset.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Err(OpError::new("bad_request", "quick_refine needs a preset"));
+    };
+    match refine(store, actions, action_id, preset).await {
+        Refine::UnknownPreset => Err(OpError::new("bad_request", "Unknown refine preset.")),
+        Refine::LimitReached => Err(OpError::new(
+            "bad_request",
+            "Refine limit reached for this draft. Approve, Skip, or use Revise for a free-form edit.",
+        )),
+        Refine::Ran(outcome) => web_outcome_json(&outcome).map(|outcome| json!({ "outcome": outcome })),
+    }
 }
 
 /// #2816 — a web `when` as epoch-ms, read in `now`'s zone (the owner's): a
