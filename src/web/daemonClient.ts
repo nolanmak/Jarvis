@@ -31,7 +31,9 @@ export type ApprovalVerb =
   | "schedule"
   | "send_now"
   | "cancel_schedule"
-  | "back_to_queue";
+  | "back_to_queue"
+  // #3234 — Decline on a calendar auto-accept answer.
+  | "cal_decline";
 
 export interface ApprovalOutcome {
   kind: string;

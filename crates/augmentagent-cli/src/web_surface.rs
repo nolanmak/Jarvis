@@ -303,11 +303,13 @@ pub async fn resolve_action(
         "send_now" => actions.send_now(action_id).await,
         "cancel_schedule" => actions.cancel_schedule(action_id).await,
         "back_to_queue" => actions.back_to_queue(action_id).await,
+        // #3234 — Decline on a calendar auto-accept notice.
+        "cal_decline" => actions.calendar_decline(action_id).await,
         _ => {
             return Err(OpError::new(
                 "bad_request",
-                "verb must be approve, skip, revise, schedule, send_now, cancel_schedule or \
-                 back_to_queue",
+                "verb must be approve, skip, revise, schedule, send_now, cancel_schedule, \
+                 back_to_queue or cal_decline",
             ))
         }
     };

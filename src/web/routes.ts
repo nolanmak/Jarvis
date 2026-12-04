@@ -4,7 +4,7 @@
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
 import { Router, type Request, type Response } from "express";
-import { getActions, getDb, getScheduledActions } from "../db";
+import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRecord } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
@@ -27,6 +27,7 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "cal_decline",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
 export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -135,10 +136,18 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
-export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
+// #3234 — how far back the rail lists calendar auto-answers to Decline.
+const AUTO_RSVP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function listApprovals(): {
+  actions: ActionRecord[];
+  scheduled: ScheduledActionRecord[];
+  autoRsvps: AutoRsvpRecord[];
+} {
   return {
     actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
     scheduled: getScheduledActions(MAX_APPROVALS),
+    autoRsvps: listAutoRsvps(Date.now() - AUTO_RSVP_WINDOW_MS),
   };
 }
 

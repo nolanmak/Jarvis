@@ -513,6 +513,30 @@ export function getScheduledActions(limit: number): ScheduledActionRecord[] {
   return rows.map((row) => withBody(row) as ScheduledActionRecord);
 }
 
+/** #3234 — an invite calendar auto-accept answered, still undeclined. */
+export interface AutoRsvpRecord {
+  id: string;
+  subject: string;
+  draftBody: string | null;
+  createdAt: number;
+}
+
+// calendar_rsvp.rs DECLINED_MARKER: Decline appends it to the receipt's draft.
+const RSVP_DECLINED_MARKER = "\ndeclined via Discord at ";
+
+/** Auto-accept receipts (`gcal`/`rsvp_auto`, status sent) since `sinceMs`, newest first. */
+export function listAutoRsvps(sinceMs: number, limit = 20): AutoRsvpRecord[] {
+  return getDb()
+    .prepare(
+      `SELECT a.id, a.subject, a.draftBody, a.createdAt
+       FROM actions a JOIN emails e ON a.messageId = e.messageId
+       WHERE e.platform = 'gcal' AND e.kind = 'rsvp_auto' AND a.status = 'sent' AND a.createdAt >= ?
+         AND instr(COALESCE(a.draftBody, ''), ?) = 0
+       ORDER BY a.createdAt DESC LIMIT ?`,
+    )
+    .all(sinceMs, RSVP_DECLINED_MARKER, limit) as AutoRsvpRecord[];
+}
+
 export function getActionById(id: string): ActionRecord | undefined {
   const row = getDb()
     .prepare(

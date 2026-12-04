@@ -116,12 +116,13 @@ export function cardSubject(a: { platform?: string; subject?: string | null }): 
 }
 
 function approvalsLocals(freshId?: string) {
-  const { actions, scheduled } = listApprovals();
+  const { actions, scheduled, autoRsvps } = listApprovals();
   const now = Date.now();
   const zone = ownerZone();
   return {
     actions,
     scheduled,
+    autoRsvps,
     shortTime,
     now,
     renderPlainText,

@@ -417,3 +417,38 @@ fn web_send_at_reads_presets_and_free_text_in_the_owner_zone() {
     assert!(web_send_at("in 90d", now).unwrap_err().contains("too far"));
     assert!(web_send_at("whenever", now).is_err());
 }
+
+struct Decliner(Mutex<Vec<String>>);
+
+#[async_trait]
+impl ApprovalActionHandler for Decliner {
+    async fn approve(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn revise(&self, _: &str, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn skip(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn is_resolved(&self, _: &str) -> bool {
+        false
+    }
+    async fn calendar_decline(&self, action_id: &str) -> ApprovalActionOutcome {
+        self.0.lock().unwrap().push(action_id.into());
+        ApprovalActionOutcome::CalendarResponded {
+            account: "owner@example.test".into(),
+            response: "declined".into(),
+            summary: "Weekly sync".into(),
+        }
+    }
+}
+
+/// #3234 — Decline invite from the app runs the Discord notice's handler.
+#[tokio::test]
+async fn web_cal_decline_runs_the_discord_notice_handler() {
+    let handler = Decliner(Mutex::default());
+    let out = resolve_action(&handler, "r-1", "cal_decline", None, None).await.unwrap();
+    assert_eq!(out["outcome"]["kind"], "calendar_responded");
+    assert_eq!(*handler.0.lock().unwrap(), vec!["r-1".to_string()]);
+}
