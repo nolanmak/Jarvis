@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::auth::{asbd_id, ig_app_id, InstagramAuth};
 use crate::failure::{classify_body, FailureKind};
-use crate::types::{micros_to_ms, secs_to_ms, Dm, FeedPost};
+use crate::types::{micros_to_ms, secs_to_ms, Dm, FeedPost, ThreadMessage};
 use augmentagent_store::ConversationKind;
 
 const BASE: &str = "https://www.instagram.com/api/v1";
@@ -95,6 +95,21 @@ pub trait InstagramApi: Send + Sync {
         &self,
         cursor: Option<&str>,
     ) -> Result<(Vec<Dm>, Option<String>), InstagramError>;
+
+    /// One page of a single DM thread, newest first, the owner's own items
+    /// included (`from_me`) — the conversation view's read (#3111). `cursor`
+    /// is the previous page's returned cursor; a `None` cursor back means no
+    /// older page. Read-only clients that never show a thread keep the
+    /// default.
+    async fn fetch_thread(
+        &self,
+        _thread_id: &str,
+        _cursor: Option<&str>,
+    ) -> Result<(Vec<ThreadMessage>, Option<String>), InstagramError> {
+        Err(InstagramError::Config(
+            "this client cannot read a thread's history".into(),
+        ))
+    }
 
     /// Send a text reply on an existing thread. Returns the new item id.
     async fn send_dm(&self, thread_id: &str, text: &str)
@@ -348,6 +363,54 @@ impl InstagramApi for WebClient {
         Ok((out, payload.inbox.oldest_cursor))
     }
 
+    async fn fetch_thread(
+        &self,
+        thread_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<ThreadMessage>, Option<String>), InstagramError> {
+        // The id goes into the path: digits only, as Instagram issues them.
+        if thread_id.is_empty() || !thread_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(InstagramError::Config(format!(
+                "not an Instagram thread id: {thread_id:?}"
+            )));
+        }
+        let url = format!("{}/direct_v2/threads/{thread_id}/", self.base);
+        let mut query = vec![("limit", "20")];
+        if let Some(c) = cursor {
+            query.push(("cursor", c));
+        }
+        let resp = self
+            .http
+            .get(&url)
+            .query(&query)
+            .headers(self.base_headers()?)
+            .send()
+            .await?;
+        let resp = self.classify_response("thread", resp).await?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| InstagramError::Decode(format!("thread read: {e}")))?;
+        let payload: ThreadResponse = Self::decode_payload("thread", &body)?;
+        let page = payload.thread;
+        // Exact scope: a body naming another thread is never shown as this one.
+        if !page.thread_id.is_empty() && page.thread_id != thread_id {
+            return Err(InstagramError::Decode(
+                "thread: response names a different thread".into(),
+            ));
+        }
+        let my_pk = match json_id(&page.viewer_id) {
+            id if !id.is_empty() => id,
+            _ => self.auth.ds_user_id.clone(),
+        };
+        let messages = build_thread_messages(&page.users, &page.items, &my_pk, &self.auth.username);
+        let next = match page.has_older {
+            Some(false) => None,
+            _ => page.oldest_cursor.filter(|c| !c.is_empty()),
+        };
+        Ok((messages, next))
+    }
+
     async fn send_dm(
         &self,
         thread_id: &str,
@@ -563,6 +626,15 @@ struct Item {
     item_type: String,
     #[serde(default)]
     text: Option<String>,
+    /// A `link` item keeps its typed text here, not in `text`.
+    #[serde(default)]
+    link: Option<LinkItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkItem {
+    #[serde(default)]
+    text: Option<String>,
 }
 
 impl Item {
@@ -579,6 +651,106 @@ impl Item {
 /// it (#1721) — in a group thread that is not the thread's peer. Oldest
 /// first, since the wire order is newest-first, so a group thread cards up
 /// chronologically. Callers drop our own items via [`Dm::is_outbound`].
+/// `GET direct_v2/threads/{id}/` (#3111): one page of one thread.
+#[derive(Debug, Deserialize)]
+struct ThreadResponse {
+    thread: ThreadPage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ThreadPage {
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    users: Vec<IgUser>,
+    #[serde(default)]
+    items: Vec<Item>,
+    /// The signed-in account's pk, as the thread payload states it.
+    #[serde(default)]
+    viewer_id: serde_json::Value,
+    #[serde(default)]
+    oldest_cursor: Option<String>,
+    #[serde(default)]
+    has_older: Option<bool>,
+}
+
+fn json_id(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// What the conversation view shows for an item: its text, or a short
+/// placeholder for media and reactions. `None` for an item that says
+/// nothing (an empty text item, a system action-log line).
+fn item_body(item: &Item) -> Option<String> {
+    let typed = item
+        .text
+        .as_deref()
+        .or_else(|| item.link.as_ref().and_then(|l| l.text.as_deref()))
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    if let Some(text) = typed {
+        return Some(text.to_string());
+    }
+    let placeholder = match item.item_type.as_str() {
+        "" | "text" | "action_log" | "placeholder" => return None,
+        "like" => "[like]",
+        "clip" => "[shared a reel]",
+        "media_share" | "felix_share" | "xma_media_share" => "[shared a post]",
+        "story_share" => "[shared a story]",
+        "reel_share" => "[replied to a story]",
+        "media" | "raven_media" | "visual_media" => "[photo]",
+        "voice_media" => "[voice message]",
+        "animated_media" => "[GIF]",
+        "link" => "[link]",
+        "profile" => "[shared a profile]",
+        "location" => "[shared a location]",
+        "video_call_event" => "[call]",
+        _ => "[attachment]",
+    };
+    Some(placeholder.to_string())
+}
+
+/// Every item of a thread page under its own sender, the owner's own items
+/// kept and flagged `from_me` (the poller's [`Dm::is_outbound`] rule).
+fn build_thread_messages(
+    users: &[IgUser],
+    items: &[Item],
+    my_pk: &str,
+    my_name: &str,
+) -> Vec<ThreadMessage> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let sender_pk = item.user_id_str();
+            if sender_pk.is_empty() || item.item_id.is_empty() {
+                return None;
+            }
+            let body = item_body(item)?;
+            let from_me = sender_pk == my_pk;
+            let sender_name = if from_me && !my_name.is_empty() {
+                my_name.to_string()
+            } else {
+                users
+                    .iter()
+                    .find(|u| u.pk_str() == sender_pk)
+                    .map_or_else(|| sender_pk.clone(), IgUser::display)
+            };
+            Some(ThreadMessage {
+                item_id: item.item_id.clone(),
+                sender_pk,
+                sender_name,
+                body,
+                timestamp_ms: micros_to_ms(item.timestamp),
+                from_me,
+            })
+        })
+        .collect()
+}
+
 fn build_dms(t: &Thread, my_pk: &str) -> Vec<Dm> {
     let conversation_kind = t.conversation_kind();
     // Peer = the first thread user who isn't us: the send target and the
@@ -1201,6 +1373,122 @@ mod http_tests {
             e,
             InstagramError::RateLimited(FailureKind::ActionBlocked)
         ));
+    }
+
+    // ---- thread (conversation view read, #3111) ----
+
+    #[tokio::test]
+    async fn thread_keeps_own_items_and_names_media() {
+        let srv = server().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/direct_v2/threads/340282/$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"thread":{"thread_id":"340282","viewer_id":456,
+                    "users":[{"pk":123,"full_name":"Tony"}],
+                    "items":[
+                      {"item_id":"i5","user_id":123,"timestamp":1715900005000000,"item_type":"like"},
+                      {"item_id":"i4","user_id":456,"timestamp":1715900004000000,"item_type":"text","text":"see you then"},
+                      {"item_id":"i3","user_id":123,"timestamp":1715900003000000,"item_type":"clip"},
+                      {"item_id":"i2","user_id":123,"timestamp":1715900002000000,"item_type":"action_log"},
+                      {"item_id":"i1","user_id":123,"timestamp":1715900001000000,"item_type":"link","link":{"text":"look at this"}}],
+                    "oldest_cursor":"older-1","has_older":true},"status":"ok"}"#,
+            ))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let (items, cursor) = client(&srv).fetch_thread("340282", None).await.unwrap();
+        let got: Vec<_> = items
+            .iter()
+            .map(|m| (m.item_id.as_str(), m.body.as_str(), m.from_me, m.sender_name.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("i5", "[like]", false, "Tony"),
+                ("i4", "see you then", true, "me"),
+                ("i3", "[shared a reel]", false, "Tony"),
+                ("i1", "look at this", false, "Tony"),
+            ]
+        );
+        assert_eq!(items[1].timestamp_ms, 1_715_900_004_000);
+        assert_eq!(cursor.as_deref(), Some("older-1"));
+    }
+
+    #[tokio::test]
+    async fn thread_passes_cursor_and_ends_when_no_older_page() {
+        let srv = server().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/direct_v2/threads/340282/$"))
+            .and(wiremock::matchers::query_param("cursor", "older 1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"thread":{"thread_id":"340282","items":[],
+                    "oldest_cursor":"older-2","has_older":false}}"#,
+            ))
+            .expect(1)
+            .mount(&srv)
+            .await;
+        let (items, cursor) =
+            client(&srv).fetch_thread("340282", Some("older 1")).await.unwrap();
+        assert!(items.is_empty());
+        assert_eq!(cursor, None, "has_older:false ends paging");
+    }
+
+    #[tokio::test]
+    async fn thread_without_viewer_id_uses_session_pk_for_from_me() {
+        let srv = server().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/direct_v2/threads/340282/$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"thread":{"thread_id":"340282","items":[
+                    {"item_id":"i1","user_id":"456","timestamp":1,"item_type":"text","text":"mine"}]}}"#,
+            ))
+            .mount(&srv)
+            .await;
+        let (items, _) = client(&srv).fetch_thread("340282", None).await.unwrap();
+        assert!(items[0].from_me);
+    }
+
+    #[tokio::test]
+    async fn thread_naming_another_thread_is_rejected() {
+        let srv = server().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/direct_v2/threads/340282/$"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"thread":{"thread_id":"999","items":[]}}"#,
+            ))
+            .mount(&srv)
+            .await;
+        let e = client(&srv).fetch_thread("340282", None).await.unwrap_err();
+        assert_eq!(e.kind_tag(), "schema_drift");
+    }
+
+    #[tokio::test]
+    async fn thread_id_outside_digits_never_reaches_the_network() {
+        let srv = server().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)).expect(0).mount(&srv).await;
+        let e = client(&srv).fetch_thread("../inbox", None).await.unwrap_err();
+        assert!(matches!(e, InstagramError::Config(_)));
+    }
+
+    #[tokio::test]
+    async fn thread_errors_classify_like_the_poller() {
+        for (status, body, want) in [
+            (429, "<html>", "rate_limited"),
+            (400, r#"{"message":"feedback_required","spam":true}"#, "rate_limited"),
+            (400, r#"{"message":"checkpoint_required"}"#, "challenged"),
+            (403, r#"{"message":"login_required"}"#, "auth_expired"),
+            (401, "", "auth_expired"),
+        ] {
+            let srv = server().await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"/direct_v2/threads/340282/$"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            let e = client(&srv).fetch_thread("340282", None).await.unwrap_err();
+            assert_eq!(e.kind_tag(), want, "{status} {body}");
+        }
     }
 
     #[tokio::test]

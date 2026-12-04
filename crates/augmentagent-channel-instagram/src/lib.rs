@@ -31,6 +31,7 @@ pub mod api;
 pub mod auth;
 pub mod channel;
 pub mod composer;
+pub mod conversation;
 pub mod failure;
 pub mod feed;
 pub mod selectors;
@@ -59,6 +60,7 @@ pub use composer::{
     ApprovalGrant, DeferredPostKind, PostMedia, ARMING_CONFIG_KEY,
     HARD_DAILY_POST_QUOTA, REAL_ACCOUNT_ENV,
 };
+pub use conversation::InstagramConversationSource;
 pub use failure::{classify_body, classify_dom, FailureKind};
 pub use feed::{
     close_instagram_contacts, post_to_work_item, CloseContact,
@@ -69,8 +71,8 @@ pub use selectors::{
     RegistryDefect, Selector, SelectorTier, Target, ALL_TARGETS,
 };
 pub use types::{
-    extract_instagram_pk, is_instagram_email, Dm, FeedPost, ACCOUNT_PREFIX,
-    PLATFORM,
+    extract_instagram_pk, is_instagram_email, Dm, FeedPost, ThreadMessage,
+    ACCOUNT_PREFIX, PLATFORM,
 };
 pub use upload::{
     append_carousel, stage_carousel, stage_image, stage_video,

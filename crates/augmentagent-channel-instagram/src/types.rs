@@ -86,6 +86,20 @@ impl Dm {
     }
 }
 
+/// One item of a DM thread read for the conversation view (#3111). Unlike
+/// [`Dm`], the owner's own items are kept and flagged `from_me`, and a
+/// non-text item carries a short placeholder body (`[photo]`, `[like]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadMessage {
+    pub item_id: String,
+    pub sender_pk: String,
+    pub sender_name: String,
+    pub body: String,
+    /// Epoch milliseconds.
+    pub timestamp_ms: i64,
+    pub from_me: bool,
+}
+
 /// A friend's post surfaced by the feed-engagement trigger (#19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedPost {
