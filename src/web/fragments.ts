@@ -15,10 +15,13 @@ import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction, type PalettePerson } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
+import { alertDue, alertHeading, alertSourceHref } from "./alerts.logic";
 import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
+  controlAlert,
   createThread,
+  readConversation,
   listApprovals,
   listThreads,
   resolveApproval,
@@ -56,6 +59,7 @@ const PALETTE_ACTIONS: readonly PaletteAction[] = [
 const HUMAN_ERRORS: Readonly<Record<string, string>> = {
   thread_not_found: "Thread not found.",
   turn_not_found: "That message no longer exists.",
+  alert_not_found: "That alert no longer exists.",
   action_not_found: "That action no longer exists.",
   thread_archived: "This thread is archived. Unarchive it to send.",
   turn_conflict: "That message was already sent with different text.",
@@ -164,6 +168,11 @@ function sidebarLocals(db: ReadDb, archived: boolean, active: string) {
   return { threads, archived, active, shortTime, now: Date.now(), inboxId: INBOX_THREAD_ID, inboxUnread };
 }
 
+function alertsLocals(db: ReadDb, notice: string | null = null) {
+  const now = Date.now();
+  return { alerts: db.openOwnerAlerts(now), alertNow: now, alertHeading, alertDue, alertSourceHref, alertNotice: notice };
+}
+
 function logLocals(db: ReadDb, threadId: string) {
   const thread = db.getThread(threadId);
   const log = threadLog(db, threadId, {});
@@ -210,6 +219,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
       ...sidebarLocals(db(), false, thread?.id ?? ""),
       ...(thread ? logLocals(db(), thread.id) : { rows: [], clockTime }),
       ...approvalsLocals(),
+      ...alertsLocals(db()),
       thread,
       missing: Boolean(requested && !thread),
       pane,
@@ -259,6 +269,15 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
   }));
 
+  router.get("/web/alerts", handle((_req, res) => {
+    res.render("web/alerts", alertsLocals(db()));
+  }));
+
+  router.post("/web/alerts/:id", handle(async (req, res) => {
+    const { message } = await controlAlert(String(req.params.id), req.body);
+    res.render("web/alerts", alertsLocals(db(), message));
+  }));
+
   router.post("/web/turns/:id/loop", handle(async (req, res) => {
     await resolveLoopReminder(String(req.params.id), req.body);
     res.render("web/log", logLocals(db(), String(req.body?.thread_id ?? "")));
@@ -274,6 +293,21 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
     const freshId = outcome.kind === "revised" ? actionId : undefined;
     res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, actionId } });
+  }));
+
+  router.get("/web/approvals/:id/conversation", handle(async (req, res) => {
+    const before = req.query.before;
+    const c = await readConversation(String(req.params.id), before);
+    const zone = ownerZone();
+    const fmt = new Intl.DateTimeFormat("en-US", { timeZone: zone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    res.render("web/conversation", {
+      c,
+      first: before === undefined,
+      link: c.open_link && /^https?:\/\//i.test(c.open_link) ? c.open_link : null,
+      platform: platformLabel(c.platform ?? ""),
+      when: (ms: number) => fmt.format(ms),
+      renderPlainText,
+    });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {
