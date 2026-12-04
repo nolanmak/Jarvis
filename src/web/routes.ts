@@ -8,6 +8,7 @@ import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRec
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
+import { isRefinePreset } from "./refinePresets";
 import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
@@ -27,6 +28,8 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "quick_refine",
+  "recompose",
   "cal_decline",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
@@ -136,6 +139,25 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
+/** #3234 — a page of an approval's conversation; `before` is the previous page's cursor. */
+export function readConversation(actionId: string, before: unknown): Promise<daemon.ConversationPage> {
+  if (before === undefined || before === "") return daemon.conversationRead({ action_id: actionId });
+  const cursor = Number(before);
+  if (typeof before !== "string" || !/^-?\d+$/.test(before) || !Number.isSafeInteger(cursor)) {
+    throw badRequest("before must be an integer");
+  }
+  return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
+const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
+
+/** #3233 — run an owner alert control through the daemon. */
+export function controlAlert(alertId: string, body: unknown): Promise<daemon.AlertResult> {
+  const verb = asBody(body).verb as daemon.AlertVerb;
+  if (!ALERT_VERBS.includes(verb)) throw badRequest("verb must be ack, snooze or resolve");
+  return daemon.alertControl({ alert_id: alertId, verb });
+}
+
 // #3234 — how far back the rail lists calendar auto-answers to Decline.
 const AUTO_RSVP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -160,6 +182,11 @@ export function resolveApproval(actionId: string, body: unknown): Promise<daemon
     if (!when) throw badRequest("schedule needs a send time");
     if (when.length > MAX_WHEN_CHARS) throw badRequest("send time is too long");
     return daemon.actionResolve({ action_id: actionId, verb, when });
+  }
+  if (verb === "quick_refine") {
+    const preset = optionalString(b, "preset")?.trim() ?? "";
+    if (!isRefinePreset(preset)) throw badRequest("Pick a refine preset.");
+    return daemon.actionResolve({ action_id: actionId, verb, preset });
   }
   const note = optionalString(b, "note");
   if (verb === "revise" && !note?.trim()) throw badRequest("revise needs a note");

@@ -318,7 +318,30 @@ impl FinanceStore {
         if start.zip(end).is_some_and(|(s, e)| s > e) {
             bail!("start date exceeds end date");
         }
-        let mut q=self.conn.prepare("SELECT payload,item_id,amount,currency FROM finance_transactions WHERE env=?1 AND removed=0 AND (?2 IS NULL OR account_id=?2) AND (?3 IS NULL OR date>=?3) AND (?4 IS NULL OR date<=?4) ORDER BY date,id")?;
+        // #3227: `--account` takes what `finance status` shows (the item alias,
+        // case-insensitive), the item id, or Plaid's account id. A name that
+        // matches none of them is an error, never an empty list.
+        if let Some(name) = account {
+            let known: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM finance_items WHERE env=?1 AND (id=?2 OR lower(alias)=lower(?2)))
+                     OR EXISTS(SELECT 1 FROM finance_accounts WHERE env=?1 AND id=?2)",
+                params![env, name],
+                |r| r.get(0),
+            )?;
+            if !known {
+                let mut q = self
+                    .conn
+                    .prepare("SELECT alias FROM finance_items WHERE env=?1 ORDER BY alias")?;
+                let aliases = q
+                    .query_map([env], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                bail!(
+                    "unknown account {name:?}; use an alias from `finance status` ({})",
+                    aliases.join(", ")
+                );
+            }
+        }
+        let mut q=self.conn.prepare("SELECT payload,item_id,amount,currency FROM finance_transactions WHERE env=?1 AND removed=0 AND (?2 IS NULL OR account_id=?2 OR item_id=?2 OR item_id IN (SELECT id FROM finance_items WHERE env=?1 AND lower(alias)=lower(?2))) AND (?3 IS NULL OR date>=?3) AND (?4 IS NULL OR date<=?4) ORDER BY date,id")?;
         let raw = q
             .query_map(params![env, account, start, end], |r| {
                 Ok((
