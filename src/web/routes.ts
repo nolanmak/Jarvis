@@ -27,6 +27,7 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "recompose",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
 export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -143,6 +144,15 @@ export function readConversation(actionId: string, before: unknown): Promise<dae
     throw badRequest("before must be an integer");
   }
   return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
+const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
+
+/** #3233 — run an owner alert control through the daemon. */
+export function controlAlert(alertId: string, body: unknown): Promise<daemon.AlertResult> {
+  const verb = asBody(body).verb as daemon.AlertVerb;
+  if (!ALERT_VERBS.includes(verb)) throw badRequest("verb must be ack, snooze or resolve");
+  return daemon.alertControl({ alert_id: alertId, verb });
 }
 
 export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {

@@ -131,6 +131,18 @@
   .j-conv-msg.is-trigger { box-shadow: inset 3px 0 0 rgb(var(--j-warn)); }
   .j-conv-meta { font-size: 12px; color: rgb(var(--j-muted)); margin-bottom: 2px; }
   .j-conv-body { overflow-wrap: anywhere; }
+  /* #3233 owner alerts, above approvals in the rail */
+  .j-alert { border-left: 3px solid rgb(var(--j-warn)); }
+  .j-alert.is-critical { border-left-color: rgb(var(--j-danger)); }
+  .j-alert-status { font-size: 13px; font-weight: 600; color: rgb(var(--j-warn)); }
+  .j-alert.is-critical .j-alert-status { color: rgb(var(--j-danger)); }
+  .j-alert-facts { display: grid; gap: 4px; margin: 6px 0; font-size: 14px; }
+  .j-alert-facts > div { display: flex; gap: 8px; }
+  .j-alert-facts dt { flex: none; width: 64px; color: rgb(var(--j-muted)); }
+  .j-alert-facts dd { min-width: 0; overflow-wrap: anywhere; }
+  .j-alert-source { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: rgb(var(--j-accent)); }
+  .j-alert-source .j-icon { width: 14px; height: 14px; }
+  .j-alert-notice { margin: 8px 12px; font-size: 14px; color: rgb(var(--j-muted)); }
 
   /* Sidebar */
   .j-unread { flex: none; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: rgb(var(--j-solid));

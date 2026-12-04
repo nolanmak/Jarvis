@@ -31,7 +31,9 @@ export type ApprovalVerb =
   | "schedule"
   | "send_now"
   | "cancel_schedule"
-  | "back_to_queue";
+  | "back_to_queue"
+  // #3234 — restore a superseded draft (the Discord recovery button).
+  | "recompose";
 
 export interface ApprovalOutcome {
   kind: string;
@@ -40,12 +42,16 @@ export interface ApprovalOutcome {
   link?: string;
   local?: string;
   message?: string;
+  /** #3234 — on a `superseded` outcome: Recompose can restore the draft. */
+  recompose?: boolean;
 }
 
 export interface ThreadResult { thread: WebThread }
 export interface TurnResult { turn_id: string; status: TurnStatus }
 export interface ActionResult { outcome: ApprovalOutcome }
 export type LoopVerb = "ack" | "dismiss";
+export type AlertVerb = "ack" | "snooze" | "resolve";
+export interface AlertResult { alert_id: string; state: string; message: string }
 export interface LoopResult { turn_id: string; outcome: "acknowledged" | "dismissed" | "already_handled" }
 
 /** Test and tuning hooks; production callers pass nothing. */
@@ -252,6 +258,12 @@ export async function conversationRead(
 ): Promise<ConversationPage> {
   const res = await request("conversation.read", args, ACTION_RESOLVE_TIMEOUT_MS, opts);
   return res.conversation as ConversationPage;
+}
+
+/** #3233 — an owner alert's Mark as seen / Snooze / Mark done. */
+export async function alertControl(args: { alert_id: string; verb: AlertVerb }, opts?: RequestOptions): Promise<AlertResult> {
+  const res = await request("alert.control", args, RESPONSE_TIMEOUT_MS, opts);
+  return { alert_id: res.alert_id as string, state: res.state as string, message: res.message as string };
 }
 
 /** action.resolve verb fill_ask (#2818): `answers[i]` answers the draft's i-th open ask. */
