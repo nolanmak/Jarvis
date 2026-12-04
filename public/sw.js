@@ -68,6 +68,8 @@ self.addEventListener("fetch", (event) => {
   }
 });
 
+// Approval pushes carry { actionId, title, body } and open the /queue entry.
+// #3232: Inbox pushes carry { title, body, url, tag } and open `url` in the app.
 self.addEventListener("push", (event) => {
   let data = {};
   try {
@@ -75,11 +77,12 @@ self.addEventListener("push", (event) => {
   } catch (e) {
     data = { title: "Jarvis", body: "New approval" };
   }
+  const url = typeof data.url === "string" && data.url.startsWith("/") ? data.url : "";
   event.waitUntil(
     self.registration.showNotification(data.title || "Approval pending", {
       body: data.body || "Tap to review the drafted reply.",
-      tag: data.actionId || "aa-approval",
-      data: { actionId: data.actionId || "" },
+      tag: data.tag || data.actionId || "aa-approval",
+      data: { actionId: data.actionId || "", url },
       badge: "/icon-192.png",
       icon: "/icon-192.png",
     })
@@ -88,7 +91,21 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const id = event.notification.data && event.notification.data.actionId;
+  const data = event.notification.data || {};
+  if (data.url) {
+    // Reuse an open app window (navigating it to the target) before opening one.
+    event.waitUntil(
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((cs) => {
+          const app = cs.find((c) => !new URL(c.url).pathname.startsWith("/queue") && "focus" in c);
+          if (app) return app.focus().then(() => app.navigate(data.url));
+          return self.clients.openWindow(data.url);
+        })
+    );
+    return;
+  }
+  const id = data.actionId;
   const target = id ? `/queue?action=${encodeURIComponent(id)}` : "/queue";
   event.waitUntil(
     self.clients

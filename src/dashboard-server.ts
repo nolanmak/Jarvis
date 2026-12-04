@@ -16,7 +16,10 @@ import express from "express";
 import http from "http";
 import { listen } from "./socketActivation";
 import path from "path";
-import { initDb } from "./db";
+import { initDb, listPushSubscriptions, removePushSubscription } from "./db";
+import webpush from "web-push";
+import { startInboxPush } from "./web/inboxPush";
+import { webReadDb } from "./web/routes";
 import dashboardRouter from "./dashboard";
 import apiV1Router from "./apiV1";
 import webhooksRouter from "./webhooks";
@@ -72,6 +75,17 @@ function main(): void {
   // point had diverged from src/index.ts which mounts them.
   app.use(apiV1Router);
   app.use(dashboardRouter);
+
+  // #3232: notices the daemon mirrors into the app's Inbox thread go out as
+  // web push to every subscribed device. Off until VAPID keys are configured.
+  const inboxPush = startInboxPush({
+    env: process.env,
+    webpush,
+    readDb: webReadDb(),
+    subscriptions: listPushSubscriptions,
+    remove: removePushSubscription,
+  });
+  console.log(inboxPush ? "Inbox push notifications on" : "Inbox push notifications off (no VAPID keys)");
 
   // Adopt the port held by augmentagent-dashboard.socket when systemd passes
   // it (restarts then queue requests instead of refusing them); else bind.
