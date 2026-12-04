@@ -6,6 +6,7 @@ const HTTP_STATUS: Readonly<Record<string, number>> = {
   thread_not_found: 404,
   action_not_found: 404,
   turn_not_found: 404,
+  alert_not_found: 404,
   upload_not_found: 404,
   thread_archived: 409,
   turn_conflict: 409,
