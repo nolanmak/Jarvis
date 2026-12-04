@@ -136,6 +136,25 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
+/** #3234 — a page of an approval's conversation; `before` is the previous page's cursor. */
+export function readConversation(actionId: string, before: unknown): Promise<daemon.ConversationPage> {
+  if (before === undefined || before === "") return daemon.conversationRead({ action_id: actionId });
+  const cursor = Number(before);
+  if (typeof before !== "string" || !/^-?\d+$/.test(before) || !Number.isSafeInteger(cursor)) {
+    throw badRequest("before must be an integer");
+  }
+  return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
+const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
+
+/** #3233 — run an owner alert control through the daemon. */
+export function controlAlert(alertId: string, body: unknown): Promise<daemon.AlertResult> {
+  const verb = asBody(body).verb as daemon.AlertVerb;
+  if (!ALERT_VERBS.includes(verb)) throw badRequest("verb must be ack, snooze or resolve");
+  return daemon.alertControl({ alert_id: alertId, verb });
+}
+
 export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
   return {
     actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
