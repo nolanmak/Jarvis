@@ -729,6 +729,47 @@
     document.getElementById("new-thread").click();
   }
 
+  // #3232: subscribe this device to web push so Inbox notices reach it.
+  function toast(message) {
+    var box = document.getElementById("j-toast");
+    box.innerHTML = '<div class="j-toast-msg" role="status"><span></span><button type="button" class="j-toast-close" data-action="dismiss-toast" aria-label="Dismiss">×</button></div>';
+    box.querySelector("span").textContent = message;
+    toastLater();
+  }
+  function keyBytes(base64url) {
+    var raw = window.atob(base64url.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((base64url.length + 3) % 4));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  async function enablePush() {
+    if (!navigator.serviceWorker || !window.PushManager || !window.Notification) {
+      return toast("This browser can’t show notifications. On iPhone, add Jarvis to your Home Screen and open it from there.");
+    }
+    try {
+      var permission = await window.Notification.requestPermission();
+      if (permission !== "granted") {
+        return toast("Notifications are blocked for Jarvis. Allow them in this browser’s site settings, then try again.");
+      }
+      var reg = await navigator.serviceWorker.register("/sw.js");
+      reg = (await navigator.serviceWorker.ready) || reg;
+      var key = (await (await fetch("/api/push/vapid", { credentials: "same-origin" })).json()).publicKey;
+      if (!key) return toast("Notifications are not set up on the server yet.");
+      var sub = (await reg.pushManager.getSubscription()) ||
+        (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(key) }));
+      var res = await fetch("/api/push/subscribe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sub.toJSON ? sub.toJSON() : sub),
+      });
+      if (!res.ok) throw new Error("subscribe " + res.status);
+      toast("Notifications are on for this device.");
+    } catch (err) {
+      toast("Jarvis couldn’t turn on notifications. Try again.");
+    }
+  }
+
   // Clicks on data-action buttons, pane tabs, and closing open menus.
   document.addEventListener("click", function (e) {
     var el = e.target.closest("[data-action], [data-pane-target]");
@@ -740,6 +781,7 @@
     switch (el.dataset.action) {
       case "palette": return openPalette();
       case "new-thread": return newThread();
+      case "enable-push": enablePush(); return;
       case "toggle-rail": {
         var opening = !railVisible();
         setRail(opening ? "open" : "closed");
