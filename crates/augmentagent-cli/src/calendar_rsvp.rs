@@ -453,6 +453,11 @@ fn record_auto_rsvp(store: &Store, d: &InviteDecision, message_id: &str, text: &
         Some(text),
         ActionStatus::Sent,
     )?;
+    // #3234 — the app Inbox (and its push) gets the notice too; Decline is in
+    // the app's approvals panel. Best-effort: Discord stays the durable sink.
+    if let Err(e) = store.web_post_inbox(&format!("{text}\nDecline it from Approvals in the app if that's wrong.")) {
+        warn!(%action_id, "calendar auto-accept: inbox mirror failed: {e}");
+    }
     Ok(action_id)
 }
 
@@ -660,6 +665,27 @@ mod tests {
             return;
         }
         assert_eq!(auto_accept_for(&store, "owner@example.test"), (true, "default"));
+    }
+
+    /// #3234 — an auto-answered invite's notice also lands in the app Inbox
+    /// (and so as a push), where the approvals rail offers its Decline.
+    #[test]
+    fn an_auto_answer_lands_in_the_app_inbox() {
+        use augmentagent_store::web_chat::INBOX_THREAD_ID;
+        let (store, _d) = store();
+        let d = decision(RsvpResponse::Accepted);
+        let mid = auto_rsvp_message_id(&d.entity_id, &d.target_event_id);
+        record_auto_rsvp(&store, &d, &mid, "✅ Accepted Weekly sync").unwrap();
+        let texts: Vec<String> = store
+            .with_conn(|c| {
+                c.prepare("SELECT text FROM web_chat_messages WHERE thread_id = ?1 AND role = 'jarvis'")?
+                    .query_map([INBOX_THREAD_ID], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("✅ Accepted Weekly sync"), "{texts:?}");
+        assert!(texts[0].contains("Decline"), "says where to undo it: {texts:?}");
     }
 
     /// Decline on a notice writes `declined` to the provider once; a second

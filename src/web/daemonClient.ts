@@ -35,7 +35,9 @@ export type ApprovalVerb =
   // #3234 — a quick-refine preset (`preset`), the Discord select's.
   | "quick_refine"
   // #3234 — restore a superseded draft (the Discord recovery button).
-  | "recompose";
+  | "recompose"
+  // #3234 — Decline on a calendar auto-accept answer.
+  | "cal_decline";
 
 export interface ApprovalOutcome {
   kind: string;
