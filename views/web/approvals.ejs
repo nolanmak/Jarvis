@@ -67,6 +67,23 @@
   <% }) %>
   </section>
 <% } %>
+<% if (autoRsvps.length) { %>
+  <section class="j-scheduled" aria-label="Calendar auto-answers">
+    <h2 class="j-section">Calendar auto-answers</h2>
+  <% autoRsvps.forEach((r) => { %>
+    <form class="j-card" data-action-id="<%= r.id %>" hx-post="/web/approvals/<%= encodeURIComponent(r.id) %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <div class="j-card-head">
+        <span class="j-tag">Calendar</span>
+        <time class="j-card-time" datetime="<%= new Date(r.createdAt).toISOString() %>"><%= shortTime(r.createdAt, now) %></time>
+      </div>
+      <div class="j-card-preview"><%- renderPlainText(r.draftBody || r.subject) %></div>
+      <div class="j-card-actions">
+        <button type="submit" name="verb" value="cal_decline" class="j-btn-text j-btn-danger" data-busy-label="Declining…">Decline</button>
+      </div>
+    </form>
+  <% }) %>
+  </section>
+<% } %>
 </div>
 <% if (locals.oob) { %><%- include('approvals-count', { count: actions.length, oob: true }) %><%- include('approvals-count', { id: 'approvals-count-head', count: actions.length, oob: true }) %><% } %>
 <% if (locals.outcome) { %>
