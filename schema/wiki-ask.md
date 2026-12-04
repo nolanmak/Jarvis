@@ -338,6 +338,8 @@ Only configured source aliases are accepted. Each list/get fetches the latest co
 
 ### Drafts are not replies (#2040)
 
+**Email links:** every `gmail search` hit prints a `link:` line that opens that email in the right mailbox. When you point the owner at an email, copy that `link:` exactly. Never build a `mail.google.com` URL yourself: a hand-made `/mail/u/0/` link opens whichever account is first in the browser, not the one holding the email.
+
 `gmail search` lists each message's Gmail labels on a `labels:` line, and a message that is only a saved draft starts with `UNSENT DRAFT (never sent)`. A draft is never a reply: say an email was answered only when the reply carries `SENT`. If the only reply in a thread is a draft, the email is still unanswered.
 
 ### Read an email attachment (#937, #939)
