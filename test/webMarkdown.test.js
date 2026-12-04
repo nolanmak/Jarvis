@@ -185,3 +185,27 @@ test('stripDraftAnnotations removes aa markers, closed or unterminated', () => {
   assert.equal(stripDraftAnnotations('Body\n<!--aa:needs-input\ncut off'), 'Body');
   assert.equal(stripDraftAnnotations('Keep <!-- normal comment --> text'), 'Keep <!-- normal comment --> text');
 });
+
+// A bare URL in an answer was plain text: only `[label](url)` was clickable,
+// and Jarvis usually writes plain URLs (for example Gmail links).
+test('bare http(s) URLs are clickable links', () => {
+  const a = (u, label = u) => `<a href="${u}" rel="noopener noreferrer" target="_blank">${label}</a>`;
+  assert.equal(
+    renderMarkdown('Email: https://mail.google.com/mail/?authuser=a%40b.com#all/1a1b6e'),
+    `<p>Email: ${a('https://mail.google.com/mail/?authuser=a%40b.com#all/1a1b6e')}</p>`,
+  );
+  // Trailing sentence punctuation is not part of the URL.
+  assert.equal(renderMarkdown('See https://example.com/x.'), `<p>See ${a('https://example.com/x')}.</p>`);
+  assert.equal(renderMarkdown('(https://example.com/y)'), `<p>(${a('https://example.com/y')})</p>`);
+  // An escaped & stays escaped in the href (the browser decodes it).
+  assert.equal(renderMarkdown('https://e.com/?a=1&b=2'), `<p>${a('https://e.com/?a=1&amp;b=2')}</p>`);
+  // Markup right after a URL never becomes part of it.
+  assert.equal(renderMarkdown('https://e.com/z<b>'), `<p>${a('https://e.com/z')}&lt;b&gt;</p>`);
+  // Lists and existing markdown links are unchanged; code is never linked.
+  assert.equal(renderMarkdown('- https://e.com/l'), `<ul><li>${a('https://e.com/l')}</li></ul>`);
+  assert.equal(renderMarkdown('[site](https://e.com/m)'), `<p>${a('https://e.com/m', 'site')}</p>`);
+  assert.equal(renderMarkdown('`https://e.com/c`'), '<p><code>https://e.com/c</code></p>');
+  assert.equal(renderMarkdown('javascript:alert(1) ftp://e.com'), '<p>javascript:alert(1) ftp://e.com</p>');
+  // Underscores and asterisks in a URL are not emphasis.
+  assert.equal(renderMarkdown('https://e.com/a_b*c*d'), `<p>${a('https://e.com/a_b*c*d')}</p>`);
+});

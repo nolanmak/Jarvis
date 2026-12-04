@@ -79,12 +79,13 @@ function loadWebJs(opts = {}) {
     innerHeight: 900,
     scrollTo() {},
     isSecureContext: true,
+    ...(opts.window || {}),
   };
   const htmx = { config: {}, trigger: opts.trigger || (() => {}) };
   const context = {
     window, document, htmx, location: { reload() {}, assign() {} },
     localStorage: { getItem: () => null, setItem() {} },
-    navigator: {}, crypto: require("node:crypto").webcrypto, getComputedStyle: () => ({ display: "block" }),
+    navigator: opts.navigator || {}, crypto: require("node:crypto").webcrypto, getComputedStyle: () => ({ display: "block" }),
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
     setInterval: (fn, ms) => { timers.push({ fn, ms, every: true }); return timers.length; }, clearInterval() {},
     fetch: opts.fetch, AbortController, Date: opts.Date || Date, Intl, console,
@@ -92,7 +93,9 @@ function loadWebJs(opts = {}) {
   window.document = document;
   const src = fs.readFileSync(path.join(__dirname, "..", "..", "public", "web.js"), "utf8");
   vm.runInNewContext(src, context);
-  return { body, byId, document, window, htmx, timers, fire: (type, detail) => body.dispatch(type, detail), makeElement };
+  // Fires a document-level listener (e.g. a click on a data-action button).
+  const docFire = (type, event) => (docListeners[type] || []).forEach((fn) => fn(event));
+  return { body, byId, document, window, htmx, timers, fire: (type, detail) => body.dispatch(type, detail), docFire, makeElement };
 }
 
 /** A fake XMLHttpRequest with a status and response headers. */
