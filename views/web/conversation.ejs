@@ -1,0 +1,17 @@
+<% if (first) { %>
+<div class="j-conv-head">
+  <p class="j-conv-who"><%= c.counterpart %><% if (c.subject) { %> · <%= c.subject %><% } %></p>
+  <% if (link) { %><a class="j-alert-source" href="<%= link %>" target="_blank" rel="noopener noreferrer">Open in <%= platform %> <%- include('icon', { name: 'external' }) %></a><% } %>
+  <% if (c.partial || c.reason) { %><p class="j-conv-note" role="status"><%= c.reason || 'Some messages could not be loaded.' %></p><% } %>
+</div>
+<% } %>
+<% if (c.has_more && c.next_before != null) { %>
+<button type="button" class="j-btn-text j-conv-more" hx-get="/web/approvals/<%= encodeURIComponent(c.action_id) %>/conversation?before=<%= c.next_before %>" hx-target="this" hx-swap="outerHTML">Load earlier</button>
+<% } %>
+<% if (first && !c.messages.length) { %><p class="j-conv-note">No messages to show.</p><% } %>
+<% c.messages.forEach((m) => { %>
+<div class="j-conv-msg<%= m.from_me ? ' is-me' : '' %><%= m.is_trigger ? ' is-trigger' : '' %>">
+  <p class="j-conv-meta"><span><%= m.from_me ? 'You' : m.sender %></span><% if (m.timestamp_ms) { %> · <time datetime="<%= new Date(m.timestamp_ms).toISOString() %>"><%= when(m.timestamp_ms) %></time><% } %></p>
+  <div class="j-conv-body"><%- renderPlainText(m.body) %></div>
+</div>
+<% }) %>
