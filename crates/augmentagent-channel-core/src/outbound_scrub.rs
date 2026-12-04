@@ -43,13 +43,13 @@ const BLOCK_TAGS: &[(&str, &str)] = &[
     ("resolved_asks_block", "resolved_asks"),
 ];
 
-/// Prefix of a Plaid hosted-link URL (#2413). A hosted link authorizes a bank
-/// connection on the owner's behalf for whoever opens it, so a body carrying
-/// one is not sendable at all — dropping the line would still publish a reply
-/// written around handing the link over.
-pub const HOSTED_LINK_URL: &str = "secure.plaid.com/";
+/// Host serving a Plaid hosted-link URL (#2413). A hosted link authorizes a
+/// bank connection on the owner's behalf for whoever opens it, so a body
+/// carrying one is not sendable at all — dropping the line would still publish
+/// a reply written around handing the link over.
+pub const HOSTED_LINK_HOST: &str = "secure.plaid.com";
 
-/// What we log and show for a body [`HOSTED_LINK_URL`] made unsendable. The
+/// What we log and show for a body [`HOSTED_LINK_HOST`] made unsendable. The
 /// matched URL itself never reaches a log line, an error, or a channel.
 pub const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 
@@ -57,8 +57,26 @@ pub const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 /// scrubbable line by line. Log-safe: a classification name, never the text
 /// that matched.
 pub fn unsendable_classification(body: &str) -> Option<&'static str> {
-    body.contains(HOSTED_LINK_URL)
-        .then_some(HOSTED_LINK_CLASSIFICATION)
+    carries_hosted_link(body).then_some(HOSTED_LINK_CLASSIFICATION)
+}
+
+/// Does `text` carry a URL served by [`HOSTED_LINK_HOST`]?
+///
+/// The *parsed host* is what matches, not a substring of the text (#2641): a
+/// mixed-case host and an explicit port address the same hosted link, while
+/// the same name sitting in a path, a query, a userinfo field or a longer host
+/// addresses something else entirely. Scanning lowercased text lets a
+/// shouted scheme parse too; only the host is read, so nothing else cares.
+fn carries_hosted_link(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
+        .filter_map(|token| {
+            let start = token.find("http")?;
+            let raw = token[start..].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            reqwest::Url::parse(raw).ok()
+        })
+        .any(|url| url.host_str() == Some(HOSTED_LINK_HOST))
 }
 
 /// Does `line` both open and close `tag`, i.e. is it a whole block on one
@@ -292,6 +310,46 @@ mod tests {
             "Thursday at 2 works on my end.",
             "The overview is at https://plaid.example.com/docs/hosted-link.",
             "",
+        ] {
+            assert_eq!(unsendable_classification(body), None, "{body:?}");
+            assert_eq!(scrub_internal_context(body).unsendable, None, "{body:?}");
+        }
+    }
+
+    /// #2641 — the gate reads the URL's *hostname*, so neither hostname case
+    /// nor an explicit port carries a hosted link past it, and the body is
+    /// still left whole for the caller to refuse.
+    #[test]
+    fn hosted_link_host_variants_are_classified_unsendable() {
+        for body in [
+            "Open https://SECURE.PLAID.COM/hl/session-token to connect your bank.\n",
+            "Open https://Secure.Plaid.Com/hl/session-token to connect your bank.\n",
+            "Open HTTPS://SECURE.PLAID.COM/hl/session-token to connect your bank.\n",
+            "Open https://secure.plaid.com:443/hl/session-token to connect your bank.\n",
+            "Open <https://SECURE.PLAID.COM:8443/hl/session-token> to connect.\n",
+        ] {
+            assert_eq!(
+                unsendable_classification(body),
+                Some(HOSTED_LINK_CLASSIFICATION),
+                "{body:?}"
+            );
+            let out = scrub_internal_context(body);
+            assert_eq!(out.unsendable, Some(HOSTED_LINK_CLASSIFICATION), "{body:?}");
+            assert_eq!(out.body, body, "{body:?}");
+        }
+    }
+
+    /// A host that merely carries the protected hostname as text is a
+    /// different host, and defanged or truncated URL-like prose is not a link
+    /// at all: neither costs the body.
+    #[test]
+    fn hosted_link_lookalikes_and_malformed_urls_carry_no_classification() {
+        for body in [
+            "The docs live at https://secure.plaid.com.example.net/hl/overview.\n",
+            "The docs live at https://docs.example.com/secure.plaid.com/hl.\n",
+            "The docs live at https://example.com/?ref=secure.plaid.com.\n",
+            "The defanged form hxxps://secure.plaid.com/hl/session-token is not a link.\n",
+            "A bare https:// with nothing after it is not a link.\n",
         ] {
             assert_eq!(unsendable_classification(body), None, "{body:?}");
             assert_eq!(scrub_internal_context(body).unsendable, None, "{body:?}");

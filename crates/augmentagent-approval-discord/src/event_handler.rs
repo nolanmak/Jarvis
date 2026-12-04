@@ -318,15 +318,15 @@ pub fn failed_turn_reply(error: &impl std::fmt::Display, interrupted: bool) -> S
     }
 }
 
-/// #2413 — the prefix of a hosted bank-link URL. A hosted link authorizes a
-/// bank connection for whoever opens it, so a generated reply carrying one is
-/// never posted. Mirrors
-/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_URL` but kept local
-/// so the approval crate doesn't take a dependency on channel-core (the dep
-/// edge runs the other way); the test pins the two together.
-const HOSTED_LINK_URL: &str = "secure.plaid.com/";
+/// #2413 — the host serving a hosted bank-link URL. A hosted link authorizes
+/// a bank connection for whoever opens it, so a generated reply carrying one
+/// is never posted. Mirrors
+/// `augmentagent_channel_core::outbound_scrub::HOSTED_LINK_HOST` but kept
+/// local so the approval crate doesn't take a dependency on channel-core (the
+/// dep edge runs the other way); the test pins the two together.
+const HOSTED_LINK_HOST: &str = "secure.plaid.com";
 
-/// What we log and show for a reply [`HOSTED_LINK_URL`] made unsendable. The
+/// What we log and show for a reply [`HOSTED_LINK_HOST`] made unsendable. The
 /// matched URL never reaches a log line, the notice, or the channel.
 const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 
@@ -334,9 +334,26 @@ const HOSTED_LINK_CLASSIFICATION: &str = "hosted_link_url";
 /// reply goes rather than the line carrying the link: an answer with that line
 /// removed is still an answer written around handing the link over.
 fn unsendable_reply_classification(answer: &str) -> Option<&'static str> {
-    answer
-        .contains(HOSTED_LINK_URL)
-        .then_some(HOSTED_LINK_CLASSIFICATION)
+    carries_hosted_link(answer).then_some(HOSTED_LINK_CLASSIFICATION)
+}
+
+/// Does `text` carry a URL served by [`HOSTED_LINK_HOST`]?
+///
+/// The *parsed host* is what matches, not a substring of the text (#2641): a
+/// mixed-case host and an explicit port address the same hosted link, while
+/// the same name sitting in a path, a query, a userinfo field or a longer host
+/// addresses something else entirely. Scanning lowercased text lets a shouted
+/// scheme parse too; only the host is read, so nothing else cares.
+fn carries_hosted_link(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    lowered
+        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
+        .filter_map(|token| {
+            let start = token.find("http")?;
+            let raw = token[start..].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            reqwest::Url::parse(raw).ok()
+        })
+        .any(|url| url.host_str() == Some(HOSTED_LINK_HOST))
 }
 
 /// #2413 — the owner-facing text for a withheld reply. It names the
@@ -3759,13 +3776,57 @@ mod tests {
         let deliver = handler.find("prepare_answer_delivery(").expect("answer delivery");
         assert!(gate < deliver, "the #2413 gate must precede answer delivery");
 
-        // The literal is duplicated from channel-core (the dep edge runs the
-        // other way); pin them together so neither can drift.
+        // The guard is duplicated from channel-core (the dep edge runs the
+        // other way); pin the host and the way it is matched so neither can
+        // drift.
+        let mirror = include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs");
         assert!(
-            include_str!("../../augmentagent-channel-core/src/outbound_scrub.rs")
-                .contains(&format!("{HOSTED_LINK_URL:?}")),
-            "channel-core no longer classifies this hosted-link prefix"
+            mirror.contains(&format!("{HOSTED_LINK_HOST:?}")),
+            "channel-core no longer classifies this hosted-link host"
         );
+        assert!(
+            mirror.contains("url.host_str() == Some(HOSTED_LINK_HOST)"),
+            "channel-core no longer matches the hosted link by parsed host"
+        );
+    }
+
+    /// #2641 — the gate reads the URL's *hostname*, so neither hostname case
+    /// nor an explicit port carries a hosted link past it.
+    #[test]
+    fn hosted_link_host_variants_are_refused() {
+        for answer in [
+            "Open https://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://Secure.Plaid.Com/hl/session-token to connect your bank.",
+            "Open HTTPS://SECURE.PLAID.COM/hl/session-token to connect your bank.",
+            "Open https://secure.plaid.com:443/hl/session-token to connect your bank.",
+            "Open <https://SECURE.PLAID.COM:8443/hl/session-token> to connect.",
+        ] {
+            let classification = unsendable_reply_classification(answer)
+                .expect("a hosted-link host variant must be refused");
+            assert_eq!(classification, HOSTED_LINK_CLASSIFICATION, "{answer:?}");
+            let notice = withheld_reply_notice(classification);
+            assert!(
+                !notice.to_ascii_lowercase().contains(HOSTED_LINK_HOST),
+                "the notice echoed the URL: {notice}"
+            );
+            assert!(!notice.contains("session-token"), "the notice echoed the URL: {notice}");
+        }
+    }
+
+    /// A host that merely carries the protected hostname as text is a
+    /// different host, and defanged or truncated URL-like prose is not a link
+    /// at all: neither costs the reply.
+    #[test]
+    fn hosted_link_lookalikes_and_malformed_urls_still_send() {
+        for answer in [
+            "The docs live at https://secure.plaid.com.example.net/hl/overview.",
+            "The docs live at https://docs.example.com/secure.plaid.com/hl.",
+            "The docs live at https://example.com/?ref=secure.plaid.com.",
+            "The defanged form hxxps://secure.plaid.com/hl/session-token is not a link.",
+            "A bare https:// with nothing after it is not a link.",
+        ] {
+            assert_eq!(unsendable_reply_classification(answer), None, "{answer:?}");
+        }
     }
 
     use augmentagent_docs::doc_command_for;
