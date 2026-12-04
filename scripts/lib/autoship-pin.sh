@@ -261,14 +261,17 @@ autoship_pin_auto_mode() {
   esac
 }
 
-# GET a GitHub REST path and print the body. gh first (the deploy host has it
-# authed in the updater's environment); otherwise curl with GH_TOKEN or
-# GITHUB_TOKEN, passed on stdin so it never appears in argv or the log.
+# GET a GitHub REST path and print the body. gh first: GH_BIN when the
+# environment names one (#3260: a worker-only host's updater acts as the
+# GitHub App through the wrapper its autoship-worker.env names, and has no
+# personal gh login), else gh on PATH (the combined host has it authed in the
+# updater's environment). Otherwise curl with GH_TOKEN or GITHUB_TOKEN,
+# passed on stdin so it never appears in argv or the log.
 autoship_pin_gh_api() {
-  local path="$1" out bearer limit=()
+  local path="$1" out bearer limit=() gh_bin="${GH_BIN:-gh}"
   command -v timeout >/dev/null 2>&1 && limit=(timeout 30)
-  if command -v gh >/dev/null 2>&1 &&
-     out=$(${limit[@]+"${limit[@]}"} gh api -H 'Accept: application/vnd.github+json' "$path" 2>/dev/null); then
+  if command -v "$gh_bin" >/dev/null 2>&1 &&
+     out=$(${limit[@]+"${limit[@]}"} "$gh_bin" api -H 'Accept: application/vnd.github+json' "$path" 2>/dev/null); then
     printf '%s' "$out"
     return 0
   fi

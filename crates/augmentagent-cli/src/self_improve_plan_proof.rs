@@ -144,6 +144,13 @@ fn parse_entries(summary: &str) -> Option<Vec<Entry>> {
     Some(entries)
 }
 
+/// #3259: the builder listed tests and could run none of them: every
+/// `green:` line says the command was unable to execute.
+pub(crate) fn none_executed(summary: &str) -> bool {
+    parse_entries(summary).is_some_and(|entries| !entries.is_empty()
+        && entries.iter().all(|entry| entry.green.to_ascii_lowercase().contains("unable to execute")))
+}
+
 fn red(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
     ["failed", "panicked", "assertionerror", "not ok", "error[", "fail:", "fail "].iter().any(|m| l.contains(m))
