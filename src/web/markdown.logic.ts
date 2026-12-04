@@ -142,7 +142,16 @@ function renderInline(escaped: string): string {
         SAFE_URL.test(url)
           ? hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${emphasis(label)}</a>`)
           : match,
-      ),
+      )
+      // A bare http(s) URL is a link too. Escaped text holds `&lt;`/`&gt;`/`&quot;`/
+      // `&#39;` where markup was, so the URL stops at the first of those; trailing
+      // sentence punctuation (and an unmatched `)`) is left outside the link.
+      .replace(/\bhttps?:\/\/[^\s\u0000]+/g, (found: string) => {
+        let url = found.split(/&lt;|&gt;|&quot;|&#39;/)[0];
+        while (/[.,;:!?\]]$/.test(url) || (url.endsWith(')') && !url.includes('('))) url = url.slice(0, -1);
+        if (!SAFE_URL.test(url)) return found;
+        return hold(`<a href="${url}" rel="noopener noreferrer" target="_blank">${url}</a>`) + found.slice(url.length);
+      }),
   );
   // A link label may hold a code-span token, so restore until none remain.
   const token = new RegExp(`${MARK}(\\d+)${MARK}`, 'g');
