@@ -5,6 +5,7 @@ use std::{
     process::{Command, Output},
 };
 const PHONE: &str = "+15555550100"; // pii-ok synthetic
+const SMS_PHONE: &str = "+15555550101"; // pii-ok synthetic
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bundle/conversations")).unwrap();
@@ -45,6 +46,34 @@ fn ok(out: Output) -> String {
     );
     String::from_utf8(out.stdout).unwrap()
 }
+#[test]
+fn compose_sms_card_persists_while_sms_dispatch_is_disabled() {
+    let dir = fixture();
+    let root = dir.path();
+    std::fs::write(root.join("bundle/conversations/index.json"), serde_json::json!({
+        SMS_PHONE: {"identifier": SMS_PHONE, "dir": "sms", "title": "Synthetic SMS", "participants": [SMS_PHONE], "service": "SMS"}
+    }).to_string()).unwrap();
+    let store = Store::open(root.join("agent.db")).unwrap();
+    store.allow_imessage_outbound(SMS_PHONE).unwrap();
+    let posted: serde_json::Value = serde_json::from_str(&ok(cmd(root).args([
+        "imessage", "compose", "--to", SMS_PHONE, "--body", "synthetic SMS", "--post", "--json",
+    ]).output().unwrap())).unwrap();
+    let id = posted["action_id"].as_str().unwrap();
+    let action = store.get_action_with_email(id).unwrap().unwrap();
+    assert_eq!(action.action.status, "pending");
+    let thread_id = format!("imessage:{SMS_PHONE}");
+    assert_eq!(action.email.thread_id.as_deref(), Some(thread_id.as_str()));
+    assert!(store.list_imessage_outbox(10).unwrap().is_empty());
+    let disabled = cmd(root).args(["imessage", "approve", id]).output().unwrap();
+    assert!(format!("{}{}", String::from_utf8_lossy(&disabled.stdout), String::from_utf8_lossy(&disabled.stderr))
+        .contains("AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED"));
+    assert_eq!(store.get_action_with_email(id).unwrap().unwrap().action.status, "pending");
+    ok(cmd(root).env("AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED", "1")
+        .args(["imessage", "approve", id]).output().unwrap());
+    let row = store.list_imessage_outbox(10).unwrap().remove(0);
+    assert_eq!((row.target.as_str(), row.service.as_str()), (SMS_PHONE, "SMS"));
+}
+
 #[test]
 fn compose_preview_post_approve_and_revoked_allowlist_use_real_cli() {
     let dir = fixture();

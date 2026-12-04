@@ -233,13 +233,18 @@ over SSH to a Linux agent. The agent host holds no credentials for the Mac.
 ```dotenv
 AUGMENTAGENT_IMESSAGE_REPO_DIR=/absolute/path/to/private/imessage-bundle
 AUGMENTAGENT_IMESSAGE_SEND_ENABLED=1
+# SMS relay is separately opt-in; it is off by default.
+AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED=1
 # Optional: poll the bundle more often than every 30 minutes.
 AUGMENTAGENT_IMESSAGE_POLL_SECS=120
 ```
 
 `AUGMENTAGENT_IMESSAGE_SEND_ENABLED` is the kill-switch. While it is unset or
 `0`, Approve refuses and the outbox hands nothing to the Mac. Restart the
-daemon after changing it.
+daemon after changing it. Existing one-to-one SMS conversations can create approval
+cards, but their approved rows remain queued until
+`AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED=1` is also set. RCS remains
+unsupported; compose is limited to one-to-one conversations.
 
 Conversations are opt-in in both directions. Use the conversation identifier
 from the bundle index: a phone number or Apple ID email for a 1:1 chat.
@@ -333,8 +338,9 @@ the card, then the send interval once you approve.
 
 ### Limits
 
-- iMessage conversations, text only. SMS and RCS conversations are
-  refused unless SMS/RCS sending is on (see below). Group chats need a `chat_guid` in the bundle index (written by
+- iMessage conversations, text only. SMS and RCS conversations are refused
+  unless phone-service support is on (see below); SMS dispatch also needs its
+  separate send opt-in. Group chats need a `chat_guid` in the bundle index (written by
   this exporter, not by older jobs) and their own `allow-outbound` entry;
   a group without a `chat_guid` still gets a card, but Approve is refused.
   Compose is 1:1 only.
@@ -347,11 +353,12 @@ The Mac sends them through the paired iPhone, so this needs:
 1. On the iPhone: Settings > Apps > Messages > Text Message Forwarding, with
    the Mac that runs the sender turned on.
 2. On the agent: `AUGMENTAGENT_IMESSAGE_SMS_ENABLED=1`.
+3. For SMS dispatch: `AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED=1`.
 
-While either is missing, SMS/RCS threads get no reply cards, and compose and
-Approve refuse them with a message naming both steps. With both in place
-they work like iMessage threads: the same allowlists, owner approval and
-at-most-once outbox. The card names the service ("SMS (Android): <name>" on
+While either of the first two is missing, SMS/RCS threads get no reply cards, and compose and
+Approve refuse them with a message naming both steps. With the first two in place, SMS/RCS threads work like iMessage threads:
+the same allowlists, owner approval and at-most-once outbox. SMS remains
+pending until its separate dispatch opt-in is enabled. The card names the service ("SMS (Android): <name>" on
 a reply card, "New message · SMS (Android)" on a compose card) so you see it
 before approving, and the sender uses that service's account in Messages.
 Which service a thread uses follows its latest message, so a thread that

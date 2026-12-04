@@ -57,7 +57,7 @@ impl std::fmt::Display for TargetError {
             Self::ServiceUnsupported(s) => {
                 write!(
                     f,
-                    "{s} conversations are not supported; only iMessage can be sent"
+                    "{s} conversations are not supported; only iMessage or SMS can be sent"
                 )
             }
         }
@@ -232,12 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn sms_and_rcs_are_refused() {
-        for svc in ["SMS", "RCS"] {
-            let convs = [conv(PHONE, svc, &[PHONE])];
+    fn sms_and_rcs_are_refused_without_phone_services() {
+        for service in ["SMS", "RCS"] {
+            let conversations = [conv(PHONE, service, &[PHONE])];
             assert_eq!(
-                resolve_target(&format!("imessage:{PHONE}"), &convs),
-                Err(TargetError::ServiceUnsupported(svc.into()))
+                resolve_target(&format!("imessage:{PHONE}"), &conversations),
+                Err(TargetError::ServiceUnsupported(service.into()))
             );
         }
     }

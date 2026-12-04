@@ -69,6 +69,14 @@ pub fn sms_enabled() -> bool {
     parse_flag(std::env::var(ENV_SMS_ENABLED).ok().as_deref())
 }
 
+/// Opt-in for SMS relay sends, separate from the global iMessage switch and
+/// SMS/RCS conversation support.
+pub const ENV_SMS_SEND_ENABLED: &str = "AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED";
+
+pub fn sms_send_enabled() -> bool {
+    parse_flag(std::env::var(ENV_SMS_SEND_ENABLED).ok().as_deref())
+}
+
 /// How often the daemon polls the bundle and drafts reply cards (#1306).
 pub const ENV_POLL_SECS: &str = "AUGMENTAGENT_IMESSAGE_POLL_SECS";
 pub const DEFAULT_POLL_SECS: u64 = 30 * 60;
@@ -129,6 +137,19 @@ mod tests {
             assert_eq!(send_enabled(), want, "{raw:?}");
         }
         std::env::remove_var(ENV_SEND_ENABLED);
+    }
+
+    #[test]
+    fn sms_send_switch_is_off_unless_explicitly_enabled() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        for (raw, want) in [(None, false), (Some("0"), false), (Some("yes"), true)] {
+            match raw {
+                Some(v) => std::env::set_var(ENV_SMS_SEND_ENABLED, v),
+                None => std::env::remove_var(ENV_SMS_SEND_ENABLED),
+            }
+            assert_eq!(sms_send_enabled(), want, "{raw:?}");
+        }
+        std::env::remove_var(ENV_SMS_SEND_ENABLED);
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

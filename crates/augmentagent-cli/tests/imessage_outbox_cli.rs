@@ -47,6 +47,7 @@ fn run(dir: &Path, enabled: bool, args: &[&str]) -> Output {
             "AUGMENTAGENT_IMESSAGE_SEND_ENABLED",
             if enabled { "1" } else { "0" },
         )
+        .env("AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED", "0")
         .arg("imessage")
         .args(args)
         .output()
@@ -158,6 +159,21 @@ fn claim_hands_out_nothing_while_kill_switch_is_off() {
         store.list_imessage_outbox(1).unwrap()[0].status.as_str(),
         "queued"
     );
+}
+
+#[test]
+fn claim_withholds_sms_when_disabled_without_blocking_imessage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = seed_queued(&dir.path().join("agent.db"), 2);
+    store
+        .with_conn(|c| c.execute("UPDATE imessage_outbox SET service = 'SMS' WHERE id = 1", []))
+        .unwrap();
+    let claimed: serde_json::Value = serde_json::from_str(&stdout(&run(
+        dir.path(), true, &["outbox", "claim", "--json"],
+    ))).unwrap();
+    assert_eq!(claimed["item"]["service"], "iMessage");
+    let rows = store.list_imessage_outbox(10).unwrap();
+    assert_eq!(rows.iter().find(|row| row.service == "SMS").unwrap().status.as_str(), "queued");
 }
 
 #[test]

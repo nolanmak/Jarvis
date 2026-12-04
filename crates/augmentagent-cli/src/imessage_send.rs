@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use augmentagent_approval_discord::ApprovalActionOutcome;
+use augmentagent_store::rusqlite::{params, OptionalExtension};
 use augmentagent_store::{
     ActionStatus, ActionWithEmail, ImessageOutboxItem, ImessageOutboxStatus, ImessageSendOutcome,
     NewImessageOutboxItem, Store, TriageResult,
@@ -26,6 +27,8 @@ pub(crate) struct ImessageSendConfig {
     pub send_enabled: bool,
     /// #2283 — SMS/RCS threads may be sent (`AUGMENTAGENT_IMESSAGE_SMS_ENABLED`).
     pub phone_services: bool,
+    /// SMS relay dispatch is separately opt-in.
+    pub sms_send_enabled: bool,
 }
 
 impl ImessageSendConfig {
@@ -34,6 +37,7 @@ impl ImessageSendConfig {
             bundle_dir: augmentagent_channel_imessage::ImessageConfig::load().map(|c| c.repo_dir),
             send_enabled: augmentagent_channel_imessage::send_enabled(),
             phone_services: augmentagent_channel_imessage::sms_enabled(),
+            sms_send_enabled: augmentagent_channel_imessage::config::sms_send_enabled(),
         }
     }
 }
@@ -97,6 +101,12 @@ impl ReplyApprover {
             self.imessage.phone_services,
         )
             .map_err(|e| format!("cannot send: {e}"))?;
+        if target.service == "SMS" && !self.imessage.sms_send_enabled {
+            return Err(format!(
+                "SMS sending is off; set {}=1 on the agent to enable it",
+                augmentagent_channel_imessage::config::ENV_SMS_SEND_ENABLED
+            ));
+        }
         // Keyed on the chat identifier for groups too, so owner defaults and
         // denials apply the same way (#1738); the guid is only the target.
         match self.store.is_imessage_outbound_allowed(&target.conversation) {
@@ -152,6 +162,9 @@ impl ReplyApprover {
                 checked
             }
             ImessageClaim::Due { .. } | ImessageClaim::SendNow => {
+                if let Err(message) = self.imessage_preflight(&action) {
+                    return failed(message);
+                }
                 let (source, claimed) = match claim {
                     ImessageClaim::Due { now_ms } => (
                         "scheduled-send-engine",
@@ -400,6 +413,29 @@ pub(crate) fn complete(
     Ok(store.get_imessage_outbox(id)?.expect("row exists"))
 }
 
+fn claim_dispatchable_imessage_outbox(
+    store: &Store,
+    sms_send_enabled: bool,
+) -> anyhow::Result<Option<ImessageOutboxItem>> {
+    if sms_send_enabled {
+        return Ok(store.claim_imessage_outbox()?);
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = store.with_conn(|c| {
+        c.query_row(
+            "UPDATE imessage_outbox SET status = 'claimed', claimed_at_ms = ?1 \
+             WHERE id = (SELECT id FROM imessage_outbox WHERE status = 'queued' \
+                 AND service != 'SMS' \
+                 AND NOT EXISTS (SELECT 1 FROM owner_alert_texts WHERE outbox_id=imessage_outbox.id) \
+                 AND NOT EXISTS (SELECT 1 FROM owner_alert_digests WHERE outbox_id=imessage_outbox.id) \
+                 ORDER BY id LIMIT 1) AND status = 'queued' RETURNING id",
+            params![now],
+            |row| row.get(0),
+        ).optional()
+    })?;
+    Ok(id.map(|id| store.get_imessage_outbox(id)).transpose()?.flatten())
+}
+
 pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
     match op {
         OutboxOp::Heartbeat { error } => {
@@ -420,7 +456,7 @@ pub(crate) fn run_outbox(store: &Store, op: &OutboxOp) -> anyhow::Result<()> {
             let item = if augmentagent_channel_imessage::send_enabled() {
                 match store.claim_owner_alert_text(now)? {
                     Some(item) => Some(item),
-                    None => match store.claim_owner_alert_digest(now)? { Some(item)=>Some(item),None=>store.claim_imessage_outbox()? },
+                    None => match store.claim_owner_alert_digest(now)? { Some(item)=>Some(item),None=>claim_dispatchable_imessage_outbox(store, augmentagent_channel_imessage::config::sms_send_enabled())? },
                 }
             } else {
                 None
@@ -699,6 +735,7 @@ mod tests {
         approver.imessage = ImessageSendConfig {
             bundle_dir: Some(bundle),
             send_enabled,
+            sms_send_enabled: false,
             ..Default::default()
         };
         Fixture {
@@ -930,6 +967,33 @@ mod tests {
         let out = f.approver.run_approve(&id).await;
         assert!(matches!(out, ApprovalActionOutcome::Scheduled { .. }), "{out:?}");
         assert_eq!(status(&f.store, &id), "scheduled");
+        assert_eq!(outbox_len(&f.store), 0);
+    }
+
+    #[tokio::test]
+    async fn approve_sms_stays_pending_until_sms_dispatch_is_enabled() {
+        let mut f = fixture(true);
+        f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
+        let id = seed(&f.store, SMS_PHONE, "synthetic SMS");
+        let msg = failed_message(f.approver.run_approve(&id).await);
+        assert!(msg.contains("AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED"), "{msg}");
+        assert_eq!(status(&f.store, &id), "pending");
+        assert_eq!(outbox_len(&f.store), 0);
+
+        f.approver.imessage.sms_send_enabled = true;
+        assert!(matches!(f.approver.run_approve(&id).await, ApprovalActionOutcome::Approved));
+        let row = f.store.list_imessage_outbox(1).unwrap().remove(0);
+        assert_eq!((row.target.as_str(), row.service.as_str()), (SMS_PHONE, "SMS"));
+    }
+
+    #[tokio::test]
+    async fn scheduling_sms_checks_dispatch_before_claiming() {
+        let f = fixture(true);
+        f.store.allow_imessage_outbound(SMS_PHONE).unwrap();
+        let id = seed(&f.store, SMS_PHONE, "scheduled SMS");
+        let msg = failed_message(f.approver.run_schedule(&id, in_an_hour()).await);
+        assert!(msg.contains("AUGMENTAGENT_IMESSAGE_SMS_SEND_ENABLED"), "{msg}");
+        assert_eq!(status(&f.store, &id), "pending");
         assert_eq!(outbox_len(&f.store), 0);
     }
 
