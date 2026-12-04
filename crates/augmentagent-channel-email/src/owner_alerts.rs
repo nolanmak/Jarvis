@@ -127,6 +127,15 @@ pub async fn run_backfill<R: augmentagent_channel_core::Reasoner + 'static>(
     }
 }
 
+/// Where an assessed message lives: the owner-alert ID (`<platform>:<id>`) and
+/// the HTTP(S) link that opens it. Gmail derives both from the mailbox; other
+/// surfaces (Discord 1:1 DMs, #1648) supply their own.
+#[derive(Debug, Clone, Copy)]
+pub struct AlertSource<'a> {
+    pub id: &'a str,
+    pub url: &'a str,
+}
+
 pub fn persist_assessment(
     store: &Store,
     email: &Email,
@@ -139,6 +148,20 @@ pub fn persist_assessment_with_wiki(
     store: &Store,
     email: &Email,
     raw: &str,
+    wiki: Option<&std::path::Path>,
+    now: i64,
+) -> anyhow::Result<Option<String>> {
+    persist_assessment_for_source(store, email, raw, None, wiki, now)
+}
+/// Parse the `alert` field out of a triage response, persist whatever it
+/// supports under `source` (Gmail's own message when `None`) and mark the
+/// message assessed. One assessor serves every surface so validation,
+/// persistence and assessment state stay identical across channels.
+pub fn persist_assessment_for_source(
+    store: &Store,
+    email: &Email,
+    raw: &str,
+    source: Option<AlertSource<'_>>,
     wiki: Option<&std::path::Path>,
     now: i64,
 ) -> anyhow::Result<Option<String>> {
@@ -191,7 +214,7 @@ pub fn persist_assessment_with_wiki(
         .unwrap_or(600)
         * 1000;
     let id = plan
-        .map(|p| p.persist(store, email, &zone, now, delay))
+        .map(|p| p.persist(store, email, source, &zone, now, delay))
         .transpose()?;
     store.mark_owner_alert_assessed(&email.message_id, now)?;
     Ok(id)
@@ -328,30 +351,36 @@ impl AlertPlan {
         &self,
         store: &Store,
         email: &Email,
+        source: Option<AlertSource<'_>>,
         timezone: &str,
         now: i64,
         delay_ms: i64,
     ) -> anyhow::Result<String> {
-        let id = format!("gmail:{}", email.message_id);
-        let mut source = reqwest::Url::parse("https://mail.google.com/mail/u/0/")?;
-        if let Some(address) = store
-            .get_active_gmail_accounts()?
-            .into_iter()
-            .find(|a| Some(a.entity_id.as_str()) == email.account_entity_id.as_deref())
-            .map(|a| a.email)
-            .filter(|s| !s.is_empty())
-        {
-            source.query_pairs_mut().append_pair("authuser", &address);
-        }
-        source.set_fragment(Some(&format!(
-            "all/{}",
-            email.thread_id.as_deref().unwrap_or(&email.message_id)
-        )));
+        let (id, source_url) = match source {
+            Some(source) => (source.id.to_string(), source.url.to_string()),
+            None => {
+                let mut url = reqwest::Url::parse("https://mail.google.com/mail/u/0/")?;
+                if let Some(address) = store
+                    .get_active_gmail_accounts()?
+                    .into_iter()
+                    .find(|a| Some(a.entity_id.as_str()) == email.account_entity_id.as_deref())
+                    .map(|a| a.email)
+                    .filter(|s| !s.is_empty())
+                {
+                    url.query_pairs_mut().append_pair("authuser", &address);
+                }
+                url.set_fragment(Some(&format!(
+                    "all/{}",
+                    email.thread_id.as_deref().unwrap_or(&email.message_id)
+                )));
+                (format!("gmail:{}", email.message_id), url.to_string())
+            }
+        };
         let sender: String = email.from.chars().take(120).collect();
         let inserted = store.insert_owner_alert(
             &NewOwnerAlert {
                 id: &id,
-                source_url: source.as_str(),
+                source_url: &source_url,
                 sender: &sender,
                 action: &self.action,
                 reason: &self.reason,

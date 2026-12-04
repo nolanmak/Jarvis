@@ -9,6 +9,7 @@
 //! The digest scheduler (crate::digest) consumes digest-mode rows on its own
 //! daily tick.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +29,9 @@ use augmentagent_channel_core::prompt::{
 };
 use augmentagent_channel_core::reasoner::{draft_opts, triage_opts};
 use augmentagent_channel_core::Reasoner;
+use augmentagent_channel_email::owner_alerts::{
+    persist_assessment_for_source, prompt_context_with_wiki, AlertSource,
+};
 use augmentagent_store::{
     ActionStatus, ChannelSubscription, Email, Store, SubscriptionMode, TriageResult,
     NUDGE_INTERVAL_MS,
@@ -35,7 +39,7 @@ use augmentagent_store::{
 use augmentagent_wiki::IdentityIndex;
 
 use crate::api::{DiscordClient, DiscordError};
-use crate::types::Message;
+use crate::types::{DmChannel, Message};
 use crate::{PLATFORM, ACCOUNT_ENTITY_ID_PREFIX};
 
 /// Per-attachment download cap (200 KB). Discord uploads can be large; we
@@ -191,8 +195,10 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
             return Ok(outcome);
         }
 
+        let one_to_one = self.one_to_one_channel_ids(&subs).await;
         for sub in subs {
-            if let Err(e) = self.poll_subscription(&sub, &mut outcome).await {
+            let one_to_one_dm = one_to_one.contains(&sub.channel_id);
+            if let Err(e) = self.poll_subscription(&sub, one_to_one_dm, &mut outcome).await {
                 outcome.errors += 1;
                 error!(sub_id = %sub.id, channel_id = %sub.channel_id, "subscription poll failed: {e:#}");
             }
@@ -200,9 +206,38 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
         Ok(outcome)
     }
 
+    /// Channel ids Discord itself reports as 1:1 DMs (type 1) — the only
+    /// channels owner-alert assessment is admitted for. Group DMs (type 3)
+    /// and guild channels are excluded by this metadata, never by message
+    /// text or recipient count. A failed lookup yields an empty set, which
+    /// costs alerts for one tick and leaves triage untouched.
+    async fn one_to_one_channel_ids(
+        &self,
+        subs: &[ChannelSubscription],
+    ) -> HashSet<String> {
+        if !subs
+            .iter()
+            .any(|s| matches!(s.mode, SubscriptionMode::Priority))
+        {
+            return HashSet::new();
+        }
+        match self.client.list_dm_channels().await {
+            Ok(channels) => channels
+                .into_iter()
+                .filter(DmChannel::is_one_to_one)
+                .map(|c| c.id)
+                .collect(),
+            Err(e) => {
+                warn!("discord dm channel types unavailable; skipping owner-alert assessment: {e}");
+                HashSet::new()
+            }
+        }
+    }
+
     async fn poll_subscription(
         &self,
         sub: &ChannelSubscription,
+        one_to_one_dm: bool,
         outcome: &mut PollOutcome,
     ) -> anyhow::Result<()> {
         let messages = match self
@@ -248,7 +283,7 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
             }
             let mut msg = msg;
             self.inline_text_attachments(&mut msg).await;
-            if let Err(e) = self.handle_message(sub, msg, outcome).await {
+            if let Err(e) = self.handle_message(sub, msg, one_to_one_dm, outcome).await {
                 outcome.errors += 1;
                 error!(sub_id = %sub.id, "handle_message failed: {e:#}");
                 // Don't halt the whole subscription; stash progress below.
@@ -265,6 +300,7 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
         &self,
         sub: &ChannelSubscription,
         msg: Message,
+        one_to_one_dm: bool,
         outcome: &mut PollOutcome,
     ) -> anyhow::Result<()> {
         if augmentagent_approval_discord::phone::is_private_control(&msg.content) {
@@ -277,7 +313,9 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
         }
 
         match sub.mode {
-            SubscriptionMode::Priority => self.handle_priority(email, outcome).await,
+            SubscriptionMode::Priority => {
+                self.handle_priority(email, one_to_one_dm, outcome).await
+            }
             SubscriptionMode::Digest => {
                 outcome.digest_stored += 1;
                 // Leave triageResult NULL — the digest scheduler aggregates
@@ -419,13 +457,24 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
     async fn handle_priority(
         &self,
         email: Email,
+        one_to_one_dm: bool,
         outcome: &mut PollOutcome,
     ) -> anyhow::Result<()> {
         let wiki_hint = self.wiki_hint_for_sender(&email);
 
         // Triage
         let triage = triage_opts(self.config.wiki_root.clone());
-        let triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        let mut triage_prompt = triage_user_message(&email, &wiki_hint, "");
+        // Only a 1:1 DM is the owner's own inbound surface; group and guild
+        // chatter gets the unmodified triage prompt and no assessment.
+        if one_to_one_dm {
+            triage_prompt.push_str(&prompt_context_with_wiki(
+                &self.store,
+                &email,
+                self.config.wiki_root.as_deref(),
+                now_millis(),
+            )?);
+        }
         let raw = self.reasoner.call(&triage, &triage_prompt).await?;
         let decision = match parse_decision(&raw) {
             Ok(d) => d,
@@ -443,6 +492,10 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
                 return Err(e.into());
             }
         };
+
+        if one_to_one_dm {
+            self.assess_owner_alert(&email, &raw);
+        }
 
         match decision.decision {
             DecisionKind::Skip => {
@@ -851,6 +904,43 @@ impl<R: Reasoner + 'static> DiscordChannel<R> {
         }
     }
 
+    /// Persist whatever owner alert this 1:1 DM's triage response supports
+    /// (none for a missing or null `alert`). The triage outcome stands either
+    /// way — a failure only records bounded retry state, since the
+    /// owner-alert backfill loop covers mailboxes, not Discord.
+    fn assess_owner_alert(&self, email: &Email, raw: &str) {
+        let now = now_millis();
+        let id = format!("{PLATFORM}:{}", email.message_id);
+        let url = dm_message_url(email);
+        let source = AlertSource {
+            id: &id,
+            url: &url,
+        };
+        match persist_assessment_for_source(
+            &self.store,
+            email,
+            raw,
+            Some(source),
+            self.config.wiki_root.as_deref(),
+            now,
+        ) {
+            Ok(Some(alert_id)) => {
+                info!(message_id = %email.message_id, alert_id = %alert_id, "owner alert created from discord dm")
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(message_id = %email.message_id,
+                    "owner alert assessment failed; bounded retry recorded: {error:#}");
+                if let Err(e) = self
+                    .store
+                    .record_owner_alert_assessment_failure(&email.message_id, now)
+                {
+                    warn!(message_id = %email.message_id, "recording assessment failure failed: {e:#}");
+                }
+            }
+        }
+    }
+
     fn wiki_hint_for_sender(&self, email: &Email) -> String {
         let Some(index) = &self.identity_index else {
             return String::new();
@@ -918,6 +1008,16 @@ pub(crate) fn message_to_email(
         platform: PLATFORM.to_string(),
         kind: kind.to_string(),
     }
+}
+
+/// Canonical Discord link to a 1:1 DM message — the owner-alert source URL.
+/// `thread_id` carries the DM channel id (see [`message_to_email`]).
+fn dm_message_url(email: &Email) -> String {
+    format!(
+        "https://discord.com/channels/@me/{}/{}",
+        email.thread_id.as_deref().unwrap_or_default(),
+        email.message_id
+    )
 }
 
 /// Parse a Discord user id out of the `from` field shape
@@ -1047,6 +1147,9 @@ mod tests {
     /// pattern used in LinkedIn / Gmail channel tests.
     struct ScriptedReasoner {
         responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+        /// Every prompt the channel sent, so a test can prove what context
+        /// the triage call did (and did not) carry.
+        prompts: std::sync::Mutex<Vec<String>>,
     }
 
     impl ScriptedReasoner {
@@ -1055,7 +1158,16 @@ mod tests {
                 responses: std::sync::Mutex::new(
                     resps.into_iter().map(String::from).collect(),
                 ),
+                prompts: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        fn saw_owner_alert_context(&self) -> bool {
+            self.prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.contains("Owner-alert context"))
         }
     }
 
@@ -1071,6 +1183,7 @@ mod tests {
             if _opts.system_prompt.starts_with("You select evidence for a messaging draft") {
                 return Ok(r#"{"action":"ready","facts":[],"gaps":[]}"#.into());
             }
+            self.prompts.lock().unwrap().push(_user_message.to_string());
             let mut q = self.responses.lock().unwrap();
             Ok(q.pop_front()
                 .unwrap_or_else(|| r#"{"decision":"skip","reason":"stub"}"#.to_string()))
@@ -1146,6 +1259,15 @@ mod tests {
         (Arc::new(Store::open(file.path()).unwrap()), file)
     }
 
+    fn test_auth() -> crate::auth::DiscordAuth {
+        crate::auth::DiscordAuth {
+            user_id: "me".into(),
+            token: "t".into(),
+            super_properties_b64: "eyJvcyI6Ik1hYyJ9".into(),
+            user_agent: "test".into(),
+        }
+    }
+
     fn build_channel<R: Reasoner + 'static>(
         store: Arc<Store>,
         reasoner: Arc<R>,
@@ -1154,13 +1276,16 @@ mod tests {
         // DiscordClient::new needs tokio runtime-alive; give it a throwaway
         // auth. Tests don't actually invoke the client (we call
         // `handle_priority` directly), so network never gets touched.
-        let auth = crate::auth::DiscordAuth {
-            user_id: "me".into(),
-            token: "t".into(),
-            super_properties_b64: "eyJvcyI6Ik1hYyJ9".into(),
-            user_agent: "test".into(),
-        };
-        let client = Arc::new(DiscordClient::new(auth).unwrap());
+        let client = Arc::new(DiscordClient::new(test_auth()).unwrap());
+        build_channel_with_client(store, client, reasoner, approvals)
+    }
+
+    fn build_channel_with_client<R: Reasoner + 'static>(
+        store: Arc<Store>,
+        client: Arc<DiscordClient>,
+        reasoner: Arc<R>,
+        approvals: Arc<dyn ApprovalBroker>,
+    ) -> DiscordChannel<R> {
         disable_gh_for_tests();
         DiscordChannel::new(
             store,
@@ -1190,13 +1315,13 @@ mod tests {
         for mode in [SubscriptionMode::StoreOnly, SubscriptionMode::Digest, SubscriptionMode::Priority] {
             let private_sub = sub_with_mode(mode);
             for text in ["phone number verify 123456", "/PHONE NUMBER set +12025550123", "phone number verify"] {
-                ch.handle_message(&private_sub, sample_msg("private-phone", text), &mut outcome).await.unwrap();
+                ch.handle_message(&private_sub, sample_msg("private-phone", text), true, &mut outcome).await.unwrap();
             }
         }
         assert_eq!(outcome.store_only_stored, 0);
         let count: i64 = store.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM emails", [], |r| r.get(0))).unwrap();
         assert_eq!(count, 0);
-        ch.handle_message(&sub, sample_msg("ordinary", "hello"), &mut outcome).await.unwrap();
+        ch.handle_message(&sub, sample_msg("ordinary", "hello"), true, &mut outcome).await.unwrap();
         assert_eq!(outcome.store_only_stored, 1);
     }
 
@@ -1215,7 +1340,7 @@ mod tests {
         store.upsert_email(&email).unwrap();
 
         let mut outcome = PollOutcome::default();
-        ch.handle_priority(email, &mut outcome).await.unwrap();
+        ch.handle_priority(email, false, &mut outcome).await.unwrap();
 
         assert_eq!(outcome.priority_skipped, 1);
         assert_eq!(outcome.priority_awaiting_approval, 0);
@@ -1238,7 +1363,7 @@ mod tests {
         store.upsert_email(&email).unwrap();
 
         let mut outcome = PollOutcome::default();
-        ch.handle_priority(email, &mut outcome).await.unwrap();
+        ch.handle_priority(email, false, &mut outcome).await.unwrap();
 
         assert_eq!(outcome.priority_awaiting_approval, 1);
         assert_eq!(*counting.approvals.lock().unwrap(), 1);
@@ -1260,9 +1385,195 @@ mod tests {
         store.upsert_email(&email).unwrap();
 
         let mut outcome = PollOutcome::default();
-        ch.handle_priority(email, &mut outcome).await.unwrap();
+        ch.handle_priority(email, false, &mut outcome).await.unwrap();
 
         assert_eq!(outcome.priority_flagged, 1);
         assert_eq!(*counting.flags.lock().unwrap(), 1);
+    }
+
+    /// A concrete request with an explicit clock deadline, both quoted back as
+    /// evidence the way the shared triage system prompt asks for.
+    const DEADLINE_DM: &str =
+        "Can you please review the launch brief and send edits back by 4:00 pm on Friday?";
+    const DEADLINE_TRIAGE: &str = r#"{"decision":"flag","reason":"deadline on Friday","alert":{"action":"Review the launch brief and send edits back","request_evidence":"Can you please review the launch brief","reason":"The investor call depends on the brief","urgency":"high","consequence_evidence":"","due":"2099-05-01T16:00:00+00:00","deadline_evidence":"send edits back by 4:00 pm on Friday","meeting_id":null,"meeting_evidence":"","preparation":false}}"#;
+
+    fn assessed(store: &Store, message_id: &str) -> bool {
+        store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM owner_alert_assessments WHERE message_id=?1",
+                    [message_id],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+            > 0
+    }
+
+    fn assessment_attempts(store: &Store, message_id: &str) -> Option<i64> {
+        use augmentagent_store::rusqlite::OptionalExtension;
+        store
+            .with_conn(|c| {
+                c.query_row(
+                    "SELECT attempts FROM owner_alert_assessment_failures WHERE message_id=?1",
+                    [message_id],
+                    |r| r.get(0),
+                )
+                .optional()
+            })
+            .unwrap()
+    }
+
+    /// Triage one priority Discord message carrying the deadline fixture,
+    /// either as a 1:1 DM or as group/guild traffic with identical content.
+    async fn triage_deadline_message(
+        store: &Arc<Store>,
+        reasoner: &Arc<ScriptedReasoner>,
+        channel_id: &str,
+        message_id: &str,
+        one_to_one_dm: bool,
+        outcome: &mut PollOutcome,
+    ) {
+        let broker: Arc<dyn ApprovalBroker> = Arc::new(CountingBroker::default());
+        let ch = build_channel(Arc::clone(store), Arc::clone(reasoner), broker);
+        let sub = ChannelSubscription {
+            channel_id: channel_id.into(),
+            ..sub_with_mode(SubscriptionMode::Priority)
+        };
+        let mut msg = sample_msg(message_id, DEADLINE_DM);
+        msg.channel_id = channel_id.into();
+        let email = message_to_email(&msg, &sub, &ch.my_user_id);
+        store.upsert_email(&email).unwrap();
+        ch.handle_priority(email, one_to_one_dm, outcome)
+            .await
+            .unwrap();
+    }
+
+    /// The poll boundary admits a subscription for assessment only when
+    /// Discord itself types its channel as a 1:1 DM. Group DMs (type 3),
+    /// guild channels (absent from the DM listing) and an unavailable
+    /// listing all stay out.
+    #[tokio::test]
+    async fn only_channels_discord_types_as_dms_are_admitted_for_assessment() {
+        let subs = ["ch-dm", "ch-group", "ch-guild"]
+            .map(|channel_id| ChannelSubscription {
+                channel_id: channel_id.into(),
+                ..sub_with_mode(SubscriptionMode::Priority)
+            })
+            .to_vec();
+
+        let mut server = mockito::Server::new_async().await;
+        let _listing = server
+            .mock("GET", "/users/@me/channels")
+            .with_status(200)
+            .with_body(
+                r#"[{"id":"ch-dm","type":1,"recipients":[{"id":"u1","username":"dm-user"}]},
+                    {"id":"ch-group","type":3,"recipients":[]}]"#,
+            )
+            .create_async()
+            .await;
+        let (store, _file) = tmp_store();
+        let ch = build_channel_with_client(
+            store,
+            Arc::new(DiscordClient::with_base_url(test_auth(), server.url())),
+            Arc::new(ScriptedReasoner::new([])),
+            Arc::new(CountingBroker::default()),
+        );
+        assert_eq!(
+            ch.one_to_one_channel_ids(&subs).await,
+            HashSet::from(["ch-dm".to_string()])
+        );
+
+        let mut forbidden = mockito::Server::new_async().await;
+        let _denied = forbidden
+            .mock("GET", "/users/@me/channels")
+            .with_status(403)
+            .create_async()
+            .await;
+        let (store, _file) = tmp_store();
+        let ch = build_channel_with_client(
+            store,
+            Arc::new(DiscordClient::with_base_url(test_auth(), forbidden.url())),
+            Arc::new(ScriptedReasoner::new([])),
+            Arc::new(CountingBroker::default()),
+        );
+        assert!(ch.one_to_one_channel_ids(&subs).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn priority_dm_request_with_deadline_creates_discord_owner_alert() {
+        let (store, _file) = tmp_store();
+        let reasoner = Arc::new(ScriptedReasoner::new([DEADLINE_TRIAGE]));
+        let mut outcome = PollOutcome::default();
+        triage_deadline_message(&store, &reasoner, "ch-dm", "m-dm", true, &mut outcome).await;
+
+        assert_eq!(outcome.priority_flagged, 1);
+        assert!(store.is_email_complete("m-dm").unwrap());
+        assert!(reasoner.saw_owner_alert_context());
+        let alert = store
+            .owner_alert("discord:m-dm")
+            .unwrap()
+            .expect("owner alert for the DM");
+        assert_eq!(
+            alert.source_url,
+            "https://discord.com/channels/@me/ch-dm/m-dm"
+        );
+        assert!(assessed(&store, "m-dm"));
+    }
+
+    #[tokio::test]
+    async fn priority_group_and_guild_messages_create_no_owner_alert() {
+        let (store, _file) = tmp_store();
+        let reasoner = Arc::new(ScriptedReasoner::new([DEADLINE_TRIAGE, DEADLINE_TRIAGE]));
+        let mut outcome = PollOutcome::default();
+        for (channel_id, message_id) in [("ch-group", "m-group"), ("ch-guild", "m-guild")] {
+            triage_deadline_message(
+                &store,
+                &reasoner,
+                channel_id,
+                message_id,
+                false,
+                &mut outcome,
+            )
+            .await;
+            assert!(store.is_email_complete(message_id).unwrap());
+            assert!(store.owner_alert(&format!("discord:{message_id}")).unwrap().is_none());
+            assert!(!assessed(&store, message_id));
+        }
+        assert_eq!(outcome.priority_flagged, 2);
+        assert!(!reasoner.saw_owner_alert_context());
+    }
+
+    #[tokio::test]
+    async fn priority_dm_without_an_alert_is_assessed_without_creating_one() {
+        let (store, _file) = tmp_store();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"chit chat","alert":null}"#,
+            r#"{"decision":"skip","reason":"chit chat"}"#,
+        ]));
+        let mut outcome = PollOutcome::default();
+        for message_id in ["m-null", "m-missing"] {
+            triage_deadline_message(&store, &reasoner, "ch-dm", message_id, true, &mut outcome)
+                .await;
+            assert!(store.owner_alert(&format!("discord:{message_id}")).unwrap().is_none());
+            assert!(assessed(&store, message_id));
+        }
+        assert_eq!(outcome.priority_skipped, 2);
+    }
+
+    #[tokio::test]
+    async fn priority_dm_assessment_failure_records_bounded_retry_and_keeps_the_decision() {
+        let (store, _file) = tmp_store();
+        let reasoner = Arc::new(ScriptedReasoner::new([
+            r#"{"decision":"skip","reason":"chit chat","alert":{"action":42}}"#,
+        ]));
+        let mut outcome = PollOutcome::default();
+        triage_deadline_message(&store, &reasoner, "ch-dm", "m-bad", true, &mut outcome).await;
+
+        assert_eq!(outcome.priority_skipped, 1);
+        assert!(store.is_email_complete("m-bad").unwrap());
+        assert!(store.owner_alert("discord:m-bad").unwrap().is_none());
+        assert!(!assessed(&store, "m-bad"));
+        assert_eq!(assessment_attempts(&store, "m-bad"), Some(1));
     }
 }
