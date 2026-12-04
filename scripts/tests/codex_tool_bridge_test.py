@@ -603,6 +603,30 @@ class ToolPolicyTests(unittest.TestCase):
             with self.subTest(argv=argv),self.assertRaises(bridge.Denied):
                 policy.check_service_argv(argv)
 
+    def test_wiki_attach_is_admitted_only_for_a_wiki_writing_profile(self):
+        image=self.root/'owner-image.png'
+        image.write_bytes(b'synthetic')
+        command=f'augmentagent wiki attach {image} drivers-license'
+        wiki=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[str(self.root)],
+            'allowed_tools':['Read','Write','Edit','Bash(augmentagent wiki attach *)']})
+        argv=wiki.command_argv(command)
+        self.assertEqual(argv,['augmentagent','wiki','attach',str(image),'drivers-license'])
+        wiki.check_service_argv(argv)
+        for refused in [
+            ['augmentagent','wiki','attach',str(self.outside),'drivers-license'],
+            ['augmentagent','wiki','attach','.env','drivers-license'],
+            ['augmentagent','wiki','attach'],
+            ['augmentagent','wiki','migrate','--to','v2'],
+            ['augmentagent','wiki','attach',str(image),'drivers-license','--wiki-dir',str(self.outside.parent)],
+        ]:
+            with self.subTest(argv=refused),self.assertRaises(bridge.Denied):
+                wiki.check_service_argv(refused)
+        reader=bridge.Policy({'cwd':str(self.root),'read_roots':[str(self.root)],
+            'write_roots':[],'allowed_tools':['Read','Bash(augmentagent gmail *)']})
+        with self.assertRaisesRegex(bridge.Denied,'not permitted by this profile'):
+            reader.command_argv(command)
+
     @requires_sandbox
     def test_build_command_uses_disposable_workspace_and_syncs_safe_source_changes(self):
         fakebin=Path(self.temp.name)/'bin';fakebin.mkdir()
