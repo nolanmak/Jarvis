@@ -2,6 +2,7 @@
 
 mod approval_context;
 mod crm_cmd;
+mod crm_enrich;
 mod wiki_graph_memory;
 mod team_coverage;
 // #2284 — cross-channel owner-reply rule of the stale-approval sweep.
@@ -5188,7 +5189,16 @@ async fn main() -> Result<()> {
             max_issues,
         } => research::run_research(store, since_hours, post_discord, dry_run, max_issues).await,
         Cmd::RepoDocs { .. } => unreachable!("handled before database initialization"),
-        Cmd::Crm { op: CrmOp::Jobs(ref op) } => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        Cmd::Crm { op: CrmOp::Jobs(ref op) } => match op {
+            crm_cmd::CrmOp::Enrich { .. } => {
+                // A connection sync always precedes social-enrichment planning so
+                // matching never falls back to per-name LinkedIn searches.
+                let (broker, _) = build_broker(&cli, Arc::clone(&store), true).await?;
+                run_linkedin_connections_sync(&cli, Arc::clone(&store), broker, false, false).await?;
+                crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await
+            }
+            _ => crm_cmd::run(op, Arc::clone(&store), cli.wiki_dir.as_deref()).await,
+        },
         Cmd::Crm { .. } => unreachable!("crm mcp is handled before database initialization"),
         Cmd::Team { .. } => unreachable!("handled before database initialization"),
         Cmd::TeamCoverage { op } => team_coverage_cmd(&store, op),

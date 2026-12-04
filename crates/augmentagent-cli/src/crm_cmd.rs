@@ -8,8 +8,24 @@ use augmentagent_channel_core::crm_tags::{self, TagRunOpts};
 use augmentagent_store::Store;
 use clap::Subcommand;
 
+fn enrichment_cap_default() -> usize {
+    std::env::var("AUGMENTAGENT_CRM_ENRICH_DAILY_CAP")
+        .ok().and_then(|value| value.parse().ok()).unwrap_or(200).min(200)
+}
+
 #[derive(Subcommand, Debug)]
 pub enum CrmOp {
+    /// Plan bounded X-handle enrichment after LinkedIn connection sync (#2795).
+    /// Browser lookups remain disabled until the TabAgent backend is qualified.
+    Enrich {
+        /// Maximum eligible handles to plan (hard capped at 200).
+        #[arg(long, default_value_t = enrichment_cap_default())]
+        limit: usize,
+        /// Request live lookup. This local increment refuses it because no
+        /// authenticated TabAgent backend has been qualified yet.
+        #[arg(long)]
+        live: bool,
+    },
     /// Classify significant contacts into category tags with evidence (#2793).
     /// Writes `tags`, `tag_evidence` and `tags_computed` on person pages, never
     /// `tags_user`. Dry run unless `--apply`. Output lists public tags only;
@@ -37,6 +53,18 @@ pub enum CrmOp {
 
 pub async fn run(op: &CrmOp, store: Arc<Store>, wiki_dir: Option<&Path>) -> Result<()> {
     match op {
+        CrmOp::Enrich { limit, live } => {
+            anyhow::ensure!(!live, "live CRM enrichment is disabled until TabAgent access is qualified");
+            let wiki = wiki_dir.context("crm enrich needs --wiki-dir")?;
+            let candidates = crate::crm_enrich::candidates_from_wiki(wiki)?;
+            let report = crate::crm_enrich::run(
+                &candidates, (*limit).min(200), false, || Ok(()),
+                |_| unreachable!("disabled enrichment does not look up"),
+                |_| unreachable!("disabled enrichment does not write"),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
         CrmOp::Tags {
             apply,
             limit,
