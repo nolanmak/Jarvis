@@ -351,11 +351,13 @@ pub async fn resolve_action(
         "back_to_queue" => actions.back_to_queue(action_id).await,
         // #3234 — the Discord recovery button: restore a superseded draft.
         "recompose" => actions.recompose(action_id).await,
+        // #3234 — Decline on a calendar auto-accept notice.
+        "cal_decline" => actions.calendar_decline(action_id).await,
         _ => {
             return Err(OpError::new(
                 "bad_request",
                 "verb must be approve, skip, revise, schedule, send_now, cancel_schedule, \
-                 back_to_queue or recompose",
+                 back_to_queue, recompose or cal_decline",
             ))
         }
     };
