@@ -4307,6 +4307,16 @@ impl ParkReason {
     }
 }
 
+/// #3259: the Verification lines of an un-parked PR. A hosted-CI preflight
+/// is not a local gate pass, so the body says so instead of "passed".
+fn unparked_verification(local_gate_passed: bool) -> String {
+    if local_gate_passed {
+        "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".into()
+    } else {
+        "- Local CI gate: not run; hosted CI on the exact PR head decides".into()
+    }
+}
+
 /// Every path a unified diff touches, from its `diff --git` headers.
 fn touched_path_set(diff: &str) -> std::collections::BTreeSet<String> {
     diff.lines()
@@ -5492,18 +5502,36 @@ impl std::fmt::Display for CiInfrastructureDeferred {
 }
 impl std::error::Error for CiInfrastructureDeferred {}
 
+/// #3259: the builder's sandbox ran nothing, so nothing was compiled or
+/// tested. #3220-#3222 were published like this and failed hosted CI on
+/// compile errors one `cargo check` would have caught.
+fn builder_execution_unavailable(summary: &str) -> bool {
+    summary.contains("JARVIS_EXECUTION:supervisor_failure") || plan_proof::none_executed(summary)
+}
+
 impl CiGateResult {
+    /// #3259: a builder that could not execute anything is an infrastructure
+    /// deferral, whatever the gate said: `for_workflow` records the retry
+    /// (no attempt charged, candidate kept) and nothing is published.
+    fn require_builder_execution(self, summary: &str) -> Self {
+        if !builder_execution_unavailable(summary) { return self; }
+        CiGateResult(Err(anyhow::anyhow!(
+            "builder execution unavailable: the isolated build sandbox ran no command, so nothing was compiled or tested")))
+    }
+
     /// Outer errors stop the attempt. Only the inner code failure may enter a
     /// repair branch, after infrastructure and capacity have been ruled out.
     async fn for_workflow(self, workflow: &mut workflow::WorkflowGuard) -> Result<Result<()>> {
         let error=match self.0 {
             Ok(())=>{
                 workflow.verification_gate_passed(crate::autoship_workflow::VerificationDomain::Ci).await?;
+                workflow.set_local_ci_gate_passed(true);
                 return Ok(Ok(()));
             }
             Err(error)=>error,
         };
         if error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some() {
+            workflow.set_local_ci_gate_passed(false);
             // Publication can proceed. Do not clear infrastructure history or
             // record verification_gate_passed before GitHub has tested the head.
             return Ok(Ok(()));
@@ -5912,7 +5940,15 @@ async fn main_is_red(repo_root: &Path) -> std::result::Result<Option<RedMain>, b
     // Re-read hosted evidence on every observation: reruns can change the
     // verdict without a new commit. Never reuse the legacy local-gate cache.
     hosted_ci::main_status(repo_root).await.map_err(|error| {
-        warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        // #3260: a held answer repeats the last read inside its backoff;
+        // it was logged when read. A stale controller is named as such.
+        if error.downcast_ref::<hosted_ci::HeldMainRead>().is_some() {
+            tracing::debug!("main CI read held; yielding without local build: {error:#}");
+        } else if infra_failure_reason(&format!("{error:#}")) == Some("controller CI policy rollout pending") {
+            warn!("main CI not read; yielding until the autoship pin moves: {error:#}");
+        } else {
+            warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        }
         baseline_priority::Deferred::DiagnosticUnavailable
     })
 }
@@ -9638,7 +9674,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         // compiler/test output verbatim and repairs while budget remains. The
         // rounds come out of the same revise budget the review loop draws on,
         // so a run never spends more revision calls than it could before.
-        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.for_workflow(&mut workflow_guard).await?;
+        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;
         while let Err(gate_err) = &gate_result {
             if gate_err.is::<hosted_ci::MainPolicyReconciliation>() { break; }
             if workflow_guard.audit_logger().resource_capacity_seen() { return Err(gate_result.unwrap_err()); }
@@ -10478,7 +10514,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         (_, false) => "QA review (changes requested)",
     };
     let verification = park.as_ref().map_or_else(
-        || "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".to_string(),
+        || unparked_verification(workflow_guard.local_ci_gate_passed()),
         ParkReason::verification,
     );
     let pr_body = format!(
@@ -12733,6 +12769,8 @@ impl AttemptRecord {
 fn infra_failure_reason(text: &str) -> Option<&'static str> {
     const SIGNS: &[(&str, &str)] = &[
         ("acceptance infrastructure unavailable", "acceptance verifier infrastructure"),
+        // #3259 — the builder's isolated sandbox ran no command.
+        ("builder execution unavailable", "builder execution sandbox"),
         // #2572 — main moved its CI policy past the pinned controller.
         ("controller rollout pending", "controller CI policy rollout pending"),
         ("shared ci prerequisite unavailable", "shared CI environment prerequisite"),
@@ -22510,6 +22548,51 @@ mod iterate_not_delete_tests {
         assert!(matches!(parked,ParkReason::MainPolicyReconciliation(_)));
         assert!(parked.verification().contains("pending reviewed-main reconciliation"));
         assert!(!parked.headline().contains("repair budget"));
+    }
+
+    /// #3259: #3220-#3222 shipped with every proof line saying the sandbox
+    /// supervisor failed before any Cargo output.
+    const UNEXECUTED_PROOF: &str = "Fixed it.\n\nTEST-PROOF\ntest: tests::a\nred: unable to execute: isolated execution supervisor failed before Cargo output\ngreen: unable to execute: isolated execution supervisor failed before Cargo output\ntest: tests::b\nred: test tests::b ... FAILED\ngreen: Unable to execute: isolated execution supervisor failed\nEND-TEST-PROOF\n";
+
+    #[test]
+    fn builder_that_ran_nothing_is_detected() {
+        assert!(builder_execution_unavailable(UNEXECUTED_PROOF));
+        assert!(builder_execution_unavailable(
+            "cargo test failed: [runner=vm] JARVIS_EXECUTION:supervisor_failure The isolated execution supervisor failed."));
+        let mixed = UNEXECUTED_PROOF.replace("green: Unable to execute: isolated execution supervisor failed", "green: test tests::b ... ok");
+        assert!(!builder_execution_unavailable(&mixed), "one executed proof means the sandbox ran");
+        assert!(!builder_execution_unavailable("TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n"));
+        assert!(!builder_execution_unavailable("Fixed it with no proof block."));
+        assert!(!builder_execution_unavailable("TEST-PROOF: none (docs)"));
+        assert!(!builder_execution_unavailable("TEST-PROOF\nEND-TEST-PROOF\n"), "an empty block is a missing proof, not a sandbox failure");
+    }
+
+    #[test]
+    fn builder_that_ran_nothing_is_an_infrastructure_deferral_not_a_publication() {
+        for gate in [CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())), CiGateResult(Ok(()))] {
+            let error = gate.require_builder_execution(UNEXECUTED_PROOF).0.expect_err("must not reach publication");
+            assert!(error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_none(), "AwaitingHostedCi permits publication");
+            assert_eq!(infra_failure_reason(&format!("{error:#}")), Some("builder execution sandbox"));
+        }
+        let ran = "TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n";
+        let kept = CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).require_builder_execution(ran).0.unwrap_err();
+        assert!(kept.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some(), "an executed build keeps its gate result");
+        // The fresh build's first gate checks the builder before the gate
+        // result is consumed, so the deferral returns before `gh pr create`.
+        let body = run_once_src();
+        let first = body.find("let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;")
+            .expect("first gate must require builder execution");
+        assert!(first < body.find("\"pr\", \"create\"").expect("publication"));
+    }
+
+    #[test]
+    fn pr_body_does_not_claim_a_local_gate_pass_after_hosted_preflight() {
+        let hosted = unparked_verification(false);
+        assert!(!hosted.contains("gate: passed"), "{hosted}");
+        assert!(hosted.contains("Local CI gate: not run; hosted CI on the exact PR head decides"), "{hosted}");
+        assert!(unparked_verification(true).contains("Shared applicable local CI gate: passed"));
+        assert!(run_once_src().contains("|| unparked_verification(workflow_guard.local_ci_gate_passed()),"),
+            "the body must use the gate result this run actually observed");
     }
 
     #[test]

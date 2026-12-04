@@ -459,3 +459,25 @@ fn inbox_loop_messages_create_the_inbox_and_carry_controls() {
     assert_eq!(control.thread_id, INBOX_THREAD_ID);
     assert_eq!(control.loop_id, "loop-1");
 }
+
+/// #3236 — phone transcript parts go to their own app thread, once per key.
+#[test]
+fn phone_transcript_parts_land_once_in_the_phone_thread() {
+    use augmentagent_store::web_chat::PHONE_THREAD_ID;
+    let (_dir, store) = store();
+    assert!(store.web_post_phone_transcript("t1:owner", "Phone — you: hi").unwrap());
+    assert!(!store.web_post_phone_transcript("t1:owner", "Phone — you: hi").unwrap(), "a retried part is not posted twice");
+    assert!(store.web_post_phone_transcript("t1:agent", "Phone — Jarvis: hello").unwrap());
+    let thread = store.web_thread(PHONE_THREAD_ID).unwrap();
+    assert_eq!(thread.title, "Phone calls");
+    assert!(!thread.pinned, "transcripts are not the Inbox");
+    let texts: Vec<String> = store
+        .with_conn(|c| {
+            c.prepare("SELECT text FROM web_chat_messages WHERE thread_id = ?1 ORDER BY seq")?
+                .query_map([PHONE_THREAD_ID], |r| r.get(0))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(texts, ["Phone — you: hi", "Phone — Jarvis: hello"]);
+    assert!(store.web_post_phone_transcript("t2", " ").is_err());
+}

@@ -5,6 +5,7 @@
 
 import { INBOX_THREAD_ID } from "./inboxPush";
 import Database from "better-sqlite3";
+import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
 import type { IndexRow } from "./people.logic";
 
@@ -61,7 +62,7 @@ function toThread(row: ThreadRow): WebThread {
 }
 
 function isMissingTable(err: unknown): boolean {
-  return err instanceof Error && /no such table: (web_|message_index|wiki_touches)/.test(err.message);
+  return err instanceof Error && /no such table: (web_|message_index|wiki_touches|owner_alerts)/.test(err.message);
 }
 
 export class ReadDb {
@@ -174,6 +175,19 @@ export class ReadDb {
     );
   }
 
+  /** #3233: unresolved, unexpired owner alerts; critical first, then by due time. */
+  openOwnerAlerts(now: number): OwnerAlertRow[] {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT id, source_url, sender, action, reason, urgency, due_at_ms, timezone, state, snoozed_until_ms
+           FROM owner_alerts WHERE state != 'resolved' AND expires_at_ms > ?
+           ORDER BY urgency = 'critical' DESC, due_at_ms IS NULL, due_at_ms, created_at_ms LIMIT 50`,
+        )
+        .all(now) as OwnerAlertRow[],
+    );
+  }
+
   /** Watcher query: every web_turns row updated at or after `cursor`. */
   turnsUpdatedSince(cursor: number): Array<{ turn_id: string; thread_id: string; updated_at: number }> {
     return this.read([], () =>
@@ -202,6 +216,16 @@ export class ReadDb {
   }
 
   /** One turn, or null (#activity). */
+  /** The stored Jarvis answer for a turn, or null (attachment downloads re-read it). */
+  answerText(turnId: string): string | null {
+    return this.read(null, () => {
+      const row = this.db
+        .prepare(`SELECT text FROM web_chat_messages WHERE turn_id = ? AND role = 'jarvis'`)
+        .get(turnId) as { text: string } | undefined;
+      return row?.text ?? null;
+    });
+  }
+
   getTurn(turnId: string): (WebTurn & { thread_id: string }) | null {
     return this.read(null, () => {
       const row = this.db

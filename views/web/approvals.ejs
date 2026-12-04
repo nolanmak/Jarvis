@@ -24,6 +24,10 @@
     <div class="j-revise" hidden>
       <textarea name="note" class="j-input j-note" rows="2" placeholder="What should Jarvis change?" aria-label="What to change"></textarea>
       <button type="submit" name="verb" value="revise" class="j-btn-text j-btn-solid" data-busy-label="Revising…">Send revision</button>
+      <p class="j-schedule-label">Or refine in one tap</p>
+      <div class="j-schedule-presets">
+      <% refinePresets.forEach((p) => { %><button type="button" class="j-chip" name="preset" value="<%= p.id %>" hx-post="/web/approvals/<%= id %>" hx-vals='{"verb":"quick_refine"}' hx-disabled-elt="this"><%= p.label %></button><% }) %>
+      </div>
     </div>
     <div class="j-schedule" hidden>
       <p class="j-schedule-label">Send at (<%= zoneLabel %>)</p>
@@ -35,6 +39,10 @@
         <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
       </div>
     </div>
+    <details class="j-conv" id="conv-<%= a.id %>" hx-preserve>
+      <summary>Show conversation</summary>
+      <div class="j-conv-log" hx-get="/web/approvals/<%= id %>/conversation" hx-trigger="toggle from:closest details once" hx-swap="innerHTML"><p class="j-conv-note">Loading…</p></div>
+    </details>
   </form>
 <% }) %>
 <% if (scheduled.length) { %>
@@ -54,6 +62,23 @@
         <button type="submit" name="verb" value="send_now" class="j-btn-text j-btn-solid">Send now</button>
         <button type="submit" name="verb" value="back_to_queue" class="j-btn-text">Back to queue</button>
         <button type="submit" name="verb" value="cancel_schedule" class="j-btn-text j-btn-danger">Cancel</button>
+      </div>
+    </form>
+  <% }) %>
+  </section>
+<% } %>
+<% if (autoRsvps.length) { %>
+  <section class="j-scheduled" aria-label="Calendar auto-answers">
+    <h2 class="j-section">Calendar auto-answers</h2>
+  <% autoRsvps.forEach((r) => { %>
+    <form class="j-card" data-action-id="<%= r.id %>" hx-post="/web/approvals/<%= encodeURIComponent(r.id) %>" hx-target="#approvals" hx-swap="outerHTML" hx-disabled-elt="find button">
+      <div class="j-card-head">
+        <span class="j-tag">Calendar</span>
+        <time class="j-card-time" datetime="<%= new Date(r.createdAt).toISOString() %>"><%= shortTime(r.createdAt, now) %></time>
+      </div>
+      <div class="j-card-preview"><%- renderPlainText(r.draftBody || r.subject) %></div>
+      <div class="j-card-actions">
+        <button type="submit" name="verb" value="cal_decline" class="j-btn-text j-btn-danger" data-busy-label="Declining…">Decline</button>
       </div>
     </form>
   <% }) %>

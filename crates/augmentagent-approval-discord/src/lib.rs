@@ -61,6 +61,7 @@ pub use conversation_card::{dashboard_public_base, ConversationReader, Conversat
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
+pub use crm_cmd::{web_crm_reply, CRM_NO_WIKI, CRM_TEXT_USAGE};
 pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
@@ -99,7 +100,7 @@ pub use loops::{
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
-pub use presets::{Preset, MAX_REDRAFT_ITERATIONS, PRESETS};
+pub use presets::{redraft, refine as quick_refine, Preset, Refine, MAX_REDRAFT_ITERATIONS, PRESETS};
 // #1289 — what the Slack approval surface reuses unchanged from the Discord
 // card: the needs-input feedback shape and the Revise-result header.
 pub use layout::{fill_feedback, revise_result_prefix};

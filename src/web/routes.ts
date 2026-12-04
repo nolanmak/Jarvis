@@ -4,10 +4,11 @@
 // they throw DaemonError for every failure, and errors.ts maps it to HTTP.
 
 import { Router, type Request, type Response } from "express";
-import { getActions, getDb, getScheduledActions } from "../db";
+import { getActions, getDb, getScheduledActions, listAutoRsvps, type AutoRsvpRecord } from "../db";
 import type { ActionRecord, ScheduledActionRecord } from "../types";
 import * as daemon from "./daemonClient";
 import { DaemonError } from "./errors";
+import { isRefinePreset } from "./refinePresets";
 import { BrainGraphCache, webBrainGraph } from "./brainGraph";
 import { ChangeWatcher, type WatchEvent } from "./changeWatcher";
 import { fillApproval } from "./fillAsk";
@@ -27,6 +28,9 @@ const VERBS: readonly daemon.ApprovalVerb[] = [
   "send_now",
   "cancel_schedule",
   "back_to_queue",
+  "quick_refine",
+  "recompose",
+  "cal_decline",
 ];
 // UUID shape with version nibble 7 (D12: the browser mints UUIDv7 turn ids).
 export const TURN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -135,10 +139,37 @@ export function resolveLoopReminder(turnId: string, body: unknown): Promise<daem
   return daemon.loopResolve({ turn_id: turnId, verb });
 }
 
-export function listApprovals(): { actions: ActionRecord[]; scheduled: ScheduledActionRecord[] } {
+/** #3234 — a page of an approval's conversation; `before` is the previous page's cursor. */
+export function readConversation(actionId: string, before: unknown): Promise<daemon.ConversationPage> {
+  if (before === undefined || before === "") return daemon.conversationRead({ action_id: actionId });
+  const cursor = Number(before);
+  if (typeof before !== "string" || !/^-?\d+$/.test(before) || !Number.isSafeInteger(cursor)) {
+    throw badRequest("before must be an integer");
+  }
+  return daemon.conversationRead({ action_id: actionId, before: cursor });
+}
+
+const ALERT_VERBS: daemon.AlertVerb[] = ["ack", "snooze", "resolve"];
+
+/** #3233 — run an owner alert control through the daemon. */
+export function controlAlert(alertId: string, body: unknown): Promise<daemon.AlertResult> {
+  const verb = asBody(body).verb as daemon.AlertVerb;
+  if (!ALERT_VERBS.includes(verb)) throw badRequest("verb must be ack, snooze or resolve");
+  return daemon.alertControl({ alert_id: alertId, verb });
+}
+
+// #3234 — how far back the rail lists calendar auto-answers to Decline.
+const AUTO_RSVP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function listApprovals(): {
+  actions: ActionRecord[];
+  scheduled: ScheduledActionRecord[];
+  autoRsvps: AutoRsvpRecord[];
+} {
   return {
     actions: getActions({ status: "pending", limit: MAX_APPROVALS }),
     scheduled: getScheduledActions(MAX_APPROVALS),
+    autoRsvps: listAutoRsvps(Date.now() - AUTO_RSVP_WINDOW_MS),
   };
 }
 
@@ -151,6 +182,11 @@ export function resolveApproval(actionId: string, body: unknown): Promise<daemon
     if (!when) throw badRequest("schedule needs a send time");
     if (when.length > MAX_WHEN_CHARS) throw badRequest("send time is too long");
     return daemon.actionResolve({ action_id: actionId, verb, when });
+  }
+  if (verb === "quick_refine") {
+    const preset = optionalString(b, "preset")?.trim() ?? "";
+    if (!isRefinePreset(preset)) throw badRequest("Pick a refine preset.");
+    return daemon.actionResolve({ action_id: actionId, verb, preset });
   }
   const note = optionalString(b, "note");
   if (verb === "revise" && !note?.trim()) throw badRequest("revise needs a note");

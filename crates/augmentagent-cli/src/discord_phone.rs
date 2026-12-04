@@ -128,6 +128,11 @@ impl ConversationIo for DiscordPhoneIo {
         self.authorize(origin)?;
         phone_delivery::enqueue(&self.store, origin, key, text, SystemClock.now_ms())?;
         self.wake.notify_one();
+        // #3236 — the app gets the transcript too. Best-effort: Discord's
+        // durable outbox above is the record.
+        if let Err(error) = self.store.web_post_phone_transcript(key, text) {
+            tracing::warn!(key, "phone transcript app mirror failed: {error}");
+        }
         Ok(())
     }
     fn audit_context(&self, origin: &PhoneOrigin, turn_id: &str) -> AuditCtx {
@@ -212,6 +217,29 @@ mod tests {
             .outbound_sends_with_key_prefix(origin.owner.account(), "phone-mirror:", &[])
             .unwrap()
             .is_empty());
+    }
+    /// #3236 — an authorized transcript part also lands in the app's Phone
+    /// calls thread; a revoked one reaches neither.
+    #[tokio::test]
+    async fn mirrored_transcript_parts_also_land_in_the_app() {
+        use augmentagent_store::web_chat::PHONE_THREAD_ID;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
+        let origin = origin(&store);
+        let history = Arc::new(CountingHistory(AtomicUsize::new(0)));
+        let io = DiscordPhoneIo::new(store.clone(), history, None, 11, Arc::new(Notify::new())).unwrap();
+        io.mirror(&origin, "t1:owner", "Phone — you: hi").await.unwrap();
+        io.mirror(&origin, "t1:owner", "Phone — you: hi").await.unwrap();
+        store.unbind_surface_owner(origin.owner.account()).unwrap();
+        assert!(io.mirror(&origin, "t1:agent", "Phone — Jarvis: secret").await.is_err());
+        let texts: Vec<String> = store
+            .with_conn(|c| {
+                c.prepare("SELECT text FROM web_chat_messages WHERE thread_id = ?1")?
+                    .query_map([PHONE_THREAD_ID], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(texts, ["Phone — you: hi"]);
     }
     struct HangingTransport(Arc<Notify>);
     #[async_trait]
