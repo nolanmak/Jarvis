@@ -24,6 +24,9 @@
 //! | `no-progress`    | nothing auto-merged in N days; Alert when a provider hold persists (Oct 27–31, #1708) |
 //! | `draft-stale`    | a draft nobody will ever finish                     |
 //! | `review-held`    | #1037: a draft held, unbilled, waiting on a reviewer (was billed daily) |
+//! | `worker-down`    | #3199: worker-only host; the worker unit died (replaces `daemon-down` there) |
+//! | `controller-rollout-pending` | 2026-12-03: worker-only; main's CI policy passed the pin, verification deferred for hours (#3260) |
+//! | `worker-stalled` | 2026-12-03: worker-only; queued PRs, nothing built/repaired/published for 6 h (#3260) |
 //!
 //! Analysis is pure over [`HealthInputs`] so every rule is unit-tested
 //! against the shape of the incident it exists for; collection is a thin
@@ -74,6 +77,14 @@ const DISK_DROP_WINDOW_HOURS: f64 = 6.0;
 pub struct HealthInputs {
     pub now_or_epoch: Option<DateTime<Utc>>,
     pub daemon_active: bool,
+    /// #3199 — this host's role is `worker-only`: no local daemon, and the
+    /// worker unit is the liveness signal.
+    pub worker_only: bool,
+    /// #3199 — `augmentagent-autopr.service` is active. Read on worker-only.
+    pub worker_active: bool,
+    /// #3260 — `(first, last)` of the current run of `controller rollout
+    /// pending` deferrals in the worker's log.
+    pub rollout_pending: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// Last completed poll of a channel whose polling REQUIRES a reasoner
     /// call. This is the liveness signal for the whole LLM path.
     pub last_reasoner_poll: Option<DateTime<Utc>>,
@@ -341,7 +352,21 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         .map(|last| (now - last).num_days())
         .filter(|days| *days >= t.no_merge_days);
 
-    if !i.daemon_active {
+    // #3199 — a worker-only host runs no daemon: the worker unit is its
+    // liveness, with the same no-pile-on rule.
+    if i.worker_only {
+        if !i.worker_active {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "worker-down",
+                detail: "augmentagent-autopr.service is not active on this worker-only host".into(),
+                fix: "systemctl --user start augmentagent-autopr.service; then check \
+                      `systemctl --user status augmentagent-autopr.service` and stderr.log."
+                    .into(),
+            });
+            return out;
+        }
+    } else if !i.daemon_active {
         out.push(Finding {
             severity: Severity::Alert,
             code: "daemon-down",
@@ -352,9 +377,15 @@ pub fn analyze(i: &HealthInputs, t: &Thresholds) -> Vec<Finding> {
         return out;
     }
 
+    if i.worker_only {
+        out.extend(worker_stall_findings(i, t, now));
+    }
+
     if let Some(finding)=capacity_finding(i) {out.push(finding);}
 
-    if let Some(last) = i.last_reasoner_poll {
+    // #3199 — the reasoner-backed poll is the daemon's; a worker-only host
+    // never logs it.
+    if let Some(last) = i.last_reasoner_poll.filter(|_| !i.worker_only) {
         let age = mins_since(now, last);
         if age >= t.reasoner_silent_mins {
             out.push(Finding {
@@ -1002,6 +1033,75 @@ pub fn last_timestamp_with(log: &str, needle: &str) -> Option<DateTime<Utc>> {
         .and_then(line_timestamp)
 }
 
+/// #3260 — the phrase every `controller rollout pending` deferral carries
+/// (`self_improve_hosted_ci::CONTROLLER_ROLLOUT_PENDING`).
+const ROLLOUT_PENDING_NEEDLE: &str = "controller rollout pending";
+/// #3260 — verification held on a stale controller for this long is stuck.
+const ROLLOUT_PENDING_ALERT_MINS: i64 = 120;
+
+/// #3260 — `(first, last)` of the current run of rollout-pending lines. A
+/// gap longer than the freshness window ends a run; the deferral repeats
+/// at least every hour while it lasts.
+pub fn rollout_pending_streak(log: &str) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut streak: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    for at in log.lines().filter(|l| l.contains(ROLLOUT_PENDING_NEEDLE)).filter_map(line_timestamp) {
+        streak = match streak {
+            Some((first, last)) if (at - last).num_minutes() <= PROVIDER_HOLD_FRESH_MINS => Some((first, at.max(last))),
+            _ => Some((at, at)),
+        };
+    }
+    streak
+}
+
+/// #3260 — the worker-only host's stall rules. The worker can be alive and
+/// ticking while nothing ships: a controller behind main's CI policy defers
+/// every verification, and nothing else on this host says so.
+fn worker_stall_findings(i: &HealthInputs, t: &Thresholds, now: DateTime<Utc>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if let Some((first, last)) = i.rollout_pending {
+        let held = mins_since(now, first);
+        if mins_since(now, last) <= PROVIDER_HOLD_FRESH_MINS && held >= ROLLOUT_PENDING_ALERT_MINS {
+            out.push(Finding {
+                severity: Severity::Alert,
+                code: "controller-rollout-pending",
+                detail: format!(
+                    "verification has been deferred for {held} min (since {}) because origin/main's CI \
+                     policy is newer than the pinned controller's: controller rollout pending",
+                    first.format("%Y-%m-%d %H:%MZ")
+                ),
+                fix: "Move the autoship pin: `scripts/autoship-pin.sh status` shows it. With auto-advance \
+                      on, autoship-worker-update.log says why the updater has not moved it (AUTOSHIP PIN AUTO lines)."
+                    .into(),
+            });
+        }
+    }
+    if let Some(progress) = &i.workflow_progress {
+        let queued: Vec<_> = progress.events.iter().filter(|e| e.reason_code != "owner_paused").collect();
+        // Absent progress (never recorded) proves nothing, as in the
+        // per-workflow rule; the newest recorded progress across the queue
+        // is when this host last built, repaired or published anything.
+        let newest = queued.iter().map(|e| e.last_meaningful_progress_at_ms).filter(|at| *at > 0).max();
+        if let Some(newest) = newest {
+            let mins = (now.timestamp_millis() - newest) / 60_000;
+            if mins >= t.workflow_progress_stale_mins {
+                out.push(Finding {
+                    severity: Severity::Alert,
+                    code: "worker-stalled",
+                    detail: format!(
+                        "nothing has been built, repaired or published for {mins} min while {} queued \
+                         workflow(s) wait",
+                        queued.len()
+                    ),
+                    fix: "Read the worker's recent `auto-PR` and `deferred` lines in stderr.log; \
+                          `augmentagent autopr status` lists what is queued and why each waits."
+                        .into(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Typed admission/configuration reasons the worker reports when a build
 /// tick cannot start. Each names configuration, not a transient fault.
 const CONFIG_FAULT_MARKERS: [&str; 4] = [
@@ -1405,7 +1505,8 @@ fn workflow_metrics(config:&crate::autoship_deployment::WorkerWorkflowConfigurat
 }
 
 /// Gather everything the rules need from this box.
-pub async fn collect(repo_root: &Path) -> HealthInputs {
+pub async fn collect(repo_root: &Path, role: crate::autopr_host_role::HostRole) -> HealthInputs {
+    let worker_only = role == crate::autopr_host_role::HostRole::WorkerOnly;
     let now = Utc::now();
     let dir = state_dir();
     // #1413 — right after a rotation the live log is nearly empty; the tail
@@ -1457,6 +1558,9 @@ pub async fn collect(repo_root: &Path) -> HealthInputs {
     HealthInputs {
         now_or_epoch: Some(now),
         daemon_active: daemon_active(),
+        worker_only,
+        worker_active: worker_only && crate::platform::unit_is_active("augmentagent-autopr.service") == Some(true),
+        rollout_pending: rollout_pending_streak(&log),
         last_reasoner_poll: last_timestamp_with(&log, r#"poll complete channel="gmail""#),
         last_loop_line: last_timestamp_with(&log, "augmentagent::self_improve"),
         // #1030 — the loop logs this exact phrase when every provider cleared
@@ -1511,7 +1615,8 @@ pub async fn run(repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i
 /// about it) lives on another machine: say so, report nothing, exit 0. An
 /// invalid role refuses with `autopr-host-role-invalid`.
 async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, repo_root: &Path, notify: bool, json: bool) -> anyhow::Result<i32> {
-    if role? == crate::autopr_host_role::HostRole::DaemonOnly {
+    let role = role?;
+    if role == crate::autopr_host_role::HostRole::DaemonOnly {
         const REMOTE: &str = "auto-ship worker hosted remotely (daemon-only)";
         if json { println!("[]"); eprintln!("{REMOTE}"); } else { println!("{REMOTE}"); }
         return Ok(0);
@@ -1528,7 +1633,7 @@ async fn run_for_role(role: anyhow::Result<crate::autopr_host_role::HostRole>, r
         if let Err(error) = &result { cleanup_detail.push_str(&format!("cleanup failed: {error:#}")); }
         tracing::info!(result = ?result, cleanup = %cleanup_detail, "disk pressure reconciliation");
     }
-    let inputs = collect(repo_root).await;
+    let inputs = collect(repo_root, role).await;
     let mut findings = analyze(&inputs, &thresholds);
     if let Some(finding) = deployment_finding(&crate::autoship_deployment::inspect(repo_root).await) {
         findings.push(finding);
@@ -1910,6 +2015,9 @@ mod tests {
         HealthInputs {
             now_or_epoch: Some(t0()),
             daemon_active: true,
+            worker_only: false,
+            worker_active: false,
+            rollout_pending: None,
             last_provider_hold: None,
             last_config_fault: None,
             last_reasoner_poll: Some(t0() - Duration::minutes(4)),
@@ -2229,6 +2337,82 @@ mod tests {
         let f = analyze(&i, &Thresholds::default());
         assert_eq!(codes(&f), vec!["daemon-down"], "no pile-on once it is down");
         assert_eq!(f[0].fix, crate::platform::daemon_start_hint());
+    }
+
+    /// #3199 — a worker-only host has no daemon; its liveness is the worker.
+    #[test]
+    fn worker_only_checks_the_worker_unit_not_the_daemon() {
+        let i = HealthInputs { worker_only: true, worker_active: true, daemon_active: false, ..healthy() };
+        let f = analyze(&i, &Thresholds::default());
+        assert!(f.is_empty(), "a live worker with no local daemon is healthy: {f:?}");
+    }
+
+    #[test]
+    fn worker_only_dead_worker_is_the_only_thing_reported() {
+        let i = HealthInputs {
+            worker_only: true,
+            worker_active: false,
+            daemon_active: false,
+            free_gb_root: Some(0.1),
+            ..healthy()
+        };
+        let f = analyze(&i, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["worker-down"], "no pile-on once the worker is down");
+        assert_eq!(f[0].severity, Severity::Alert);
+        assert!(f[0].fix.contains("augmentagent-autopr.service"), "{}", f[0].fix);
+    }
+
+    #[test]
+    fn worker_only_skips_daemon_rules() {
+        let i = HealthInputs {
+            worker_only: true,
+            worker_active: true,
+            last_reasoner_poll: Some(t0() - Duration::hours(15)),
+            ..healthy()
+        };
+        assert!(analyze(&i, &Thresholds::default()).is_empty(), "the reasoner poll is the daemon's");
+    }
+
+    /// #3260 — verification deferred on `controller rollout pending` for
+    /// hours is a stuck worker: only a pin move cures it.
+    #[test]
+    fn worker_only_rollout_pending_over_two_hours_alerts() {
+        let stuck = HealthInputs {
+            worker_only: true,
+            worker_active: true,
+            rollout_pending: Some((t0() - Duration::hours(3), t0() - Duration::minutes(10))),
+            ..healthy()
+        };
+        let f = analyze(&stuck, &Thresholds::default());
+        assert_eq!(codes(&f), vec!["controller-rollout-pending"], "{f:?}");
+        assert_eq!(f[0].severity, Severity::Alert);
+        assert!(f[0].detail.contains("180 min"), "{}", f[0].detail);
+        assert!(f[0].fix.contains("autoship-pin.sh"), "{}", f[0].fix);
+        // Under two hours it is a rollout in progress, not a stall.
+        let brief = HealthInputs { rollout_pending: Some((t0() - Duration::minutes(90), t0())), ..stuck.clone() };
+        assert!(analyze(&brief, &Thresholds::default()).is_empty());
+        // A streak that ended long ago is history: the pin moved.
+        let over = HealthInputs { rollout_pending: Some((t0() - Duration::hours(9), t0() - Duration::hours(4))), ..stuck.clone() };
+        assert!(analyze(&over, &Thresholds::default()).is_empty());
+        // The combined host's output is unchanged.
+        let combined = HealthInputs { worker_only: false, ..stuck };
+        assert!(analyze(&combined, &Thresholds::default()).is_empty());
+    }
+
+    /// #3260 — the current run of rollout-pending lines: a gap longer than
+    /// the freshness window starts a new one.
+    #[test]
+    fn rollout_pending_streak_reads_the_current_run_of_deferrals() {
+        let log = "\
+2026-12-03T01:00:00Z WARN verification infrastructure deferred: controller rollout pending: old run
+2026-12-03T03:18:00Z WARN verification infrastructure deferred: controller rollout pending: origin/main no longer matches
+2026-12-03T03:20:00Z INFO augmentagent::self_improve: tick
+2026-12-03T04:00:00Z WARN verification infrastructure deferred: controller rollout pending: origin/main no longer matches
+2026-12-03T05:10:00Z WARN main CI not read: controller rollout pending: origin/main no longer matches
+";
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        assert_eq!(rollout_pending_streak(log), Some((at("2026-12-03T03:18:00Z"), at("2026-12-03T05:10:00Z"))));
+        assert_eq!(rollout_pending_streak("2026-12-03T03:20:00Z INFO tick\n"), None);
     }
 
     #[test]
