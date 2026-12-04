@@ -1019,6 +1019,26 @@ export function deleteConfig(key: string): void {
   getDb().prepare("DELETE FROM config WHERE key = ?").run(key);
 }
 
+// #3232: the last Inbox message seq the owner has seen, shared by every device.
+const INBOX_SEEN_KEY = "web_inbox_seen_seq";
+
+export function inboxSeenSeq(): number {
+  return Number(getConfig(INBOX_SEEN_KEY) ?? 0) || 0;
+}
+
+/** Moves the read point forward to `seq`; never back. */
+export function markInboxSeen(seq: number): void {
+  if (!Number.isSafeInteger(seq) || seq <= 0) return;
+  const now = Date.now();
+  getDb()
+    .prepare(
+      `INSERT INTO config (key, value, updatedAt) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)) AS TEXT),
+         updatedAt = excluded.updatedAt`,
+    )
+    .run(INBOX_SEEN_KEY, String(seq), now);
+}
+
 // --- Emails (ETL) ---
 
 import type { Email } from "./types";

@@ -207,7 +207,7 @@ pub fn model_for(kind: ProviderKind, tier: ModelTier) -> String {
         // above). The fast cell serves `ReasonerOpts::pinned(Fast, ..)`; the
         // Haiku presets still pin their own id.
         (ProviderKind::Claude, ModelTier::Quality) => crate::reasoner::OPUS_MODEL.into(),
-        (ProviderKind::Claude, ModelTier::Fast) => "claude-haiku-4-5-20251001".into(),
+        (ProviderKind::Claude, ModelTier::Fast) => "haiku".into(),
         (ProviderKind::Codex, ModelTier::Quality) => "gpt-5.6-terra".into(),
         (ProviderKind::Codex, ModelTier::Fast) => "gpt-5.6-luna".into(),
         (ProviderKind::Gemini, ModelTier::Quality) => "gemini-3.1-pro-preview".into(),

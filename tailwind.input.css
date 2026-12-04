@@ -121,6 +121,8 @@
   .j-menu-panel .j-icon { width: 18px; height: 18px; color: rgb(var(--j-muted)); }
 
   /* Sidebar */
+  .j-unread { flex: none; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: rgb(var(--j-solid));
+    color: #fff; font-size: 12px; font-weight: 600; line-height: 20px; text-align: center; }
   .j-search { position: relative; display: flex; align-items: center; margin: 10px 12px 4px; flex: none; }
   .j-search .j-icon { position: absolute; left: 12px; width: 18px; height: 18px; color: rgb(var(--j-faint)); pointer-events: none; }
   .j-search input, .j-input { width: 100%; height: 44px; font-size: 16px; border-radius: 10px; color: rgb(var(--j-fg));
@@ -230,6 +232,7 @@
     color: rgb(var(--j-muted)); background: rgb(var(--j-elev)); font-variant-numeric: tabular-nums; }
   .j-live-chip.is-error { color: rgb(var(--j-danger)); background: rgb(var(--j-danger) / .12); }
   .j-live-screen { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .j-live-screen[hidden] { display: none; }
   .j-live-frame { position: relative; border-radius: 10px; overflow: hidden; border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-elev));
     aspect-ratio: 16 / 10; max-height: 300px; }
   .j-live-frame img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; transition: opacity .25s; }
