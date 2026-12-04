@@ -4,6 +4,7 @@
 pub mod reply;
 
 use anyhow::{bail, Context, Result};
+use augmentagent_channel_imessage::conversation_view::{BundleConversationSource, BundleFlavor};
 use augmentagent_channel_imessage::{parse_entries, Conversation, MessageEntry};
 use augmentagent_store::{rusqlite::OptionalExtension, Email, Store};
 use chrono::DateTime;
@@ -193,6 +194,19 @@ pub fn email(conv: &Conversation, idx: usize, entry: &MessageEntry) -> Email {
     email
 }
 
+/// Conversation view over the archive (#3113): the whole chat, the owner's
+/// own messages included, each sender named the way the archive rows are.
+pub const VIEW_FLAVOR: BundleFlavor = BundleFlavor {
+    account: ACCOUNT,
+    thread_prefix: THREAD_PREFIX,
+    accepts: |c| c.service == "WhatsApp",
+    sender: display_sender,
+};
+
+pub fn conversation_source(root: impl Into<PathBuf>) -> BundleConversationSource {
+    BundleConversationSource::new(root, VIEW_FLAVOR)
+}
+
 pub fn poll_once(root: &Path, store: &Store) -> Result<Report> {
     let index: BTreeMap<String, Conversation> = serde_json::from_str(&std::fs::read_to_string(
         root.join("conversations/index.json"),
@@ -347,5 +361,88 @@ mod index_tests {
         assert_eq!(display_sender(&new, "111@lid"), "Ana <+14155550777>"); // pii-ok synthetic
         assert_eq!(display_sender(&new, "222@lid"), "222@lid", "unmapped lid stays raw");
         assert_eq!(display_sender(&new, "me"), "me");
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use augmentagent_channel_core::conversation_view::{ConversationSource, SourceRequest};
+    use augmentagent_store::conversation_context::parse_source_timestamp_ms;
+
+    const GROUP: &str = "120363000000000001@g.us";
+
+    fn archive() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let conv = dir.path().join("conversations");
+        std::fs::create_dir_all(conv.join("Club")).unwrap();
+        std::fs::create_dir_all(conv.join("Other")).unwrap();
+        std::fs::write(
+            conv.join("Club/messages.md"),
+            "### [2026-11-05T18:00:00+00:00] 111@lid\nanyone free saturday?\n\n\
+             ### [2026-11-05T18:02:00+00:00] me\nI am\n\n\
+             ### [2026-11-05T18:03:00+00:00] 222@lid\n[attachment: audio/ogg note.opus]\n",
+        )
+        .unwrap();
+        std::fs::write(conv.join("Other/messages.md"), "### [2026-11-05T18:00:00+00:00] me\nhi\n").unwrap();
+        std::fs::write(
+            conv.join("index.json"),
+            r#"{
+              "120363000000000001@g.us": {"identifier": "120363000000000001@g.us", "dir": "Club",
+                "title": "Club", "service": "WhatsApp", "participants": ["111@lid", "222@lid"],
+                "participant_names": {"111@lid": "Ana"}, "identity": {"111@lid": "+15555550177"}},
+              "+15555550100": {"identifier": "+15555550100", "dir": "Other", "title": "Text",
+                "service": "iMessage", "participants": ["+15555550100"]}
+            }"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    fn request(thread: &str, before_ms: i64, limit: usize) -> SourceRequest {
+        SourceRequest {
+            platform: "whatsapp".into(),
+            account_id: Some(ACCOUNT.into()),
+            thread_id: format!("{THREAD_PREFIX}{thread}"),
+            trigger_message_id: String::new(),
+            before_ms,
+            limit,
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_chat_has_both_sides_named_like_the_stored_rows() {
+        let dir = archive();
+        let got = conversation_source(dir.path()).fetch(&request(GROUP, i64::MAX, 50)).await.unwrap();
+        let senders: Vec<_> = got.iter().map(|m| m.sender.as_str()).collect();
+        assert_eq!(senders, ["Ana <+15555550177>", "me", "222@lid"]);
+        assert_eq!(got.iter().map(|m| m.from_me).collect::<Vec<_>>(), [false, true, false]);
+        assert_eq!(got[2].body, "[audio]");
+        // Ids match the archive rows (`email`), so live and stored merge.
+        let conv: BTreeMap<String, Conversation> = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("conversations/index.json")).unwrap(),
+        )
+        .unwrap();
+        let entries = parse_entries(
+            &std::fs::read_to_string(dir.path().join("conversations/Club/messages.md")).unwrap(),
+        );
+        let row = email(&conv[GROUP], 1, &entries[1]);
+        assert_eq!(got[1].message_id, row.message_id);
+        assert_eq!(got[0].sender, email(&conv[GROUP], 0, &entries[0]).from);
+    }
+
+    #[tokio::test]
+    async fn archive_pages_by_before_and_keeps_scope() {
+        let dir = archive();
+        let src = conversation_source(dir.path());
+        let before = parse_source_timestamp_ms("2026-11-05T18:03:00+00:00").unwrap();
+        let got = src.fetch(&request(GROUP, before, 1)).await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].body, "I am");
+        // A non-WhatsApp chat in the same index is not this source's.
+        assert!(src.fetch(&request("+15555550100", i64::MAX, 50)).await.unwrap().is_empty());
+        let mut live_account = request(GROUP, i64::MAX, 50);
+        live_account.account_id = Some("whatsapp:device:15555550100".into());
+        assert!(src.fetch(&live_account).await.unwrap().is_empty());
     }
 }

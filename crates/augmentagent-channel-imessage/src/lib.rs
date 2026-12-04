@@ -9,6 +9,7 @@
 
 pub mod bundle;
 pub mod config;
+pub mod conversation_view;
 pub mod draft_images;
 pub mod heic;
 pub mod page;
