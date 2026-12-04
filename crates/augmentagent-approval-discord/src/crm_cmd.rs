@@ -142,6 +142,69 @@ pub(crate) fn parse_crm(command: &CommandInteraction) -> Option<CrmSub> {
     }
 }
 
+/// Usage for the typed `/crm` form (the app has no slash-command picker).
+pub const CRM_TEXT_USAGE: &str = "\
+**/crm** - your contacts\n\
+`/crm who <name>` - one contact\n\
+`/crm drifting [days]` - strong contacts gone quiet\n\
+`/crm tag <name>: <tags>` - set your tags (commas or spaces)\n\
+`/crm stats` - totals";
+
+pub const CRM_NO_WIKI: &str = "The CRM needs a wiki directory (--wiki-dir).";
+
+/// The typed `/crm …` form: `None` when the text is not a `/crm` command,
+/// `Err(usage)` when it is one that does not parse.
+pub(crate) fn parse_crm_text(text: &str) -> Option<Result<CrmSub, &'static str>> {
+    let text = text.trim();
+    let head = text.get(..4)?;
+    if !head.eq_ignore_ascii_case("/crm") {
+        return None;
+    }
+    let rest = &text[4..];
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let rest = rest.trim();
+    let (verb, arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let arg = arg.trim();
+    let sub = match verb.to_ascii_lowercase().as_str() {
+        "who" if !arg.is_empty() => Some(CrmSub::Who(arg.to_string())),
+        "drifting" if arg.is_empty() => Some(CrmSub::Drifting(None)),
+        "drifting" => arg.parse().ok().map(|d| CrmSub::Drifting(Some(d))),
+        "stats" if arg.is_empty() => Some(CrmSub::Stats),
+        "tag" => arg.split_once(':').and_then(|(name, tags)| {
+            let (name, tags) = (name.trim(), split_tags(tags));
+            (!name.is_empty() && !tags.is_empty()).then(|| CrmSub::Tag { name: name.to_string(), tags })
+        }),
+        _ => None,
+    };
+    Some(sub.ok_or(CRM_TEXT_USAGE))
+}
+
+/// A `/crm …` typed in the owner's app: the owner audience, and a tag edit
+/// holds the same per-page lock as wiki ingest, as on Discord. `None` when
+/// the text is not a `/crm` command.
+pub async fn web_crm_reply(wiki_root: Option<std::path::PathBuf>, text: &str, today: NaiveDate) -> Option<String> {
+    let sub = match parse_crm_text(text)? {
+        Ok(sub) => sub,
+        Err(usage) => return Some(usage.to_string()),
+    };
+    let Some(root) = wiki_root else {
+        return Some(CRM_NO_WIKI.to_string());
+    };
+    let lock = write_target(&root, &sub);
+    let run = move || async move {
+        tokio::task::spawn_blocking(move || run_crm(&root, &sub, Audience::Owner, today))
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    };
+    let out = match lock {
+        Some(path) => augmentagent_wiki::with_page_lock(&path, run).await,
+        None => run().await,
+    };
+    Some(out.unwrap_or_else(|e| format!("The CRM command failed: {e}")))
+}
+
 pub(crate) fn split_tags(raw: &str) -> Vec<String> {
     raw.split(|c: char| c == ',' || c.is_whitespace())
         .map(str::trim)
@@ -329,6 +392,37 @@ mod tests {
             parent_id: parent,
             private_channel_id: Some(PRIVATE),
         }
+    }
+
+    #[test]
+    fn text_form_parses_each_subcommand() {
+        assert_eq!(parse_crm_text("hello"), None);
+        assert_eq!(parse_crm_text("/crmx who a"), None);
+        assert_eq!(parse_crm_text("/crm who Jordan Fixture"), Some(Ok(CrmSub::Who("Jordan Fixture".into()))));
+        assert_eq!(parse_crm_text("/crm drifting"), Some(Ok(CrmSub::Drifting(None))));
+        assert_eq!(parse_crm_text("/crm drifting 30"), Some(Ok(CrmSub::Drifting(Some(30)))));
+        assert_eq!(parse_crm_text("/CRM Stats"), Some(Ok(CrmSub::Stats)));
+        assert_eq!(
+            parse_crm_text("/crm tag Jordan Fixture: friend, family"),
+            Some(Ok(CrmSub::Tag { name: "Jordan Fixture".into(), tags: vec!["friend".into(), "family".into()] }))
+        );
+        for bad in ["/crm", "/crm help", "/crm who", "/crm tag Jordan", "/crm drifting soon", "/crm nope"] {
+            assert_eq!(parse_crm_text(bad), Some(Err(CRM_TEXT_USAGE)), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_reply_is_owner_audience_and_writes_tags() {
+        let d = wiki();
+        let root = Some(d.path().to_path_buf());
+        assert_eq!(web_crm_reply(root.clone(), "not crm", today()).await, None);
+        let who = web_crm_reply(root.clone(), "/crm who Jordan Fixture", today()).await.unwrap();
+        assert!(who.contains("romantic"), "owner sees private tags: {who}");
+        let tagged = web_crm_reply(root.clone(), "/crm tag Jordan Fixture: friend family", today()).await.unwrap();
+        assert!(tagged.starts_with("Tagged **Jordan Fixture**"), "{tagged}");
+        let page = std::fs::read_to_string(d.path().join("people/jordan-fixture.md")).unwrap();
+        assert!(page.contains("family"), "{page}");
+        assert_eq!(web_crm_reply(None, "/crm stats", today()).await.as_deref(), Some(CRM_NO_WIKI));
     }
 
     #[test]
