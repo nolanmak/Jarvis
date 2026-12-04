@@ -10,6 +10,7 @@
     <% g.items.forEach((t) => { %>
     <a class="j-thread" href="/?thread=<%= encodeURIComponent(t.id) %>"<% if (t.id === active) { %> aria-current="page"<% } %> data-title="<%= t.title.toLowerCase() %>">
       <span class="j-thread-title"><%= t.title %></span>
+      <% if (t.id === inboxId && inboxUnread > 0) { %><span class="j-unread" aria-label="<%= inboxUnread %> unread"><%= inboxUnread > 99 ? '99+' : inboxUnread %></span><% } %>
       <time class="j-thread-time" datetime="<%= new Date(t.updated_at).toISOString() %>"><%= shortTime(t.updated_at, now) %></time>
     </a>
     <% }) %>
