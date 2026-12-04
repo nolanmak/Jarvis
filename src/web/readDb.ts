@@ -3,6 +3,7 @@
 // web_* table reads as empty, because the dashboard may start before the
 // daemon has migrated.
 
+import { INBOX_THREAD_ID } from "./inboxPush";
 import Database from "better-sqlite3";
 import type { OwnerAlertRow } from "./alerts.logic";
 import type { TurnStatus, WebThread } from "./daemonClient";
@@ -128,6 +129,38 @@ export class ReadDb {
         .all(threadId, JSON.stringify(turnIds)) as WebTurn[];
       return { messages, turns };
     });
+  }
+
+  /** #3232: the newest message seq in the Inbox thread; 0 when it is empty. */
+  inboxMaxSeq(): number {
+    return this.read(0, () => {
+      const row = this.db
+        .prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM web_chat_messages WHERE thread_id = ?")
+        .get(INBOX_THREAD_ID) as { seq: number };
+      return row.seq;
+    });
+  }
+
+  /** #3232: how many Jarvis notices in the Inbox thread are past `seenSeq`. */
+  inboxUnread(seenSeq: number): number {
+    return this.read(0, () => {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS n FROM web_chat_messages WHERE thread_id = ? AND role = 'jarvis' AND seq > ?")
+        .get(INBOX_THREAD_ID, seenSeq) as { n: number };
+      return row.n;
+    });
+  }
+
+  /** #3232: Jarvis notices in the Inbox thread after `seq`, oldest first. */
+  inboxNoticesAfter(seq: number, limit = 50): Array<{ seq: number; text: string }> {
+    return this.read([], () =>
+      this.db
+        .prepare(
+          `SELECT seq, text FROM web_chat_messages
+           WHERE thread_id = ? AND role = 'jarvis' AND seq > ? ORDER BY seq LIMIT ?`,
+        )
+        .all(INBOX_THREAD_ID, seq, limit) as Array<{ seq: number; text: string }>,
+    );
   }
 
   /** Reminder controls on the given loop posts; none before the daemon has migrated. */
