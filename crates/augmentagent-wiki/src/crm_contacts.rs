@@ -39,6 +39,10 @@ const NOTES: &str = "Notes";
 const INTERACTIONS: &str = "Interactions";
 const MAX_NOTE_CHARS: usize = 2000;
 const MAX_BODY_CHARS: usize = 4000;
+/// Cap on a lead's `why`, which is a reason line, not a report.
+const MAX_WHY_CHARS: usize = 200;
+/// The classifier tag the lead scorer may add (#2794).
+pub const SHIP_LEAD_TAG: &str = "ship-lead";
 
 /// Who will see the output. Decides whether `romantic` exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,7 @@ pub enum CrmError {
     BadDate(String),
     BadKind(String),
     BadSlug(String),
+    BadShipLead(String),
     NotFound(String),
     Io(String),
 }
@@ -95,6 +100,7 @@ impl fmt::Display for CrmError {
                 "interaction kind `{k}` must be a short word (letters, digits, dashes)"
             ),
             Self::BadSlug(s) => write!(f, "`{s}` is not a person page slug"),
+            Self::BadShipLead(why) => write!(f, "ship_lead is not writable: {why}"),
             Self::NotFound(s) => write!(f, "no person page `{s}`"),
             Self::Io(e) => write!(f, "wiki io: {e}"),
         }
@@ -123,6 +129,48 @@ pub struct Event {
     pub kind: String,
 }
 
+/// A validated fit against one Ship Systems fleet offering, ready to write as
+/// `ship_lead:` (#2794). The scorer owns these four fields; the owner's
+/// `stage:` is theirs and [`set_ship_lead`] carries it over untouched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShipLead {
+    pub offering: String,
+    /// 0-1.
+    pub fit: f64,
+    pub why: String,
+    pub computed: String,
+}
+
+impl ShipLead {
+    /// A slug-shaped offering, a finite fit in 0-1, a non-empty `why` folded
+    /// onto one bounded line, and a `YYYY-MM-DD` stamp.
+    pub fn new(offering: &str, fit: f64, why: &str, computed: &str) -> Result<Self, CrmError> {
+        let bad = |why: String| Err(CrmError::BadShipLead(why));
+        let offering = offering.trim().to_string();
+        if offering.is_empty()
+            || offering.len() > 64
+            || !offering
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return bad(format!("`{offering}` is not an offering id"));
+        }
+        if !fit.is_finite() || !(0.0..=1.0).contains(&fit) {
+            return bad(format!("fit `{fit}` is not 0-1"));
+        }
+        let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        if why.is_empty() {
+            return bad("no reason given".into());
+        }
+        Ok(Self {
+            offering,
+            fit,
+            why: truncate_chars(&why, MAX_WHY_CHARS),
+            computed: valid_date(computed)?,
+        })
+    }
+}
+
 /// One person page, parsed.
 #[derive(Debug, Clone, Default)]
 pub struct Contact {
@@ -135,8 +183,14 @@ pub struct Contact {
     pub tags_user: Option<Vec<String>>,
     pub tag_evidence: BTreeMap<String, Vec<String>>,
     pub tags_computed: Option<String>,
+    /// Validated machine-owned Ship Systems fleet fit, if present.
+    pub ship_lead: Option<ShipLead>,
     /// What the person does (`roles:`), known values only. Independent of tags.
     pub roles: Vec<String>,
+    /// Orgs from `affiliations:` the person has not left (`until:` unset).
+    pub orgs: Vec<String>,
+    /// `crm_exclude:` marks the owner's own page, a bot or a service.
+    pub crm_exclude: bool,
     pub strength: Option<Strength>,
     pub cadence: Option<String>,
     pub close: Option<bool>,
@@ -395,7 +449,10 @@ pub fn parse_contact(path: &Path, src: &str) -> Option<Contact> {
         tags_user: get("tags_user").map(string_list),
         tag_evidence: get("tag_evidence").map(string_map).unwrap_or_default(),
         tags_computed: get("tags_computed").and_then(scalar),
+        ship_lead: get("ship_lead").and_then(parse_ship_lead),
         roles: crate::roles::known_roles(get("roles").map(string_list).unwrap_or_default()),
+        orgs: get("affiliations").map(current_orgs).unwrap_or_default(),
+        crm_exclude: get("crm_exclude").is_some(),
         strength: get("strength").and_then(parse_strength),
         cadence: get("cadence").and_then(scalar),
         close: get("close").and_then(Yaml::as_bool),
@@ -435,6 +492,28 @@ fn parse_strength(v: &Yaml) -> Option<Strength> {
         days_since_last: v.get("days_since_last").and_then(number).map(|n| n as i64),
         channels: v.get("channels").map(string_list).unwrap_or_default(),
     })
+}
+
+/// Orgs from `affiliations: [{org, until}]` the person has not left.
+fn current_orgs(v: &Yaml) -> Vec<String> {
+    v.as_sequence()
+        .into_iter()
+        .flatten()
+        .filter(|a| a.get("until").and_then(scalar).is_none())
+        .filter_map(|a| a.get("org").and_then(scalar))
+        .collect()
+}
+
+/// Reject partial or malformed hand-written lead objects rather than exposing
+/// them as scored data. Offering recognition belongs to the configured catalog.
+fn parse_ship_lead(v: &Yaml) -> Option<ShipLead> {
+    ShipLead::new(
+        &v.get("offering").and_then(scalar)?,
+        v.get("fit").and_then(number)?,
+        &v.get("why").and_then(scalar)?,
+        &v.get("computed").and_then(scalar)?,
+    )
+    .ok()
 }
 
 fn number(v: &Yaml) -> Option<f64> {
@@ -725,20 +804,28 @@ pub fn set_tags_user(src: &str, tags: &[String], audience: Audience) -> Result<S
     if tags.iter().any(|t| !audience.allows(t)) {
         return Err(CrmError::RomanticOwnerOnly);
     }
-    let split = split_frontmatter(src);
     if audience == Audience::Shared {
-        let had_romantic = split
-            .as_ref()
-            .and_then(|s| serde_yaml_ng::from_str::<Yaml>(&src[s.yaml_start..s.yaml_end]).ok())
-            .and_then(|fm| fm.get("tags_user").map(string_list))
+        let had_romantic = front_value(src, "tags_user")
+            .map(|v| string_list(&v))
             .is_some_and(|v| v.iter().any(|t| t.trim().eq_ignore_ascii_case(ROMANTIC)));
         if had_romantic {
             tags.push(ROMANTIC.to_string());
         }
     }
-    let line = format!("tags_user: [{}]\n", tags.join(", "));
-    let Some(s) = split else {
-        return Ok(format!("---\n{line}---\n{src}"));
+    Ok(replace_front_key(
+        src,
+        "tags_user",
+        &format!("tags_user: [{}]\n", tags.join(", ")),
+    ))
+}
+
+/// Replace top-level `key` (and the indented or list lines it owns) with
+/// `line`, appending it when the page has no such key. Every other byte of
+/// the frontmatter and the body is preserved; a page without frontmatter gets
+/// one holding `line` alone.
+fn replace_front_key(src: &str, key: &str, line: &str) -> String {
+    let Some(s) = split_frontmatter(src) else {
+        return format!("---\n{line}---\n{src}");
     };
     let yaml = &src[s.yaml_start..s.yaml_end];
     let mut out_yaml = String::with_capacity(yaml.len() + line.len());
@@ -751,8 +838,8 @@ pub fn set_tags_user(src: &str, tags: &[String], audience: Audience) -> Result<S
             }
             skipping = false;
         }
-        if !replaced && is_top_key(l, "tags_user") {
-            out_yaml.push_str(&line);
+        if !replaced && is_top_key(l, key) {
+            out_yaml.push_str(line);
             replaced = true;
             skipping = true;
             continue;
@@ -763,14 +850,47 @@ pub fn set_tags_user(src: &str, tags: &[String], audience: Audience) -> Result<S
         if !out_yaml.is_empty() && !out_yaml.ends_with('\n') {
             out_yaml.push('\n');
         }
-        out_yaml.push_str(&line);
+        out_yaml.push_str(line);
     }
-    Ok(format!(
-        "{}{}{}",
-        &src[..s.yaml_start],
-        out_yaml,
-        &src[s.yaml_end..]
-    ))
+    format!("{}{}{}", &src[..s.yaml_start], out_yaml, &src[s.yaml_end..])
+}
+
+/// Write the scorer-owned `ship_lead:` object, and append the classifier
+/// `ship-lead` tag when `tag` is set (#2794).
+///
+/// Only those two keys change: an owner `stage:` inside `ship_lead` is
+/// carried over, `tags_user` is never touched, and a tag already on the page
+/// is never removed — a later run below the threshold leaves it alone.
+pub fn set_ship_lead(src: &str, lead: &ShipLead, tag: bool) -> String {
+    // A JSON string literal is also a YAML double-quoted scalar, so this
+    // escapes a `why` or `stage` holding `"`, `\` or `:` for the flow mapping.
+    let quoted = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let stage = front_value(src, "ship_lead")
+        .and_then(|v| v.get("stage").and_then(scalar))
+        .map(|s| format!(", stage: {}", quoted(&s)))
+        .unwrap_or_default();
+    let object = format!(
+        "ship_lead: {{offering: {}, fit: {:.2}, why: {}, computed: {}{stage}}}\n",
+        lead.offering,
+        lead.fit,
+        quoted(&lead.why),
+        lead.computed
+    );
+    let mut out = replace_front_key(src, "ship_lead", &object);
+    let mut tags = front_value(src, "tags")
+        .map(|v| string_list(&v))
+        .unwrap_or_default();
+    if tag && !tags.iter().any(|t| t == SHIP_LEAD_TAG) {
+        tags.push(SHIP_LEAD_TAG.to_string());
+        out = replace_front_key(&out, "tags", &format!("tags: [{}]\n", tags.join(", ")));
+    }
+    out
+}
+
+fn front_value(src: &str, key: &str) -> Option<Yaml> {
+    let s = split_frontmatter(src)?;
+    let fm = serde_yaml_ng::from_str::<Yaml>(&src[s.yaml_start..s.yaml_end]).ok()?;
+    fm.get(key).cloned()
 }
 
 fn is_top_key(line: &str, key: &str) -> bool {
