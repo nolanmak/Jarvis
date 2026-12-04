@@ -16,6 +16,7 @@ const WEB_COMMANDS: &[(&str, &str)] = &[
     ("/model [list | status | set <claude|codex|qwen|glm> [scope:default] | reset [scope:default]]", "model"),
     ("/search [status | list | provider <id|auto> [scope:default] | fetch <id|auto> [scope:default] | reset [scope:default]]", "search"),
     ("!loops [stop <PID> [--force] | stop --all]", "processes"),
+    ("!journal <text> | !journal done [title]", "journal"),
     ("help", "help"),
 ];
 
@@ -113,5 +114,8 @@ fn help() -> String {
             .map_or("", |command| command.description);
         lines.push(format!("• `{usage}` — {description}"));
     }
+    lines.push(format!("• `{CRM_USAGE}` — Look up, list or tag your contacts."));
     lines.join("\n")
 }
+
+const CRM_USAGE: &str = "/crm [who <name> | drifting [days] | tag <name>: <tags> | stats]";
