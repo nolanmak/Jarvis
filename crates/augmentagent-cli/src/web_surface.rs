@@ -303,11 +303,13 @@ pub async fn resolve_action(
         "send_now" => actions.send_now(action_id).await,
         "cancel_schedule" => actions.cancel_schedule(action_id).await,
         "back_to_queue" => actions.back_to_queue(action_id).await,
+        // #3234 — the Discord recovery button: restore a superseded draft.
+        "recompose" => actions.recompose(action_id).await,
         _ => {
             return Err(OpError::new(
                 "bad_request",
-                "verb must be approve, skip, revise, schedule, send_now, cancel_schedule or \
-                 back_to_queue",
+                "verb must be approve, skip, revise, schedule, send_now, cancel_schedule, \
+                 back_to_queue or recompose",
             ))
         }
     };
@@ -342,6 +344,13 @@ pub fn web_outcome_json(outcome: &ApprovalActionOutcome) -> Result<Value, OpErro
     let plain = |kind: &str, summary: String| Ok(json!({"kind": kind, "summary": summary}));
     match outcome {
         O::NotFound => Err(OpError::new("action_not_found", "no such action")),
+        // #3234 — a superseded draft says why, with Discord's #1199 copy, and
+        // whether Recompose can restore it.
+        O::AlreadyResolved { status, detail } if status == "superseded" => Ok(json!({
+            "kind": "superseded",
+            "summary": augmentagent_approval_discord::outcome::resolved_message(status, detail.as_deref()),
+            "recompose": augmentagent_approval_discord::outcome::offers_recompose(status, detail.as_deref()),
+        })),
         O::AlreadyResolved { status, .. } => Err(OpError::new(
             "already_resolved",
             format!("already resolved ({status})"),
