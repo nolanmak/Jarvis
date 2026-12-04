@@ -26,10 +26,12 @@ class Recorder:
 
 
 class Commands(unittest.TestCase):
-    def test_crate_change_runs_fmt_then_the_targeted_tests(self):
+    def test_crate_change_runs_the_targeted_tests_and_no_fmt_check(self):
+        # main is not rustfmt-clean and no CI check enforces it: a fmt step
+        # would fail every job on code the change never touched.
         run = Recorder()
         self.assertEqual(gate.check(['crates/core/src/lib.rs'], FIXTURE, run), 0)
-        self.assertEqual(run.calls[0], ['cargo', 'fmt', '--all', '--check'])
+        self.assertFalse([c for c in run.calls if c[:2] == ['cargo', 'fmt']], run.calls)
         tested = [c for c in run.calls if c[:2] == ['cargo', 'test']]
         self.assertTrue(tested, run.calls)
         self.assertIn('core', tested[0])
@@ -54,7 +56,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(run.calls, [])
 
     def test_a_failing_command_fails_the_gate_and_stops(self):
-        run = Recorder(fail_on='fmt')
+        run = Recorder(fail_on='cargo test')
         self.assertNotEqual(gate.check(['crates/core/src/lib.rs'], FIXTURE, run), 0)
         self.assertEqual(len(run.calls), 1)
 

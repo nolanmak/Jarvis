@@ -8,7 +8,8 @@ command is this script:
     python3 scripts/autoship-local-gate.py
 
 It tests what the hosted `targeted` check would (scripts/ci-targeted.py):
-the changed crates plus everything depending on them. For changes the
+the changed crates plus everything depending on them. There is no
+rustfmt step, matching CI (main is not rustfmt-clean). For changes the
 planner sends to the full suites, ci-targeted's `test` step is a no-op, so
 this gate compiles the whole workspace instead: a change is never published
 without being compiled. Changed Python tests under scripts/tests also run.
@@ -63,7 +64,8 @@ def check(changed, crates, run=_run, exists=lambda p: (ROOT / p).exists()):
         print('autoship-local-gate: no changes; nothing to test')
         return 0
     env = {**os.environ, **targeted.TEST_ENV}
-    commands = [['cargo', 'fmt', '--all', '--check']]
+    # No rustfmt step: main is not rustfmt-clean and CI does not enforce it.
+    commands = []
     if plan['mode'] == 'targeted':
         commands += targeted.test_commands(plan['affected'])
     else:
