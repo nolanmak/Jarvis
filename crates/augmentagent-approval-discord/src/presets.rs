@@ -91,6 +91,62 @@ pub fn lookup(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
 
+/// What a quick-refine request came to (#3234). Shared by surfaces that
+/// take a preset id: the cap check, the canned feedback and the bookkeeping
+/// are the Discord select's.
+#[derive(Debug)]
+pub enum Refine {
+    UnknownPreset,
+    LimitReached,
+    Ran(crate::ApprovalActionOutcome),
+}
+
+/// Quick refine `action_id` with preset `preset_id`: refused past
+/// [`MAX_REDRAFT_ITERATIONS`], otherwise [`redraft`] with the preset's feedback.
+pub async fn refine(
+    store: &augmentagent_store::Store,
+    handler: &dyn crate::ApprovalActionHandler,
+    action_id: &str,
+    preset_id: &str,
+) -> Refine {
+    let Some(preset) = lookup(preset_id) else {
+        return Refine::UnknownPreset;
+    };
+    if store.redraft_count(action_id).unwrap_or(0) >= MAX_REDRAFT_ITERATIONS {
+        return Refine::LimitReached;
+    }
+    Refine::Ran(redraft(store, handler, action_id, preset.feedback, Some(preset.id)).await)
+}
+
+/// Revise with the bookkeeping every redraft records: the (original,
+/// feedback, revised) triple (#37) and the redraft counter with the preset
+/// used (#34). Recording is best-effort; the revise outcome is returned as is.
+pub async fn redraft(
+    store: &augmentagent_store::Store,
+    handler: &dyn crate::ApprovalActionHandler,
+    action_id: &str,
+    feedback: &str,
+    preset: Option<&str>,
+) -> crate::ApprovalActionOutcome {
+    let original = store
+        .get_action_with_email(action_id)
+        .ok()
+        .flatten()
+        .map(|a| a.action.draft_body.unwrap_or_default());
+    let outcome = handler.revise(action_id, feedback).await;
+    if let crate::ApprovalActionOutcome::Revised { draft, .. } = &outcome {
+        if let Some(original) = original.as_deref() {
+            if let Err(e) = store.record_revision_triple(action_id, original, feedback, draft) {
+                tracing::warn!(action_id, "redraft: could not record the triple: {e}");
+            }
+        }
+        if let Err(e) = store.record_redraft(action_id, preset) {
+            tracing::warn!(action_id, "redraft: record_redraft failed: {e}");
+        }
+    }
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
