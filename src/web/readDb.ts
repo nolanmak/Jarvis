@@ -140,6 +140,16 @@ export class ReadDb {
     });
   }
 
+  /** #3232: how many Jarvis notices in the Inbox thread are past `seenSeq`. */
+  inboxUnread(seenSeq: number): number {
+    return this.read(0, () => {
+      const row = this.db
+        .prepare("SELECT COUNT(*) AS n FROM web_chat_messages WHERE thread_id = ? AND role = 'jarvis' AND seq > ?")
+        .get(INBOX_THREAD_ID, seenSeq) as { n: number };
+      return row.n;
+    });
+  }
+
   /** #3232: Jarvis notices in the Inbox thread after `seq`, oldest first. */
   inboxNoticesAfter(seq: number, limit = 50): Array<{ seq: number; text: string }> {
     return this.read([], () =>
