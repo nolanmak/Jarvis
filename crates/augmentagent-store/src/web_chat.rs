@@ -19,6 +19,11 @@ const HISTORY_BYTES: usize = 16 * 1024;
 const DEFAULT_TITLE: &str = "New thread";
 /// Turn id prefix of a notice Jarvis posts outside any turn (#2876).
 const NOTICE_PREFIX: &str = "notice:";
+/// #3232 — the pinned thread that mirrors Discord-only notices (flags, digests,
+/// owner alerts, autonomy and trust notices) into the app. A fixed id shaped
+/// like the UUIDv7 thread ids, so every thread-id check accepts it.
+pub const INBOX_THREAD_ID: &str = "00000000-0000-7000-8000-000000000001";
+const INBOX_TITLE: &str = "Inbox";
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(
@@ -652,6 +657,26 @@ impl Store {
             Ok(())
         })?;
         Ok(turn_id)
+    }
+
+    /// #3232 — post a notice into the Inbox thread, creating it (pinned) on first
+    /// use. A new notice unarchives the inbox so it is seen, but keeps a title
+    /// the owner set. Returns the notice's turn id.
+    pub fn web_post_inbox(&self, text: &str) -> WebChatResult<String> {
+        if text.trim().is_empty() {
+            return Err(WebChatError::BadRequest("text is empty".into()));
+        }
+        let now = now_millis();
+        self.web_tx(|conn| {
+            conn.execute(
+                "INSERT INTO web_threads (id, title, title_set, created_at, updated_at, changed_at, pinned, archived)
+                 VALUES (?1, ?2, 1, ?3, ?3, ?3, 1, 0)
+                 ON CONFLICT(id) DO UPDATE SET archived = 0, changed_at = ?3 WHERE archived = 1",
+                params![INBOX_THREAD_ID, INBOX_TITLE, now],
+            )?;
+            Ok(())
+        })?;
+        self.web_post_notice(INBOX_THREAD_ID, text)
     }
 
     /// `thread.reset_session`: refused with `ThreadBusy` while the thread has
