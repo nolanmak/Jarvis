@@ -15,7 +15,7 @@ use serde_json::json;
 use crate::slack_approval_tests::{
     approver, pending_slack_reply, pending_slack_reply_numbered, send_mock, status, store,
 };
-use crate::web_surface::{resolve_action, web_outcome_json, web_send_at};
+use crate::web_surface::{refine_action, resolve_action, web_outcome_json, web_send_at};
 
 /// Stands in for the Discord bot's card surface: records redraw requests.
 struct DiscordCards(Mutex<Vec<(String, String)>>);
@@ -416,4 +416,70 @@ fn web_send_at_reads_presets_and_free_text_in_the_owner_zone() {
     assert!(web_send_at("in 1m", now).unwrap_err().contains("too soon"));
     assert!(web_send_at("in 90d", now).unwrap_err().contains("too far"));
     assert!(web_send_at("whenever", now).is_err());
+}
+
+/// Records the feedback each revise got and returns a fixed redraft, so quick
+/// refine can be checked without a model call.
+struct FakeRedrafter {
+    store: Arc<augmentagent_store::Store>,
+    feedback: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ApprovalActionHandler for FakeRedrafter {
+    async fn approve(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn revise(&self, action_id: &str, feedback: &str) -> ApprovalActionOutcome {
+        self.feedback.lock().unwrap().push(feedback.into());
+        let email = self.store.get_action_with_email(action_id).unwrap().unwrap().email;
+        ApprovalActionOutcome::Revised { email, draft: "Shorter draft.".into() }
+    }
+    async fn skip(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn is_resolved(&self, _: &str) -> bool {
+        false
+    }
+}
+
+/// #3234 — Quick refine from the app: the preset's canned feedback goes
+/// through revise with the Discord select's cap, counter and revision triple.
+#[tokio::test]
+async fn web_quick_refine_runs_the_preset_through_revise_with_the_cap() {
+    use augmentagent_approval_discord::{MAX_REDRAFT_ITERATIONS, PRESETS};
+    let (_d, store) = store();
+    let id = pending_slack_reply(&store);
+    let fake = FakeRedrafter { store: Arc::clone(&store), feedback: Mutex::default() };
+    let code = |r: Result<serde_json::Value, crate::web_surface_transport::OpError>| r.unwrap_err();
+
+    let refined = refine_action(&store, &fake, &id, Some("shorter")).await.unwrap();
+    assert_eq!(refined["outcome"]["kind"], "revised", "{refined}");
+    let shorter = PRESETS.iter().find(|p| p.id == "shorter").unwrap();
+    assert_eq!(*fake.feedback.lock().unwrap(), vec![shorter.feedback.to_string()]);
+    assert_eq!(store.redraft_count(&id).unwrap(), 1);
+    let (preset, triples): (Option<String>, i64) = store
+        .with_conn(|c| {
+            c.query_row(
+                "SELECT lastPresetId, (SELECT COUNT(*) FROM draft_revisions WHERE actionId = ?1) FROM actions WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(preset.as_deref(), Some("shorter"));
+    assert_eq!(triples, 2, "original and revised rows");
+
+    let unknown = code(refine_action(&store, &fake, &id, Some("explode")).await);
+    assert_eq!(unknown.code, "bad_request");
+    let missing = code(refine_action(&store, &fake, &id, None).await);
+    assert_eq!(missing.code, "bad_request");
+
+    store
+        .with_conn(|c| c.execute("UPDATE actions SET redraftCount = ?2 WHERE id = ?1", rusqlite::params![id, MAX_REDRAFT_ITERATIONS]))
+        .unwrap();
+    let capped = code(refine_action(&store, &fake, &id, Some("warmer")).await);
+    assert_eq!(capped.code, "bad_request");
+    assert!(capped.error.contains("limit"), "{}", capped.error);
+    assert_eq!(fake.feedback.lock().unwrap().len(), 1, "no revise past the cap or for a bad preset");
 }
