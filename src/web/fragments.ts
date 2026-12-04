@@ -13,6 +13,7 @@ import { cardRecipients } from "./cardRecipients.logic";
 import { rankPalette, type PaletteAction, type PalettePerson } from "./palette.logic";
 import type { ReadDb } from "./readDb";
 import { clockTime, logRows } from "./logView";
+import { REFINE_PRESETS } from "./refinePresets";
 import { formatSendTime, ownerZone, sendsIn, WEB_SCHEDULE_PRESETS, zoneAbbreviation } from "./sendTime.logic";
 import {
   cancelTurn,
@@ -122,6 +123,7 @@ function approvalsLocals(freshId?: string) {
   return {
     actions,
     scheduled,
+    refinePresets: REFINE_PRESETS,
     shortTime,
     now,
     renderPlainText,
@@ -281,7 +283,9 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     // #2816 — a preset chip posts `when`; the custom box posts `when_text`.
     const when = formText(req.body?.when) ?? formText(req.body?.when_text);
     const actionId = String(req.params.id);
-    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when });
+    // #3234 — a quick-refine chip posts `preset`.
+    const preset = formText(req.body?.preset);
+    const { outcome } = await resolveApproval(actionId, { verb: req.body?.verb, note, when, preset });
     const link = outcome.link && SAFE_LINK.test(outcome.link) ? outcome.link : undefined;
     // A revised card stays in the list with new text: mark it so it is
     // highlighted and scrolled into view instead of looking unchanged.
