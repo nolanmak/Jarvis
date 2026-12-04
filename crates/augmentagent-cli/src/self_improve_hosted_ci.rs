@@ -702,7 +702,25 @@ enum MainVerdict {
     /// Nothing usable yet: the head is pending and no recent ancestor
     /// completed green (a red ancestor may already be fixed at the head).
     Pending(String),
+    /// #3260: main's CI policy is newer than this controller's reviewed
+    /// policy, so no main commit can be read until the autoship pin moves.
+    RolloutPending(String),
 }
+
+/// #3260: the observation state for a main commit the reader refused
+/// because its CI policy no longer matches this controller's reviewed policy.
+const ROLLOUT_PENDING_STATE: &str = "rollout-pending";
+
+/// #3260: an answer repeated from inside a backoff window, not a new read.
+/// The caller logs a new read once and stays quiet for its repeats.
+#[derive(Debug)]
+pub(super) struct HeldMainRead(String);
+impl std::fmt::Display for HeldMainRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for HeldMainRead {}
 
 /// `observations` are `(sha, state)` newest first, starting at the head and
 /// stopping at the first completed run. `main` moves every 10–40 minutes and
@@ -717,6 +735,10 @@ fn decide_main(observations: &[(String, String)]) -> MainVerdict {
     match head_state.as_str() {
         "passed" => return MainVerdict::Green { observed: head.clone() },
         "failed" => return MainVerdict::Red,
+        // #3260: no ancestor's verdict stands in for a head this controller
+        // cannot read; only a pin move changes the answer.
+        ROLLOUT_PENDING_STATE => return MainVerdict::RolloutPending(format!(
+            "main head {head}: {CONTROLLER_ROLLOUT_PENDING}")),
         _ => {}
     }
     for (sha, state) in &observations[1..] {
@@ -731,6 +753,23 @@ fn decide_main(observations: &[(String, String)]) -> MainVerdict {
         }
     }
     MainVerdict::Pending(format!("head {head} {head_state}; no recently completed main commit"))
+}
+
+/// #3260: what one main commit's evidence says, as a `decide_main` state.
+/// The reader answers `unknown` with no head whenever it refuses a commit; the
+/// reason is kept so the yield names it, and a refusal because the commit's
+/// CI policy is newer than this controller's is its own state.
+fn observed_state(evidence: &Evidence, sha: &str) -> String {
+    if evidence.head == sha {
+        return evidence.state.clone();
+    }
+    if evidence.reason.contains("reviewed controller rollout required") {
+        return ROLLOUT_PENDING_STATE.into();
+    }
+    match evidence.reason.trim() {
+        "" => "unknown".into(),
+        reason => format!("unknown: {reason}"),
+    }
 }
 
 /// How many first-parent main commits to look back while the head is pending.
@@ -762,6 +801,9 @@ enum Held {
     /// The head is pending and a recent ancestor passed.
     InheritedGreen,
     Pending(String),
+    /// #3260: main's CI policy is past this controller's; see
+    /// [`MAIN_ROLLOUT_BACKOFF_START`].
+    RolloutPending(String),
 }
 
 static MAIN_WATCH: tokio::sync::Mutex<Option<MainWatch>> = tokio::sync::Mutex::const_new(None);
@@ -770,16 +812,25 @@ static MAIN_WATCH: tokio::sync::Mutex<Option<MainWatch>> = tokio::sync::Mutex::c
 /// every further read that finds the same head in the same state.
 const MAIN_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(30);
 const MAIN_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(240);
+/// #3260: while main's CI policy is past this controller's, only a pin move
+/// (which restarts the worker on a new build) can change the answer. Ask
+/// GitHub again after 15 minutes, doubling to an hour, instead of every 30 s.
+const MAIN_ROLLOUT_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const MAIN_ROLLOUT_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// A settled older commit is read again after this long: a re-run can still
 /// turn it green, but it is not worth a read on every poll of the head.
 const MAIN_SETTLED_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 impl MainWatch {
     fn hold(&mut self, held: Held, seen: String, now: std::time::Instant) {
+        let (start, cap) = match held {
+            Held::RolloutPending(_) => (MAIN_ROLLOUT_BACKOFF_START, MAIN_ROLLOUT_BACKOFF_CAP),
+            _ => (MAIN_BACKOFF_START, MAIN_BACKOFF_CAP),
+        };
         self.delay = if self.seen == seen && !self.delay.is_zero() {
-            (self.delay * 2).min(MAIN_BACKOFF_CAP)
+            (self.delay * 2).clamp(start, cap)
         } else {
-            MAIN_BACKOFF_START
+            start
         };
         self.seen = seen;
         self.held = Some(held);
@@ -808,10 +859,13 @@ pub(super) async fn main_status(root: &Path) -> Result<Option<RedMain>> {
 
 fn held_answer(watch: &MainWatch, now: std::time::Instant) -> Option<Result<Option<RedMain>>> {
     let wait = watch.retry_at?.checked_duration_since(now).filter(|wait| !wait.is_zero())?;
+    // #3260: a repeat is marked, so the caller logs each read once.
     Some(match watch.held.as_ref()? {
         Held::InheritedGreen => Ok(None),
-        Held::Pending(why) => Err(anyhow::anyhow!(
-            "GitHub main CI pending or unavailable: {why}; next read in {}s", wait.as_secs())),
+        Held::Pending(why) => Err(HeldMainRead(format!(
+            "GitHub main CI pending or unavailable: {why}; next read in {}s", wait.as_secs())).into()),
+        Held::RolloutPending(why) => Err(HeldMainRead(format!(
+            "{why}; next read in {}s", wait.as_secs())).into()),
     })
 }
 
@@ -844,8 +898,8 @@ async fn main_status_with(
         .as_str()
         .context("main head unavailable")?;
     let evidence = observe_with(root, gh, repository, None, Some(head)).await?;
-    let mut observations = vec![(head.to_owned(), if evidence.head == head { evidence.state.clone() } else { "unknown".into() })];
-    if !matches!(observations[0].1.as_str(), "passed" | "failed") {
+    let mut observations = vec![(head.to_owned(), observed_state(&evidence, head))];
+    if !matches!(observations[0].1.as_str(), "passed" | "failed" | ROLLOUT_PENDING_STATE) {
         if watch.lineage.as_ref().is_none_or(|(of, _)| of != head) {
             let (ok, raw, _) = run(
                 gh,
@@ -872,7 +926,7 @@ async fn main_status_with(
                     let (state, settled) = match older {
                         // A spent quota says nothing about the commit.
                         Ok(e) if e.head == *sha => (e.state, !e.active),
-                        Ok(e) => ("unknown".into(), !e.reason.to_ascii_lowercase().contains("rate limit")),
+                        Ok(e) => (observed_state(&e, sha), !e.reason.to_ascii_lowercase().contains("rate limit")),
                         Err(_) => ("unknown".into(), false),
                     };
                     if settled {
@@ -903,6 +957,10 @@ async fn main_status_with(
             bail!("GitHub main CI pending or unavailable: {why}")
         }
         MainVerdict::Red => watch.release(),
+        MainVerdict::RolloutPending(why) => {
+            watch.hold(Held::RolloutPending(why.clone()), seen, now);
+            bail!("{why}; next read in {}s", watch.delay.as_secs())
+        }
     }
     match evidence.state.as_str() {
         "failed" if evidence.head == head => {
@@ -1142,7 +1200,11 @@ elif '/compare/' in endpoint:
     print(json.dumps({{'status': 'ahead', 'behind_by': 0}}))
 elif '/contents/' in endpoint:
     path = endpoint.split('/contents/', 1)[1].split('?', 1)[0]
-    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(open({repo:?} + '/' + path, 'rb').read()).decode()}}))
+    body = open({repo:?} + '/' + path, 'rb').read()
+    # `policy-drift`: main changed its CI contract after this controller.
+    if (here / 'policy-drift').exists() and path == 'scripts/ci-contract.json':
+        body += b'\n'
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(body).decode()}}))
 elif '/actions/runs?' in endpoint:
     print(json.dumps({{'total_count': 0, 'workflow_runs': []}}))
 else:
@@ -1535,6 +1597,56 @@ else:
             MainVerdict::Pending(why) if why.contains("p1") && why.contains("failed")));
         assert!(matches!(decide_main(&obs(&[("h", "pending"), ("p1", "pending")])), MainVerdict::Pending(_)));
         assert!(matches!(decide_main(&[]), MainVerdict::Pending(_)));
+    }
+
+    /// #3260: a main whose CI policy is newer than this controller's reviewed
+    /// policy reads as `unknown` at every commit. That is a rollout wait with
+    /// one cure (move the pin), not "main CI unavailable".
+    #[test]
+    fn a_controller_policy_mismatch_is_rollout_pending_not_unknown() {
+        let stale = ROLLOUT_PENDING_STATE;
+        assert!(matches!(decide_main(&obs(&[("h", stale), ("p1", stale), ("p2", stale)])),
+            MainVerdict::RolloutPending(why) if why.contains("controller rollout pending") && why.contains('h')));
+        // An older green commit from before the policy change cannot vouch
+        // for a head this controller cannot read.
+        assert!(matches!(decide_main(&obs(&[("h", stale), ("p1", "passed")])), MainVerdict::RolloutPending(_)));
+        // Any other unknown names its cause instead of a bare "unknown".
+        assert!(matches!(decide_main(&obs(&[("h", "unknown: main source moved")])),
+            MainVerdict::Pending(why) if why.contains("main source moved") && why.contains("no recently completed main commit")));
+    }
+
+    /// #3260: the worker logged "GitHub main CI unavailable ... unknown; no
+    /// recently completed main commit" every 30 s for nine hours while main
+    /// was green: main had moved its CI policy past the pinned controller.
+    /// The read must name the rollout, and wait far longer than 30 s before
+    /// asking GitHub again, because only a pin move can change the answer.
+    #[tokio::test]
+    async fn main_past_the_controller_policy_names_the_rollout_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        // Its own repository: the worker-wide immutable-read cache must not
+        // answer with another test's (undrifted) policy digests.
+        main_lineage(dir.path(), '1', "23456789");
+        std::fs::write(dir.path().join("policy-drift"), "").unwrap();
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let error = main_status_with(dir.path(), &gh, "rollout/fixture", Some(5_000), start, &mut watch)
+            .await.err().expect("a controller behind main's CI policy cannot read main");
+        let text = format!("{error:#}");
+        assert!(text.contains(CONTROLLER_ROLLOUT_PENDING), "{text}");
+        assert!(!text.contains("no recently completed main commit"), "{text}");
+        assert_eq!(super::super::infra_failure_reason(&text), Some("controller CI policy rollout pending"), "{text}");
+        assert!(error.downcast_ref::<HeldMainRead>().is_none(), "a fresh read is logged: {text}");
+        drain_calls(&log);
+        // Ten minutes of 30 s ticks: the same named answer, no GitHub call,
+        // and each one marked as held so the caller does not re-log it.
+        for n in 1..20u32 {
+            let error = main_status_with(dir.path(), &gh, "rollout/fixture", Some(5_000), start + std::time::Duration::from_secs(30) * n, &mut watch)
+                .await.err().unwrap();
+            assert!(format!("{error:#}").contains("controller rollout pending"), "{error:#}");
+            assert!(error.downcast_ref::<HeldMainRead>().is_some(), "{error:#}");
+        }
+        assert_eq!(drain_calls(&log), Vec::<String>::new(), "no re-poll inside the rollout backoff");
     }
 
     async fn policy_git(root: &Path, args: &[&str]) -> String {
