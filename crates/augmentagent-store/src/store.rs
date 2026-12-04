@@ -118,8 +118,10 @@ pub struct SurfaceTurnState {
     pub resolution: Option<SurfaceTurnResolution>,
 }
 
-/// #2387 — where one durably queued Gmail compose stands. `Landed`, `GaveUp`
-/// and `Unknown` are terminal: a sweep never attempts them again.
+/// #2387 — where one durably queued Gmail compose stands. `Queued` is the
+/// only claimable state; `Retrying` is an attempt a worker owns until it
+/// records an outcome (#2553). `Landed`, `GaveUp` and `Unknown` are terminal:
+/// a sweep never attempts them again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeQueueStatus {
     Queued,
@@ -2942,9 +2944,10 @@ impl Store {
         conn.execute_batch(include_str!("linkedin_archive.sql"))?;
 
         // #2387 — durable Gmail compose queue: a compose parked when the
-        // in-loop 429 backoff (#1493) is exhausted. `retry_after` is both the
-        // next-attempt boundary and the lease deadline of an attempt in
-        // flight, so one row is never swept twice at once. Plus the receipt
+        // in-loop 429 backoff (#1493) is exhausted. `retry_after` is the
+        // next-attempt boundary of a `queued` row; `retrying` is ownership of
+        // an attempt in flight (#2553), so one row is never swept twice at
+        // once however long that attempt takes. Plus the receipt
         // that authorizes exactly one approval-card post per compose key. Mirrored
         // in Node's initDb; additive and idempotent. The CHECK stops a status
         // the sweep would not know whether to retry from reaching the file.
@@ -2994,30 +2997,34 @@ impl Store {
         Ok(guard.query_row(&sql, params![idem_key], row_to_compose_queue).optional()?)
     }
 
-    /// #2387 — rows a sweep may attempt at `now_ms`: queued or retrying with
-    /// their retry-after boundary reached, oldest first; never terminal rows.
+    /// #2387 — rows a sweep may attempt at `now_ms`: queued rows with their
+    /// retry-after boundary reached, oldest first; never terminal rows. #2553
+    /// — a `retrying` row belongs to the attempt that claimed it, so it is
+    /// never due again at any `now_ms`, however slow that attempt is; the
+    /// holder writing a retryable outcome is what requeues it.
     pub fn due_gmail_composes(&self, now_ms: i64) -> StoreResult<Vec<ComposeQueueRow>> {
         let guard = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = guard.prepare(&format!(
             "SELECT {COMPOSE_QUEUE_COLS} FROM gmail_compose_queue \
-             WHERE status IN ('queued', 'retrying') AND retry_after <= ?1 ORDER BY retry_after, idem_key"
+             WHERE status = 'queued' AND retry_after <= ?1 ORDER BY retry_after, idem_key"
         ))?;
         let rows = stmt.query_map(params![now_ms], row_to_compose_queue)?.collect::<rusqlite::Result<Vec<_>>>();
         Ok(rows?)
     }
 
-    /// #2387 — compare-and-swap a row into `retrying` for one attempt and
-    /// lease it for `lease_ms` by pushing `retry_after` to `now_ms +
-    /// lease_ms`. Only the caller holding the expected `(status, attempt)` of
-    /// a row that is actually due wins, so a sweeper reading the
-    /// `(retrying, attempt + 1)` state the winner just wrote still cannot take
-    /// a compose that is in flight — the lease holds the row out of
+    /// #2387 — compare-and-swap a `queued` row into `retrying` for one
+    /// attempt, pushing `retry_after` to `now_ms + lease_ms` as the earliest
+    /// boundary that attempt may re-park itself at. Only the caller holding
+    /// the expected `(status, attempt)` of a row that is actually due wins.
+    /// #2553 — `retrying` is ownership rather than a lease, so a sweeper
+    /// reading the `(retrying, attempt + 1)` state the winner just wrote
+    /// loses whatever the clock says: the row is out of
     /// [`Self::due_gmail_composes`] and out of reach of a competing claim
-    /// until it lapses, and a lapsed lease is what returns an attempt whose
-    /// process died to the rotation. `false` leaves the row untouched. A
-    /// terminal `expected` is rejected outright: no claim can revive a settled
-    /// compose, and a non-positive `lease_ms` is rejected because it would
-    /// leave the claimed row immediately reclaimable.
+    /// until its holder records an outcome, because a slow send that is still
+    /// in flight must not be authorized twice. `false` leaves the row
+    /// untouched. A terminal `expected` is rejected outright: no claim can
+    /// revive a settled compose, and a non-positive `lease_ms` is rejected
+    /// because it would hand the attempt a boundary already in the past.
     pub fn claim_gmail_compose(
         &self,
         idem_key: &str,
@@ -3036,7 +3043,8 @@ impl Store {
         let claimed = guard.execute(
             "UPDATE gmail_compose_queue \
              SET status = 'retrying', attempt = attempt + 1, retry_after = ?4 + ?5, updated_at = ?4 \
-             WHERE idem_key = ?1 AND status = ?2 AND attempt = ?3 AND retry_after <= ?4",
+             WHERE idem_key = ?1 AND status = ?2 AND status = 'queued' AND attempt = ?3 \
+               AND retry_after <= ?4",
             params![idem_key, expected.as_str(), expected_attempt, now_ms, lease_ms],
         )?;
         Ok(claimed == 1)
@@ -3044,12 +3052,15 @@ impl Store {
 
     /// #2387 — compare-and-swap a row to its outcome under the same
     /// `(status, attempt)` guard as [`Self::claim_gmail_compose`], but with no
-    /// due check: the lease holder settles its own row while that row is held
-    /// out of the rotation. A `retry_after_ms` of `None` keeps the stored
-    /// boundary — for a claimed row that is its lease deadline, so a re-park
-    /// that wants an earlier next attempt passes `Some`.
-    /// A terminal `expected` is rejected, so `landed`, `gave_up` and
-    /// `unknown` are the last word on a compose whatever `next` asks for.
+    /// due check: the owner of an attempt settles its own row while that row
+    /// is held out of the rotation. A `retry_after_ms` of `None` keeps the
+    /// stored boundary, so a re-park that wants a different next attempt
+    /// passes `Some`. A terminal `expected` is rejected, so `landed`,
+    /// `gave_up` and `unknown` are the last word on a compose whatever `next`
+    /// asks for. #2553 — `next` may not be `retrying`: ownership of an
+    /// attempt is granted only by [`Self::claim_gmail_compose`], so a
+    /// retryable failure hands the row back as `queued` at its chosen
+    /// boundary instead of leaving it owned by an attempt that is over.
     pub fn transition_gmail_compose(
         &self,
         idem_key: &str,
@@ -3060,6 +3071,12 @@ impl Store {
         now_ms: i64,
     ) -> StoreResult<bool> {
         reject_terminal_expectation(idem_key, expected)?;
+        if next == ComposeQueueStatus::Retrying {
+            return Err(StoreError::InvalidInput(format!(
+                "compose queue row {idem_key} cannot be transitioned into retrying; \
+                 only a claim takes ownership of an attempt"
+            )));
+        }
         let guard = self.conn.lock().expect("store mutex poisoned");
         let changed = guard.execute(
             "UPDATE gmail_compose_queue \
