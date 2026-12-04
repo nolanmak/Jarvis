@@ -252,6 +252,18 @@ mod tests {
             std::future::pending().await
         }
     }
+    /// #2873 — a queued transcript is also one dashboard inbox row per key.
+    #[test]
+    fn enqueued_transcript_writes_one_inbox_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
+        let origin = origin(&store);
+        phone_delivery::enqueue(&store, &origin, "call-1", "Caller asked about Friday", 0).unwrap();
+        phone_delivery::enqueue(&store, &origin, "call-1", "Caller asked about Friday", 0).unwrap();
+        let rows = store.web_notifications(10, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].kind.as_str(), rows[0].body.as_str()), ("phone", "Caller asked about Friday"));
+    }
     #[tokio::test]
     async fn worker_shutdown_preserves_inflight_send_for_recovery_without_resending() {
         let dir = tempfile::tempdir().unwrap();

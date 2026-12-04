@@ -178,6 +178,9 @@ impl WebSurface {
 #[async_trait]
 impl WebOps for WebSurface {
     async fn dispatch(&self, op: &str, mut args: Value) -> Result<Value, OpError> {
+        if let Some(result) = crate::web_inbox::dispatch(&self.store, op, &args).await {
+            return result;
+        }
         if let Value::Object(fields) = &mut args {
             fields.insert("op".into(), Value::String(op.into()));
         }

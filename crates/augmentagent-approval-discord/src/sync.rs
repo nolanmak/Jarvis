@@ -243,6 +243,13 @@ impl ApprovalBroker for MultiSurfaceBroker {
         };
         discord.post_owner_alert(notice).await
     }
+    async fn refresh_owner_alert(&self,message_url:&str,alert:&augmentagent_store::owner_alerts::OwnerAlert)
+        ->Result<(),ApprovalError> {
+        match self.surfaces.iter().find(|(name,_)|*name=="discord") {
+            Some((_,discord))=>discord.refresh_owner_alert(message_url,alert).await,
+            None=>Ok(()),
+        }
+    }
     async fn post_approval(
         &self,
         action_id: &str,

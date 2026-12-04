@@ -91,6 +91,20 @@ pub fn enqueue(
         });
     }
     store.enqueue_outbound_batch(&sends, now_ms)?;
+    // #2873 — the dashboard inbox shows the transcript too, once per key.
+    let inbox_key = format!("phone:{}:{key}", origin.conversation.storage_key());
+    let row = augmentagent_store::web_notifications::NewWebNotification {
+        key: Some(&inbox_key),
+        kind: "phone",
+        title: "Phone transcript",
+        body: text,
+        actions: Vec::new(),
+        link: None,
+        reopen: false,
+    };
+    if let Err(error) = store.web_notify(&row, now_ms) {
+        tracing::warn!("dashboard inbox row for a phone transcript not written: {error}");
+    }
     Ok(())
 }
 pub async fn deliver_one(

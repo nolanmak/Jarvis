@@ -176,6 +176,18 @@ pub fn status_update(alert: &OwnerAlert, now: i64, embeds: &[Embed]) -> EditMess
         .components(controls(alert))
 }
 
+/// `(channel, message)` from the card link [`crate::ApprovalBroker::post_owner_alert`] returns.
+pub fn card_ids(message_url: &str) -> Option<(u64, u64)> {
+    let rest = message_url.strip_prefix("https://discord.com/channels/")?;
+    let mut parts = rest.split('/');
+    let (_guild, channel, message) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let id = |s: &str| s.parse::<u64>().ok().filter(|v| *v > 0);
+    Some((id(channel)?, id(message)?))
+}
+
 /// Owner identity must be checked by the transport before invoking this function.
 pub fn control(store: &Store, custom_id: &str, now: i64) -> anyhow::Result<String> {
     let Some(rest) = custom_id.strip_prefix("oa:") else {
@@ -310,6 +322,15 @@ pub async fn run(store: Arc<Store>, broker: Arc<dyn ApprovalBroker>, shutdown: C
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn card_ids_reads_the_link_post_owner_alert_returns() {
+        assert_eq!(card_ids("https://discord.com/channels/@me/12/34"), Some((12, 34)));
+        assert_eq!(card_ids("https://discord.com/channels/9/12/34"), Some((12, 34)));
+        assert_eq!(card_ids("https://discord.com/channels/9/12"), None);
+        assert_eq!(card_ids("https://discord.com/channels/9/12/34/5"), None);
+        assert_eq!(card_ids("https://example.test/channels/9/12/34"), None);
+        assert_eq!(card_ids("https://discord.com/channels/9/0/34"), None);
+    }
     #[test]
     fn notice_nonce_fits_discord_limit_for_any_notice_id() {
         let d = tempfile::tempdir().unwrap();

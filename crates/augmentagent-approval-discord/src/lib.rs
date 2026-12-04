@@ -227,6 +227,13 @@ pub trait ApprovalBroker: Send + Sync {
         -> Result<String,ApprovalError> {
         Err(ApprovalError::Discord("owner alerts are not supported by this broker".into()))
     }
+    /// #2873 — redraw the owner alert card at `message_url` (returned by
+    /// [`Self::post_owner_alert`]) after a decision taken on another surface.
+    /// The default has no card to redraw.
+    async fn refresh_owner_alert(&self, _message_url: &str, _alert: &augmentagent_store::owner_alerts::OwnerAlert)
+        -> Result<(),ApprovalError> {
+        Ok(())
+    }
     async fn post_approval(
         &self,
         action_id: &str,

@@ -325,6 +325,20 @@ impl ApprovalBroker for DiscordApprovalBroker {
             .map_err(|e|ApprovalError::Discord(e.to_string()))?;
         Ok(format!("https://discord.com/channels/{}/{}/{}",guild,self.channel_id,posted.id))
     }
+    /// #2873 — after a web decision, redraw the card the way a click on it does.
+    async fn refresh_owner_alert(&self,message_url:&str,alert:&augmentagent_store::owner_alerts::OwnerAlert)
+        ->Result<(),ApprovalError> {
+        let Some((channel,message))=crate::owner_alerts::card_ids(message_url) else {
+            return Err(ApprovalError::Discord(format!("not an owner alert card link: {message_url}")));
+        };
+        let channel=serenity::all::ChannelId::new(channel);
+        let posted=channel.message(&*self.http,serenity::all::MessageId::new(message)).await
+            .map_err(|e|ApprovalError::Discord(e.to_string()))?;
+        let update=crate::owner_alerts::status_update(alert,chrono::Utc::now().timestamp_millis(),&posted.embeds);
+        channel.edit_message(&*self.http,posted.id,update).await
+            .map_err(|e|ApprovalError::Discord(e.to_string()))?;
+        Ok(())
+    }
     async fn note_compose_activity(&self, action_id: &str, email: &Email) -> Result<(), ApprovalError> {
         match crate::note_compose_card(&self.http, self.channel_id, action_id).await {
             Ok(true) => Ok(()),

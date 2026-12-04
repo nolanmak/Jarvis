@@ -68,6 +68,11 @@ pub const EXEMPT_CARD_PATHS: &[(&str, &str, usize, Coverage)] = &[
     // Recompose repost an existing card.
     ("crates/augmentagent-cli/src/main.rs", PA, 1, W),
     ("crates/augmentagent-cli/src/main.rs", PAC, 2, REPOST),
+    // #2873 — the dashboard inbox broker wraps the surfaces broker inside the
+    // autonomy gate, so its card forwarding is below the decorator.
+    ("crates/augmentagent-cli/src/web_inbox.rs", PA, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAC, 1, BELOW),
+    ("crates/augmentagent-cli/src/web_inbox.rs", PAN, 1, BELOW),
 ];
 
 /// The markers that post a card.

@@ -1167,6 +1167,8 @@ impl Store {
         crate::phone::migrate(conn)?;
         crate::local_chat::migrate(conn)?;
         crate::web_chat::migrate(conn)?;
+        // #2873 — the dashboard notifications inbox.
+        crate::web_notifications::migrate(conn)?;
         // #1287 — live listener health reported by interactive surfaces.
         crate::surface_health::migrate(conn)?;
         // #1289 — approval-card pointers per surface.
