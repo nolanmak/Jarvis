@@ -417,3 +417,57 @@ fn web_send_at_reads_presets_and_free_text_in_the_owner_zone() {
     assert!(web_send_at("in 90d", now).unwrap_err().contains("too far"));
     assert!(web_send_at("whenever", now).is_err());
 }
+
+/// #3234 — a superseded draft is an outcome the owner can act on, with
+/// Discord's #1199 copy and its Recompose offer; other terminal states stay
+/// `already_resolved`.
+#[test]
+fn web_superseded_outcomes_carry_the_reason_and_the_recompose_offer() {
+    use augmentagent_approval_discord::outcome::resolved_message;
+    use ApprovalActionOutcome as O;
+    let superseded = |detail: Option<&str>| O::AlreadyResolved {
+        status: "superseded".into(),
+        detail: detail.map(Into::into),
+    };
+    let manual = "superseded by manual reply";
+    assert_eq!(
+        web_outcome_json(&superseded(Some(manual))).unwrap(),
+        json!({"kind": "superseded", "summary": resolved_message("superseded", Some(manual)), "recompose": true})
+    );
+    let empty = "superseded: no draft to approve (empty draft body)";
+    assert_eq!(web_outcome_json(&superseded(Some(empty))).unwrap()["recompose"], false);
+    assert_eq!(web_outcome_json(&superseded(None)).unwrap()["recompose"], false);
+    let sent = O::AlreadyResolved { status: "sent".into(), detail: None };
+    assert_eq!(web_outcome_json(&sent).unwrap_err().code, "already_resolved");
+}
+
+struct Recomposer(Mutex<Vec<String>>);
+
+#[async_trait]
+impl ApprovalActionHandler for Recomposer {
+    async fn approve(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn revise(&self, _: &str, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn skip(&self, _: &str) -> ApprovalActionOutcome {
+        unreachable!()
+    }
+    async fn is_resolved(&self, _: &str) -> bool {
+        false
+    }
+    async fn recompose(&self, action_id: &str) -> ApprovalActionOutcome {
+        self.0.lock().unwrap().push(action_id.into());
+        ApprovalActionOutcome::Recomposed
+    }
+}
+
+/// #3234 — Recompose from the app runs the Discord button's handler.
+#[tokio::test]
+async fn web_recompose_restores_a_superseded_draft_through_the_shared_handler() {
+    let handler = Recomposer(Mutex::default());
+    let out = resolve_action(&handler, "a-9", "recompose", None, None).await.unwrap();
+    assert_eq!(out["outcome"]["kind"], "recomposed");
+    assert_eq!(*handler.0.lock().unwrap(), vec!["a-9".to_string()]);
+}
