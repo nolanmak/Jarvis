@@ -216,6 +216,16 @@ export class ReadDb {
   }
 
   /** One turn, or null (#activity). */
+  /** The stored Jarvis answer for a turn, or null (attachment downloads re-read it). */
+  answerText(turnId: string): string | null {
+    return this.read(null, () => {
+      const row = this.db
+        .prepare(`SELECT text FROM web_chat_messages WHERE turn_id = ? AND role = 'jarvis'`)
+        .get(turnId) as { text: string } | undefined;
+      return row?.text ?? null;
+    });
+  }
+
   getTurn(turnId: string): (WebTurn & { thread_id: string }) | null {
     return this.read(null, () => {
       const row = this.db

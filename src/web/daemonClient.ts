@@ -31,7 +31,9 @@ export type ApprovalVerb =
   | "schedule"
   | "send_now"
   | "cancel_schedule"
-  | "back_to_queue";
+  | "back_to_queue"
+  // #3234 — restore a superseded draft (the Discord recovery button).
+  | "recompose";
 
 export interface ApprovalOutcome {
   kind: string;
@@ -40,6 +42,8 @@ export interface ApprovalOutcome {
   link?: string;
   local?: string;
   message?: string;
+  /** #3234 — on a `superseded` outcome: Recompose can restore the draft. */
+  recompose?: boolean;
 }
 
 export interface ThreadResult { thread: WebThread }

@@ -291,7 +291,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     const actionId = String(req.params.id);
     const { outcome } = await fillApproval(actionId, { answers: answersFromForm(req.body) });
     const freshId = outcome.kind === "revised" ? actionId : undefined;
-    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome });
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, actionId } });
   }));
 
   router.get("/web/approvals", handle((_req, res) => {
@@ -309,7 +309,7 @@ export function createFragmentRoutes(opts: FragmentRoutesOptions = {}): Router {
     // A revised card stays in the list with new text: mark it so it is
     // highlighted and scrolled into view instead of looking unchanged.
     const freshId = outcome.kind === "revised" ? actionId : undefined;
-    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link } });
+    res.render("web/approvals", { ...approvalsLocals(freshId), oob: true, outcome: { ...outcome, link, actionId } });
   }));
 
   router.get("/web/palette", handle((req, res) => {
