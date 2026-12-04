@@ -61,6 +61,8 @@ mod adoption_acceptance;
 mod adopted_execution;
 #[path = "self_improve_adoption.rs"]
 mod adoption;
+#[path = "self_improve_agent_claims.rs"]
+mod agent_claims;
 #[path = "self_improve_linked_claims.rs"]
 mod linked_claims;
 #[cfg(test)]
@@ -92,6 +94,12 @@ mod review_recovery_tests;
 mod review_recovery;
 #[path = "self_improve_nightly_review.rs"]
 mod nightly_review;
+#[path = "self_improve_stale_prs.rs"]
+mod stale_prs;
+/// `augmentagent stale-pr-sweep`: finish pull requests nobody is working.
+pub async fn stale_pr_sweep(repo_root: &Path, dry_run: bool, only: Option<u64>) -> Result<()> {
+    stale_prs::run_command(repo_root, dry_run, only).await.map(|_| ())
+}
 #[cfg(test)]
 #[path = "self_improve_manual_pr_routing_tests.rs"]
 mod manual_pr_routing_tests;
@@ -176,6 +184,7 @@ mod alignment;
 mod push_destination;
 #[path = "self_improve_repository_identity.rs"]
 mod repository_identity;
+pub(crate) use repository_identity::same_repository;
 #[cfg(test)]
 #[path = "self_improve_repository_identity_tests.rs"]
 mod repository_identity_tests;
@@ -500,6 +509,10 @@ fn rest_issue_candidates(v: &serde_json::Value) -> Vec<RestIssue> {
                 tracing::debug!(issue=number,"skip: excluded by gave-up, sliced or manual-engineering label");
                 return None;
             }
+            if let Some(reason)=agent_claims::label_skip(iss) {
+                info!(issue=number,"{reason}");
+                return None;
+            }
             if epics::is_epic(iss) {
                 info!(issue=number,"{}",epics::SKIP_EPIC);
                 return None;
@@ -678,6 +691,7 @@ async fn run(cmd: &str, args: &[&str], cwd: &Path) -> Result<(bool, String, Stri
     }
     // #2444: a GitHub write clears this tick's shared reads, before and after.
     gh_budget::observed(cmd, args);
+    gh_budget::count_command(cmd, args);
     let mut command = Command::new(cmd);
     command.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).process_group(0);
     let child = command.spawn().with_context(|| format!("spawn {cmd}"))?;
@@ -977,12 +991,58 @@ async fn repo_owner_from_remote(repo_root: &Path) -> Option<String> {
 /// configured allowlist OR GitHub reports a write-access `authorAssociation`
 /// (`OWNER` / `MEMBER` / `COLLABORATOR`). Default-deny: an empty login or an
 /// unknown association is untrusted.
-fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+/// A GitHub login in one spelling. `gh` JSON names a GitHub App's bot
+/// `app/<slug>`; REST and the GraphQL viewer name it `<slug>[bot]`. Both
+/// become `<slug>[bot]`, which no user login can collide with.
+pub(crate) fn canonical_login(login: &str) -> String {
     let login = login.trim().to_ascii_lowercase();
+    match login.strip_prefix("app/") {
+        Some(slug) => format!("{slug}[bot]"),
+        None => login,
+    }
+}
+
+/// Whether two GitHub actor logins name the same account, for comparing
+/// GraphQL `Bot.login` (`<slug>`) with REST (`<slug>[bot]`) on records that
+/// other fields already bind, such as a merge receipt.
+pub(crate) fn same_github_actor(a: &str, b: &str) -> bool {
+    let bare = |login: &str| {
+        let login = canonical_login(login);
+        login.strip_suffix("[bot]").map(str::to_owned).unwrap_or(login)
+    };
+    let a = bare(a);
+    !a.is_empty() && a == bare(b)
+}
+
+/// Bodies of the comments a PR's author left on it, from `gh pr view --json
+/// author,comments`. `gh` names an App author `app/<slug>` but its comments
+/// `<slug>`, so the logins are compared as one actor.
+fn author_comment_bodies(raw: &str) -> Vec<String> {
+    let Ok(view) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(author) = view.pointer("/author/login").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    view["comments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.pointer("/author/login")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|login| same_github_actor(login, author))
+        })
+        .filter_map(|c| c["body"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn author_is_trusted(login: &str, association: &str, allowlist: &[String]) -> bool {
+    let login = canonical_login(login);
     if login.is_empty() {
         return false;
     }
-    if allowlist.iter().any(|a| a == &login) {
+    if allowlist.iter().any(|a| canonical_login(a) == login) {
         return true;
     }
     matches!(
@@ -1119,6 +1179,9 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
     let due_retries=crate::autoship_workflow::retry_recovery::due_issues(&workflow::path(),&repository,chrono::Utc::now().timestamp_millis())?;
     if let Some(rows)=issues.as_array() {epics::flag_childless_epics(repo_root,rows).await;}
     let rest_issues=rest_issue_candidates(&issues);
+    // Claims shared with the other agents: an assignee other than autoship.
+    let autoship_login=agent_claims::autoship_login(repo_root).await;
+    let assigned=agent_claims::foreign_assigned(&issues,autoship_login.as_deref());
     qualification_retries.extend(picker_fairness::publish_retries(&rest_issues,&owner_controls,&repository));
     let candidates=picker_fairness::candidates(rest_issues,
         &qualification_retries,&owner_controls,&repository,chrono::Utc::now().timestamp_millis())?;
@@ -1166,6 +1229,18 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
         let retry_due=qualification_retries.contains(&iss.number) || due_retries.contains(&iss.number);
         if owner_controls.daily_ledger_holds(&ledger, today, &repository, iss.number, retry_due) {
             info!(issue = iss.number, "skip: already attempted today (#851 ledger)");
+            continue;
+        }
+        // Another agent's claim is a selection skip: no comment, label,
+        // ledger row or attempt.
+        if let Some(who)=assigned.get(&iss.number) {
+            info!(issue=iss.number,assignees=?who,"skip: assigned to another account; claimed");
+            continue;
+        }
+        let own_pr=owner_controls.selection_snapshot(&repository,iss.number).ok().flatten().and_then(|snapshot|snapshot.pr);
+        let closing=agent_claims::claimed_by_pr(repo_root,&repository,iss.number,own_pr).await?;
+        if !closing.is_empty() {
+            info!(issue=iss.number,prs=?closing,"skip: an open PR from another branch closes this issue; claimed");
             continue;
         }
         let RestIssue {
@@ -1230,6 +1305,8 @@ async fn pick_issue(repo_root: &Path, dry_run: bool) -> Result<Option<Issue>> {
         owner_controls.require_current_history()?;
         if !dry_run && owner_recoveries.contains(&number) && !owner_requalification::reserve(&workflow::path(),&repository,number,chrono::Utc::now().timestamp_millis())
             .map_err(|error|error.context(RecoveryHistoryUnavailable))? {continue;}
+        // Tell the other agents before any work starts; the sweep repairs it.
+        if !dry_run {agent_claims::mark(repo_root,&repository,number).await;}
         return Ok(Some(candidate));
     }
     // #955 — nothing to build, so this is the tick that can afford to give
@@ -2065,12 +2142,28 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     continue;
                 }
                 let head = candidate_head.clone().unwrap_or_default();
-                let recorded = match serde_json::to_string(&record) { Ok(value) => value, Err(_) => continue };
+                // #2800: without strict protection GitHub reports a head that
+                // lacks main as CLEAN; ask whether a green one contains main.
+                let merge_state = match finalize::merge_state(row) {
+                    finalize::MergeState::Other if !heal && candidate.checks_green == Some(true) => {
+                        let contains = finalize::head_contains_main(repo_root, &repository, &head).await;
+                        let state = finalize::effective_merge_state(finalize::MergeState::Other, contains);
+                        if state == finalize::MergeState::Behind {
+                            info!(pr, "merge sweep: green head lacks current main; merging main in before merge");
+                        }
+                        state
+                    }
+                    state => state,
+                };
+                let Ok(recorded) = serde_json::to_string(&record) else {
+                    warn!(pr, "merge sweep skipped: opened-PR record not serializable"); continue;
+                };
                 // #2458: an uncarried update is authorized by the head it merged into.
                 let pending_carry = carry.as_ref().filter(|c| c.pending);
                 let authorized = pending_carry.map_or(head.as_str(), |c| c.reviewed_head.as_str());
                 let mut sweep_lease = match workflow::SweepGuard::acquire(&repository, issue, pr, branch, authorized, &recorded).await {
                     Ok(Some(lease)) => lease,
+                    // The lease logs which: busy, awaiting reverification, or a head/approval mismatch.
                     Ok(None) => { info!(pr, "merge sweep: workflow busy or approval evidence changed"); continue; }
                     Err(error) => { warn!(pr, "merge sweep lease unavailable: {error:#}"); continue; }
                 };
@@ -2078,11 +2171,17 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     if let Err(error) = sweep_lease.carry_main_update(repo_root, &head).await {
                         warn!(pr, "merge sweep cannot carry the approval to the main update: {error:#}"); continue;
                     }
+                    // #3205: the sweep moved an owned head itself; the adoption record follows.
+                    if let Some(carried) = pending_carry {
+                        if let Err(error) = adoption::follow_worker_head(&workflow::path(), &repository, pr, &carried.reviewed_head, &head) {
+                            warn!(pr, "merge sweep cannot move the adoption record to the main update: {error:#}");
+                        }
+                    }
                 }
                 // #2458: green but BEHIND main under strict protection. Merge
                 // main in with a merge commit; checks rerun on it and a later
                 // tick merges it once green. No worker slot, no model call.
-                if heal || finalize::step(candidate.checks_green, finalize::merge_state(row)) == finalize::Step::UpdateBranch {
+                if heal || finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch {
                     let main = match sweep_lease.validate_for_main_update(repo_root, pr, &head).await {
                         Ok(main) => main,
                         Err(error) => { warn!(pr, "merge sweep cannot update stale or unowned candidate: {error:#}"); continue; }
@@ -2108,6 +2207,7 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                 }
                 let Some(readied) = ready_for_merge(repo_root, pr,
                     row.get("isDraft").and_then(serde_json::Value::as_bool),||sweep_lease.validate_note_dispatch()).await else {
+                    warn!(pr, "merge sweep skipped: draft state unknown or `gh pr ready` refused; retrying next sweep");
                     continue;
                 };
                 // Codex: a check can go green-to-red without a new commit —
@@ -2141,7 +2241,10 @@ async fn merge_sweep_selected(repo_root: &Path, dry_run: bool, selected: Option<
                     }
                     continue;
                 }
-                let merge_intent = match sweep_lease.merge_intent() { Ok(intent) => intent, Err(_) => continue };
+                let merge_intent = match sweep_lease.merge_intent() {
+                    Ok(intent) => intent,
+                    Err(error) => { warn!(pr, "merge sweep skipped: merge intent unavailable: {error:#}"); continue; }
+                };
                 if let Err(error) = sweep_lease.validate_remote(repo_root, pr, &head).await {
                     warn!(pr, "merge sweep ownership/head changed before merge: {error:#}"); continue;
                 }
@@ -2229,9 +2332,18 @@ mod finalize;
 
 async fn checks_green(repo_root: &Path, pr: u64) -> Option<bool> {
     let evidence = hosted_ci::observe(repo_root, Some(pr), None).await.ok()?;
-    match evidence.state.as_str() {
+    sweep_ci_verdict(&evidence.state, &evidence.reason)
+}
+
+/// The merge sweep's reading of hosted CI. A PR cut before main's CI policy
+/// changed reads "unknown" with a stale-policy reason (#2305): that is
+/// not-green-yet, so a BEHIND draft takes the nightly main-update step that
+/// fixes it. Any other unknown stays unknown and never updates or merges.
+fn sweep_ci_verdict(state: &str, reason: &str) -> Option<bool> {
+    match state {
         "passed" => Some(true),
         "pending" | "failed" => Some(false),
+        "unknown" if ci_repair::unknown_dependency(reason) == "hosted_ci_policy_stale" => Some(false),
         _ => None,
     }
 }
@@ -4195,6 +4307,16 @@ impl ParkReason {
     }
 }
 
+/// #3259: the Verification lines of an un-parked PR. A hosted-CI preflight
+/// is not a local gate pass, so the body says so instead of "passed".
+fn unparked_verification(local_gate_passed: bool) -> String {
+    if local_gate_passed {
+        "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".into()
+    } else {
+        "- Local CI gate: not run; hosted CI on the exact PR head decides".into()
+    }
+}
+
 /// Every path a unified diff touches, from its `diff --git` headers.
 fn touched_path_set(diff: &str) -> std::collections::BTreeSet<String> {
     diff.lines()
@@ -5162,7 +5284,7 @@ fn automerge_eligible(author: &str, owner: Option<&str>, authors_csv: Option<&st
         // list themselves too — no silent unions).
         Some(csv) => csv
             .split(',')
-            .any(|a| a.trim().eq_ignore_ascii_case(author.trim())),
+            .any(|a| canonical_login(a) == canonical_login(author)),
         None => matches!(owner, Some(o) if o.trim().eq_ignore_ascii_case(author.trim())),
     }
 }
@@ -5380,18 +5502,36 @@ impl std::fmt::Display for CiInfrastructureDeferred {
 }
 impl std::error::Error for CiInfrastructureDeferred {}
 
+/// #3259: the builder's sandbox ran nothing, so nothing was compiled or
+/// tested. #3220-#3222 were published like this and failed hosted CI on
+/// compile errors one `cargo check` would have caught.
+fn builder_execution_unavailable(summary: &str) -> bool {
+    summary.contains("JARVIS_EXECUTION:supervisor_failure") || plan_proof::none_executed(summary)
+}
+
 impl CiGateResult {
+    /// #3259: a builder that could not execute anything is an infrastructure
+    /// deferral, whatever the gate said: `for_workflow` records the retry
+    /// (no attempt charged, candidate kept) and nothing is published.
+    fn require_builder_execution(self, summary: &str) -> Self {
+        if !builder_execution_unavailable(summary) { return self; }
+        CiGateResult(Err(anyhow::anyhow!(
+            "builder execution unavailable: the isolated build sandbox ran no command, so nothing was compiled or tested")))
+    }
+
     /// Outer errors stop the attempt. Only the inner code failure may enter a
     /// repair branch, after infrastructure and capacity have been ruled out.
     async fn for_workflow(self, workflow: &mut workflow::WorkflowGuard) -> Result<Result<()>> {
         let error=match self.0 {
             Ok(())=>{
                 workflow.verification_gate_passed(crate::autoship_workflow::VerificationDomain::Ci).await?;
+                workflow.set_local_ci_gate_passed(true);
                 return Ok(Ok(()));
             }
             Err(error)=>error,
         };
         if error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some() {
+            workflow.set_local_ci_gate_passed(false);
             // Publication can proceed. Do not clear infrastructure history or
             // record verification_gate_passed before GitHub has tested the head.
             return Ok(Ok(()));
@@ -5800,7 +5940,15 @@ async fn main_is_red(repo_root: &Path) -> std::result::Result<Option<RedMain>, b
     // Re-read hosted evidence on every observation: reruns can change the
     // verdict without a new commit. Never reuse the legacy local-gate cache.
     hosted_ci::main_status(repo_root).await.map_err(|error| {
-        warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        // #3260: a held answer repeats the last read inside its backoff;
+        // it was logged when read. A stale controller is named as such.
+        if error.downcast_ref::<hosted_ci::HeldMainRead>().is_some() {
+            tracing::debug!("main CI read held; yielding without local build: {error:#}");
+        } else if infra_failure_reason(&format!("{error:#}")) == Some("controller CI policy rollout pending") {
+            warn!("main CI not read; yielding until the autoship pin moves: {error:#}");
+        } else {
+            warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        }
         baseline_priority::Deferred::DiagnosticUnavailable
     })
 }
@@ -7338,15 +7486,12 @@ async fn resume_draft_pr(
         &gh,
         // Only comments by the PR's author — the account the loop runs as —
         // so nobody else can plant "findings" in the QA prompt.
-        &[
-            "pr", "view", &pr.to_string(), "--json", "author,comments", "-q",
-            ".author.login as $me | [.comments[] | select(.author.login == $me) | .body]",
-        ],
+        &["pr", "view", &pr.to_string(), "--json", "author,comments"],
         repo_root,
     )
     .await
     {
-        Ok((true, out, _)) => serde_json::from_str(&out).unwrap_or_default(),
+        Ok((true, out, _)) => author_comment_bodies(&out),
         _ => Vec::new(),
     };
     let mut prior_qa = parse_qa_findings(&prior_comments);
@@ -7366,7 +7511,15 @@ async fn resume_draft_pr(
     // merged `main`, ran the full gate and only then discovered there was
     // nobody to review it — then billed the run and blamed "capacity" for
     // what was usually unknown provenance, every day, forever.
-    let imported = adoption::preflight(repo_root, pr, branch).await?;
+    // #3205: an ownership change outside the worker skips this PR only.
+    let imported = match adoption::preflight(repo_root, pr, branch, dry_run).await? {
+        adoption::Preflight::Changed(why) => {
+            info!(pr, "skip: {why}; discovery rebinds it on a later tick");
+            return Ok(RunReport::held(format!("PR #{pr}: {why}")));
+        }
+        adoption::Preflight::Adopted { .. } => true,
+        adoption::Preflight::NotAdopted => false,
+    };
     if imported { prior_qa = None; prior_notes = None; }
     let reviewer = if imported && authors.is_ok() { adoption::imported_reviewer() }
         else { select_session_isolated_reviewer(&reviewer_pool(), authors, reviewer_status) };
@@ -9521,7 +9674,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         // compiler/test output verbatim and repairs while budget remains. The
         // rounds come out of the same revise budget the review loop draws on,
         // so a run never spends more revision calls than it could before.
-        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.for_workflow(&mut workflow_guard).await?;
+        let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;
         while let Err(gate_err) = &gate_result {
             if gate_err.is::<hosted_ci::MainPolicyReconciliation>() { break; }
             if workflow_guard.audit_logger().resource_capacity_seen() { return Err(gate_result.unwrap_err()); }
@@ -10361,7 +10514,7 @@ async fn run_selected(repo_root: &Path, dry_run: bool, selected: Option<targeted
         (_, false) => "QA review (changes requested)",
     };
     let verification = park.as_ref().map_or_else(
-        || "- Shared applicable local CI gate: passed\n- Hosted-only CI requirements: enforced separately on the exact PR head".to_string(),
+        || unparked_verification(workflow_guard.local_ci_gate_passed()),
         ParkReason::verification,
     );
     let pr_body = format!(
@@ -11546,8 +11699,9 @@ async fn pick_issue_for_repo(
     repo_dir: &Path,
     store: &Store,
 ) -> Result<Option<Issue>> {
-    let stdout = complete_repository_inventory(repo_dir,"issue",Some(&repo.full_name),"number,title,body,labels,author").await?;
+    let stdout = complete_repository_inventory(repo_dir,"issue",Some(&repo.full_name),"number,title,body,labels,author,assignees").await?;
     let issues = serde_json::Value::Array(filter_inventory_label(&stdout,FIXABLE_LABEL)?);
+    let autoship_login=agent_claims::autoship_login(repo_dir).await;
     if let Ok(rows)=serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {epics::flag_childless_epics(repo_dir,&rows).await;}
     let owner_controls=workflow::FreshIssueControls::open()?;
     let mut unavailable_history=None;
@@ -11558,6 +11712,15 @@ async fn pick_issue_for_repo(
         }
         if has_label(&iss,MANUAL_ENGINEERING_LABEL) {
             info!(repo=%repo.full_name,issue=number,"skip: manual engineering routing");
+            continue;
+        }
+        if let Some(reason)=agent_claims::label_skip(&iss) {
+            info!(repo=%repo.full_name,issue=number,"{reason}");
+            continue;
+        }
+        let assignees=agent_claims::foreign_assignees(&iss,autoship_login.as_deref());
+        if !assignees.is_empty() {
+            info!(repo=%repo.full_name,issue=number,?assignees,"skip: assigned to another account; claimed");
             continue;
         }
         if epics::is_epic(&iss) {
@@ -11617,6 +11780,11 @@ async fn pick_issue_for_repo(
         // gh-side dedup: an open PR on our per-issue branch already exists.
         if has_open_agent_pr_remote(&repo.full_name, repo_dir, number).await? {
             info!(repo = %repo.full_name, issue = number, "skip: open agent PR (dedup)");
+            continue;
+        }
+        let closing=agent_claims::claimed_by_pr(repo_dir,&repo.full_name,number,None).await?;
+        if !closing.is_empty() {
+            info!(repo=%repo.full_name,issue=number,prs=?closing,"skip: an open PR from another branch closes this issue; claimed");
             continue;
         }
         let author = iss
@@ -12601,6 +12769,8 @@ impl AttemptRecord {
 fn infra_failure_reason(text: &str) -> Option<&'static str> {
     const SIGNS: &[(&str, &str)] = &[
         ("acceptance infrastructure unavailable", "acceptance verifier infrastructure"),
+        // #3259 — the builder's isolated sandbox ran no command.
+        ("builder execution unavailable", "builder execution sandbox"),
         // #2572 — main moved its CI policy past the pinned controller.
         ("controller rollout pending", "controller CI policy rollout pending"),
         ("shared ci prerequisite unavailable", "shared CI environment prerequisite"),
@@ -13181,6 +13351,9 @@ impl AutoPrLoop {
                     // #2467: issues over their attempt or spend cap get one
                     // comment, the label and retirement. Model-free.
                     if let Err(error)=attempt_cap::sweep(root,&workflow::path()).await {warn!("give-up sweep deferred: {error:#}");}
+                    // `autoship-working` follows the store, so a crash or an
+                    // ending outside the builder cannot leave it on an issue.
+                    if let Err(error)=agent_claims::sweep(root,&workflow::path()).await {warn!("autoship-working sweep deferred: {error:#}");}
                 }
                 merged
             })
@@ -14709,6 +14882,35 @@ for tool, arguments in [
     }
 
     #[test]
+    fn author_trust_matches_a_github_app_bot_in_every_api_spelling() {
+        // `gh` JSON spells an App's bot `app/<slug>`; REST and the GraphQL
+        // viewer spell it `<slug>[bot]`. One allowlist entry covers both.
+        let allow = vec!["autoship-app[bot]".to_string()];
+        assert!(author_is_trusted("app/autoship-app", "NONE", &allow));
+        assert!(author_is_trusted("Autoship-App[bot]", "CONTRIBUTOR", &allow));
+        let allow = vec!["app/autoship-app".to_string()];
+        assert!(author_is_trusted("autoship-app[bot]", "CONTRIBUTOR", &allow));
+        // A user with the App's slug as login is a different account.
+        assert!(!author_is_trusted("autoship-app", "NONE", &allow));
+        assert!(!author_is_trusted("app/other-app", "NONE", &allow));
+        assert!(same_github_actor("autoship-app", "autoship-app[bot]"));
+        assert!(same_github_actor("app/autoship-app", "Autoship-App[bot]"));
+        assert!(!same_github_actor("autoship-app", "other-app[bot]"));
+        assert!(!same_github_actor("", "[bot]"));
+    }
+
+    #[test]
+    fn prior_findings_come_only_from_the_pr_author_including_an_app() {
+        let view = |author: &str| serde_json::json!({"author":{"login":author},"comments":[
+            {"author":{"login":"autoship-app"},"body":"app note"},
+            {"author":{"login":"owner"},"body":"owner note"},
+            {"author":{"login":"stranger"},"body":"planted"}]}).to_string();
+        assert_eq!(author_comment_bodies(&view("app/autoship-app")), vec!["app note".to_string()]);
+        assert_eq!(author_comment_bodies(&view("owner")), vec!["owner note".to_string()]);
+        assert!(author_comment_bodies("not json").is_empty());
+    }
+
+    #[test]
     fn author_trust_denies_strangers_and_empty() {
         let allow = vec!["owner-login".to_string()];
         // A random public author with a non-write association is untrusted.
@@ -14992,6 +15194,17 @@ for tool, arguments in [
         ));
         // Blank allowlist falls back to the owner default.
         assert!(automerge_eligible("nolanmak", Some("nolanmak"), Some("  ")));
+    }
+
+    #[test]
+    fn automerge_allowlist_names_an_app_author_in_either_spelling() {
+        // An adopted PR's author comes from `gh` (`app/<slug>`); the
+        // allowlist may use the REST spelling (`<slug>[bot]`).
+        let csv = Some("owner,autoship-app[bot]");
+        assert!(automerge_eligible("app/autoship-app", Some("owner"), csv));
+        assert!(automerge_eligible("autoship-app[bot]", Some("owner"), csv));
+        assert!(!automerge_eligible("autoship-app", Some("owner"), csv));
+        assert!(!automerge_eligible("app/other-app", Some("owner"), csv));
     }
 
     #[test]
@@ -15509,7 +15722,7 @@ for tool, arguments in [
 
     #[tokio::test]
     async fn individual_hung_gate_is_stopped_without_deleting_candidate() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("hung-gate-").unwrap();
         std::fs::write(dir.path().join("candidate"), "keep work").unwrap();
         let result = run_sandboxed_bounded("/bin/sh", &["-c", "sleep 0.2; touch late-write"],
             dir.path(), &[("PATH".into(), "/usr/bin:/bin".into())], std::time::Duration::from_millis(20), &test_resource_audit(dir.path())).await;
@@ -18189,6 +18402,25 @@ error: test failed, to rerun pass `-p augmentagent-channel-contacts --lib`
         let run = src.find("async fn run_selected(").expect("run_once");
         let run_body = &src[run..run + src[run..].find("\n}\n").expect("end")];
         assert!(run_body.contains("independent.recorded_verdict()"), "the fresh lane records its verdict");
+    }
+
+    /// #2800: with strict protection off GitHub reports CLEAN for a head
+    /// that lacks main. The sweep must consult the head's main ancestry
+    /// before choosing merge over update-branch, or it either strands the
+    /// PR (merge refused forever) or merges a head never tested on main.
+    #[test]
+    fn sweep_takes_update_branch_for_a_green_head_lacking_main() {
+        let src = include_str!("self_improve.rs");
+        let start = src.find("async fn merge_sweep_selected(").expect("the sweep");
+        let sweep = code_only(&src[start..start + src[start..].find("\n}\n").expect("end")]);
+        let ancestry = sweep.find("finalize::head_contains_main(").expect("the sweep reads main ancestry");
+        let effective = sweep.find("finalize::effective_merge_state(").expect("and folds it into the merge state");
+        let update = sweep.find("finalize::step(candidate.checks_green, merge_state) == finalize::Step::UpdateBranch")
+            .expect("update-branch is chosen from the effective state");
+        let lease = sweep.find("workflow::SweepGuard::acquire(").expect("the lease");
+        assert!(ancestry < effective && effective < lease && lease < update, "ancestry is read before the lease and the step");
+        assert!(!sweep.contains("finalize::step(candidate.checks_green, finalize::merge_state(row))"),
+            "GitHub's raw state alone cannot see a head behind main without strict protection");
     }
 
     /// TDD 3 / C3 (#1076) — a genuine Codex approval still unlocks the
@@ -22318,6 +22550,51 @@ mod iterate_not_delete_tests {
         assert!(!parked.headline().contains("repair budget"));
     }
 
+    /// #3259: #3220-#3222 shipped with every proof line saying the sandbox
+    /// supervisor failed before any Cargo output.
+    const UNEXECUTED_PROOF: &str = "Fixed it.\n\nTEST-PROOF\ntest: tests::a\nred: unable to execute: isolated execution supervisor failed before Cargo output\ngreen: unable to execute: isolated execution supervisor failed before Cargo output\ntest: tests::b\nred: test tests::b ... FAILED\ngreen: Unable to execute: isolated execution supervisor failed\nEND-TEST-PROOF\n";
+
+    #[test]
+    fn builder_that_ran_nothing_is_detected() {
+        assert!(builder_execution_unavailable(UNEXECUTED_PROOF));
+        assert!(builder_execution_unavailable(
+            "cargo test failed: [runner=vm] JARVIS_EXECUTION:supervisor_failure The isolated execution supervisor failed."));
+        let mixed = UNEXECUTED_PROOF.replace("green: Unable to execute: isolated execution supervisor failed", "green: test tests::b ... ok");
+        assert!(!builder_execution_unavailable(&mixed), "one executed proof means the sandbox ran");
+        assert!(!builder_execution_unavailable("TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n"));
+        assert!(!builder_execution_unavailable("Fixed it with no proof block."));
+        assert!(!builder_execution_unavailable("TEST-PROOF: none (docs)"));
+        assert!(!builder_execution_unavailable("TEST-PROOF\nEND-TEST-PROOF\n"), "an empty block is a missing proof, not a sandbox failure");
+    }
+
+    #[test]
+    fn builder_that_ran_nothing_is_an_infrastructure_deferral_not_a_publication() {
+        for gate in [CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())), CiGateResult(Ok(()))] {
+            let error = gate.require_builder_execution(UNEXECUTED_PROOF).0.expect_err("must not reach publication");
+            assert!(error.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_none(), "AwaitingHostedCi permits publication");
+            assert_eq!(infra_failure_reason(&format!("{error:#}")), Some("builder execution sandbox"));
+        }
+        let ran = "TEST-PROOF\ntest: t\nred: test t ... FAILED\ngreen: test t ... ok\nEND-TEST-PROOF\n";
+        let kept = CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).require_builder_execution(ran).0.unwrap_err();
+        assert!(kept.downcast_ref::<hosted_ci::AwaitingHostedCi>().is_some(), "an executed build keeps its gate result");
+        // The fresh build's first gate checks the builder before the gate
+        // result is consumed, so the deferral returns before `gh pr create`.
+        let body = run_once_src();
+        let first = body.find("let mut gate_result = verification_gate(&worktree, &workflow_guard.audit_logger()).await.require_builder_execution(&summary).for_workflow(&mut workflow_guard).await?;")
+            .expect("first gate must require builder execution");
+        assert!(first < body.find("\"pr\", \"create\"").expect("publication"));
+    }
+
+    #[test]
+    fn pr_body_does_not_claim_a_local_gate_pass_after_hosted_preflight() {
+        let hosted = unparked_verification(false);
+        assert!(!hosted.contains("gate: passed"), "{hosted}");
+        assert!(hosted.contains("Local CI gate: not run; hosted CI on the exact PR head decides"), "{hosted}");
+        assert!(unparked_verification(true).contains("Shared applicable local CI gate: passed"));
+        assert!(run_once_src().contains("|| unparked_verification(workflow_guard.local_ci_gate_passed()),"),
+            "the body must use the gate result this run actually observed");
+    }
+
     #[test]
     fn park_comment_names_the_reason_under_a_stable_marker() {
         let gate = ParkReason::GateRed("error[E0308]: mismatched types".into());
@@ -23116,3 +23393,18 @@ mod ci_repair_tests;
 #[cfg(test)]
 #[path="self_improve_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+mod sweep_ci_verdict_tests {
+    use super::sweep_ci_verdict;
+    #[test]
+    fn stale_ci_policy_is_not_green_so_a_behind_draft_can_update_from_main() {
+        let stale = "CI policy changed; reviewed controller rollout required";
+        assert_eq!(sweep_ci_verdict("unknown", stale), Some(false));
+        assert_eq!(sweep_ci_verdict("unknown", "PR changed paths incomplete"), None);
+        assert_eq!(sweep_ci_verdict("unknown", ""), None);
+        assert_eq!(sweep_ci_verdict("passed", ""), Some(true));
+        assert_eq!(sweep_ci_verdict("pending", ""), Some(false));
+        assert_eq!(sweep_ci_verdict("failed", stale), Some(false));
+    }
+}

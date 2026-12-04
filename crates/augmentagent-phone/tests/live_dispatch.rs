@@ -1,5 +1,5 @@
 use augmentagent_store::{
-    phone::{CallState, ReserveCall},
+    phone::{CallState, LiveRejectionRecord, ReserveCall},
     Store,
 };
 fn fixture() -> (tempfile::TempDir, Store, String) {
@@ -62,6 +62,15 @@ fn duplicate_delegation_and_result_receipts_survive_restart_and_chat_delivery() 
     assert!(store
         .phone_enqueue_live_dispatch(&id, "session-one", "del", "Delete calendar")
         .is_err());
+    assert_eq!(
+        store.phone_live_dispatch_task(&id, "del").unwrap().as_deref(),
+        Some(task.as_str()),
+        "the durable binding identifies a replayed delegation after restart"
+    );
+    assert!(store
+        .phone_live_dispatch_task(&id, "del-unknown")
+        .unwrap()
+        .is_none());
     assert_eq!(store.phone_pending_dispatches().unwrap().len(), 1);
     assert!(store.phone_start_dispatch(&id, &task).unwrap());
     store
@@ -223,6 +232,98 @@ fn ambiguous_voice_send_survives_restart_without_becoming_accepted_or_replayed()
             .unwrap(),
         "late acceptance cannot resurrect an ended publication"
     );
+}
+
+#[test]
+fn rejection_evidence_retains_only_allowlisted_metadata_and_stays_bounded() {
+    let (_dir, store, id) = fixture();
+    store.phone_claim_relay(&id, "CA-test").unwrap();
+    store.phone_bind_live_session(&id, "session-one").unwrap();
+    let delegated = LiveRejectionRecord {
+        category: "delegation_reference",
+        event_id: Some("outgoing-one"),
+        command: "commentary",
+        delegated: true,
+        command_bytes: Some(36),
+        command_age_ms: Some(120),
+    };
+    assert!(store
+        .phone_record_live_rejection(&id, "session-one", &delegated)
+        .unwrap());
+    assert!(
+        !store
+            .phone_record_live_rejection(&id, "session-one", &delegated)
+            .unwrap(),
+        "a replayed rejection is not a second observation"
+    );
+    assert!(store
+        .phone_record_live_rejection(&id, "session-two", &delegated)
+        .is_err());
+    for invalid in [
+        LiveRejectionRecord {
+            category: "private-provider-text",
+            ..delegated_like()
+        },
+        LiveRejectionRecord {
+            command: "private-provider-param",
+            ..delegated_like()
+        },
+        LiveRejectionRecord {
+            command_bytes: Some(16_001),
+            ..delegated_like()
+        },
+        LiveRejectionRecord {
+            delegated: true,
+            command: "audio",
+            ..delegated_like()
+        },
+        LiveRejectionRecord {
+            event_id: None,
+            ..delegated_like()
+        },
+    ] {
+        assert!(store
+            .phone_record_live_rejection(&id, "session-one", &invalid)
+            .is_err());
+    }
+    // Uncorrelated observations are truthful but must not grow without bound.
+    let absent = LiveRejectionRecord {
+        category: "delegation_reference",
+        event_id: None,
+        command: "unknown",
+        delegated: false,
+        command_bytes: None,
+        command_age_ms: None,
+    };
+    for _ in 0..63 {
+        assert!(store
+            .phone_record_live_rejection(&id, "session-one", &absent)
+            .unwrap());
+    }
+    assert!(!store
+        .phone_record_live_rejection(&id, "session-one", &absent)
+        .unwrap());
+    let rows = store.phone_live_rejections(1).unwrap();
+    assert_eq!(rows.len(), 64);
+    assert_eq!(rows[0].call_id, id);
+    assert_eq!(rows[0].category, "delegation_reference");
+    assert_eq!(rows[0].event_id.as_deref(), Some("outgoing-one"));
+    assert_eq!(rows[0].command, "commentary");
+    assert!(rows[0].delegated);
+    assert_eq!(rows[0].command_bytes, Some(36));
+    assert_eq!(rows[0].command_age_ms, Some(120));
+    assert_eq!(rows[1].event_id, None);
+    assert_eq!(rows[1].command, "unknown");
+}
+fn delegated_like() -> LiveRejectionRecord<'static> {
+    LiveRejectionRecord {
+        category: "delegation_reference",
+        event_id: Some("outgoing-two"),
+        command: "commentary",
+        delegated: false,
+        command_bytes: Some(36),
+        command_age_ms: Some(120),
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@ Runtime configuration is owner-private operator state. No network device, host
 home, daemon environment or host process namespace is made available to jobs.
 """
 import gzip
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import importlib.util
 import json
 import os
@@ -23,12 +23,19 @@ PROXY_SPEC = importlib.util.spec_from_file_location('jarvis_dependency_proxy',
     Path(__file__).with_name('build-dependency-proxy.py'))
 dependency_proxy = importlib.util.module_from_spec(PROXY_SPEC)
 PROXY_SPEC.loader.exec_module(dependency_proxy)
+SANDBOX_SPEC = importlib.util.spec_from_file_location('jarvis_sandbox_backend',
+    Path(__file__).with_name('sandbox_backend.py'))
+sandbox = importlib.util.module_from_spec(SANDBOX_SPEC)
+SANDBOX_SPEC.loader.exec_module(sandbox)
 
 MAX_OUTPUT = 8 * 1024 * 1024
+# #3259: the supervisor log tail kept as private evidence when it fails.
+FAILURE_LOG_TAIL = 4096
+FAILURE_EVIDENCE_KEEP = 16
 
 
-class Unavailable(ValueError):
-    pass
+# One failure type across BVM and the launch module it boots guests through.
+Unavailable = sandbox.Unavailable
 
 
 class CommandTimedOut(Unavailable):
@@ -37,6 +44,7 @@ class CommandTimedOut(Unavailable):
 
 class ExecutionFailed(Unavailable):
     """Controller observed a failed supervisor after verified cleanup."""
+    evidence = None  # Private log-tail path; never part of the public text.
 
 
 class CleanupUnverified(Unavailable):
@@ -47,7 +55,12 @@ class CleanupUnverified(Unavailable):
 def command_directory(*, prefix, dir):
     # No implicit finalizer: a missing cleanup proof must retain the resources
     # a detached VM may still be using, including on exception unwinding.
-    directory = tempfile.mkdtemp(prefix=prefix, dir=dir)
+    with command_paths(tempfile.mkdtemp(prefix=prefix, dir=dir)) as directory:
+        yield directory
+
+
+@contextmanager
+def command_paths(directory):
     retained = False
     try:
         yield directory
@@ -57,6 +70,41 @@ def command_directory(*, prefix, dir):
     finally:
         if not retained:
             shutil.rmtree(directory)
+
+
+def keep_failure_evidence(log, directory, status):
+    """Keep the supervisor log tail in an owner-only file; return its path.
+
+    #3259: the log held the only record of why the sandbox supervisor
+    failed, and it was discarded. The tail may contain guest output, so it
+    goes only to a private file. The worker log gets the path and status.
+    Evidence is best effort: it never replaces the execution failure.
+    """
+    kept = None
+    if directory is not None:
+        try:
+            directory = Path(directory)
+            directory.mkdir(mode=0o700, exist_ok=True)
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise OSError('failure evidence directory is not private')
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - FAILURE_LOG_TAIL))
+            tail = log.read(FAILURE_LOG_TAIL)
+            path = directory / f'supervisor-{time.time_ns():020d}-{os.getpid()}.log'
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(tail)
+            kept = path
+            old = sorted(entry for entry in directory.iterdir()
+                         if entry.name.startswith('supervisor-') and entry.name.endswith('.log'))
+            for entry in old[:-FAILURE_EVIDENCE_KEEP]:
+                entry.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+    print(f'WARN jarvis build VM supervisor exited with status {status}; '
+          f'private log tail: {kept if kept is not None else "not kept"}', file=sys.stderr, flush=True)
+    return kept
 
 
 def cleanup_verified(path):
@@ -71,25 +119,103 @@ def cleanup_verified(path):
         return False
 
 
-def private_json(path):
+def private_json(path, owners=None):
+    """Owner-private JSON. `owners` (gVisor only) also admits the B2 sandbox uid's 0644 files (B11)."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor) as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > MAX_OUTPUT:
+        if not dependency_proxy.request_trusted(info, owners) or info.st_size > MAX_OUTPUT:
             raise Unavailable('VM configuration or receipt is not owner-private')
         return json.load(stream)
+
+
+# runtime.json v2 (spec D9): every pinned gVisor file and the root launcher are
+# root-owned, never group or other writable, and hashed on every load.
+PINNED_OWNER = 0
+LAUNCHER = Path('/usr/local/libexec/jarvis-runsc')
+V2_REQUIRED = {'version', 'gvisor_dir', 'gvisor_manifest', 'launcher_sha256', 'memory_mb'}
+
+
+def _sha256(path):
+    import hashlib
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != PINNED_OWNER or info.st_mode & 0o022:
+            raise OSError('pinned file is not a trusted regular file')
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b''):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def verify_gvisor_dir(directory, manifest):
+    """Every file under the dir, no more and no less, matches the manifest; no link, no loose mode."""
+    status = 'build-config-gvisor-mismatch'
+    try:
+        if not isinstance(directory, str) or not isinstance(manifest, dict) or not manifest:
+            raise Unavailable(status)
+        root = Path(directory)
+        if not root.is_absolute() or os.path.normpath(directory) != directory:
+            raise Unavailable(status)
+        seen = {}
+        for base, dirs, files in os.walk(root, followlinks=False):
+            info = os.lstat(base)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != PINNED_OWNER or info.st_mode & 0o022:
+                raise Unavailable(status)
+            for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(base, d))]):
+                path = Path(base) / name
+                seen[path.relative_to(root).as_posix()] = _sha256(path)
+        if seen != manifest:
+            raise Unavailable(status)
+    except OSError:
+        raise Unavailable(status) from None
+
+
+def verify_launcher(expected):
+    try:
+        if not isinstance(expected, str) or _sha256(LAUNCHER) != expected:
+            raise Unavailable('build-config-launcher-mismatch')
+    except OSError:
+        raise Unavailable('build-config-launcher-mismatch') from None
 
 
 class Runtime:
     @classmethod
     def load(cls, path):
         config = private_json(path)
-        expected = {'qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir', 'modules', 'memory_mb'}
+        version = config.get('version', 1)
+        if type(version) is not int or version not in (1, 2):
+            raise Unavailable('build-config-version-unsupported')
         optional = {'toolchain', 'registry', 'cargo_git', 'ort_cache'}
+        if version == 2:
+            # The version alone picks the launch path; the QEMU keys are forbidden here.
+            if (set(config) - optional != V2_REQUIRED or type(config['memory_mb']) is not int
+                    or not 512 <= config['memory_mb'] <= 4096):
+                raise Unavailable('invalid VM runtime configuration')
+            verify_gvisor_dir(config['gvisor_dir'], config['gvisor_manifest'])
+            verify_launcher(config['launcher_sha256'])
+            cls.check_dependencies(config, optional)
+            instance = cls()
+            instance.config = config
+            return instance
+        expected = {'qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir', 'modules', 'memory_mb'}
         if not expected <= set(config) or set(config) - expected - optional or type(config['memory_mb']) is not int or not 512 <= config['memory_mb'] <= 4096:
             raise Unavailable('invalid VM runtime configuration')
         if not isinstance(config['modules'], list) or not 1 <= len(config['modules']) <= 32:
             raise Unavailable('invalid VM kernel modules')
+        cls.check_dependencies(config, optional)
+        for raw in [config[key] for key in expected - {'modules', 'memory_mb'}] + config['modules']:
+            candidate = Path(raw)
+            info = candidate.stat()
+            if not candidate.is_absolute() or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                raise Unavailable('VM runtime artifact is not trusted')
+        instance = cls()
+        instance.config = config
+        return instance
+
+    @staticmethod
+    def check_dependencies(config, optional):
         for key in optional & set(config):
             # Dependency trees are untrusted guest inputs, not host executables.
             # Cargo commonly creates them group-writable; export them read-only.
@@ -104,14 +230,6 @@ class Runtime:
                 info = candidate.stat()
                 if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
                     raise Unavailable('VM executable toolchain is not trusted')
-        for raw in [config[key] for key in expected - {'modules', 'memory_mb'}] + config['modules']:
-            candidate = Path(raw)
-            info = candidate.stat()
-            if not candidate.is_absolute() or info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
-                raise Unavailable('VM runtime artifact is not trusted')
-        instance = cls()
-        instance.config = config
-        return instance
 
 
 def initrd(entries, max_bytes=None, max_image_bytes=None):
@@ -148,6 +266,7 @@ import ctypes,json,os,re,selectors,signal,subprocess
 from pathlib import Path
 job=json.loads(Path('/job.json').read_text())
 uid=job['uid'];gid=job['gid']
+GVISOR=job.get('sandbox')=='gvisor'
 os.makedirs('/home/worker',mode=0o700,exist_ok=True)
 os.chown('/home/worker',uid,gid)
 os.chown('/cargo',uid,gid)
@@ -162,16 +281,20 @@ def seed_build_cache():
     import shutil
     cache=Path('/build-cache')
     for name in ('target','cargo-home'):
-        (cache/name).mkdir(exist_ok=True); os.chown(cache/name,uid,gid)
+        (cache/name).mkdir(exist_ok=True)
+        if not GVISOR: os.chown(cache/name,uid,gid)
     home=cache/'cargo-home'
     if not (home/'.jarvis-seeded').exists():
         for source,destination in (('/cargo/registry/cache','registry/cache'),('/cargo/registry/index','registry/index'),('/cargo/git','git')):
             if Path(source).is_dir() and any(Path(source).iterdir()):
                 shutil.copytree(source,home/destination,symlinks=True,dirs_exist_ok=True)
-        for base,dirs,files in os.walk(home):
-            for name in [*dirs,*files]:
-                os.lchown(os.path.join(base,name),uid,gid)
-        (home/'.jarvis-seeded').touch(); os.chown(home/'.jarvis-seeded',uid,gid)
+        if not GVISOR:
+            # Under gVisor the cache is host-backed and already the worker's (D3).
+            for base,dirs,files in os.walk(home):
+                for name in [*dirs,*files]:
+                    os.lchown(os.path.join(base,name),uid,gid)
+        (home/'.jarvis-seeded').touch()
+        if not GVISOR: os.chown(home/'.jarvis-seeded',uid,gid)
 if job.get('build_cache'):
     environment.update({'CARGO_HOME':'/build-cache/cargo-home','CARGO_TARGET_DIR':'/build-cache/target'})
 environment.update(job['environment'])
@@ -182,7 +305,9 @@ if job.get('ort_cache'):
 if job.get('ci_context'):
     environment.update({'GIT_ALTERNATE_OBJECT_DIRECTORIES':'/ci-git-objects','GIT_CONFIG_NOSYSTEM':'1','RUSTUP_TOOLCHAIN':'/toolchain','CARGO_NET_OFFLINE':'false',
         'CARGO_BUILD_JOBS':'1','CARGO_PROFILE_DEV_DEBUG':'0','CARGO_PROFILE_TEST_DEBUG':'0'})
-registry=make_proxy('/root/control')
+# B11: under gVisor the host reads what sandbox root writes here as another uid.
+HOST_READ=0o644 if GVISOR else 0o600
+registry=make_proxy('/root/control',mode=HOST_READ)
 environment.update({'NODE_EXTRA_CA_CERTS':'/etc/jarvis-registry-ca.pem',
     'CARGO_HTTP_CAINFO':'/etc/jarvis-registry-ca.pem', 'NPM_CONFIG_AUDIT':'false',
     'NPM_CONFIG_UPDATE_NOTIFIER':'false'})
@@ -201,12 +326,36 @@ if headers.is_file() and Path('/usr/bin/node').is_file():
     except (OSError,AttributeError,subprocess.SubprocessError):
         pass
 libc=ctypes.CDLL(None)
+def own_rootfs():
+    # B1: the service user wrote the rootfs, so inside the sandbox the worker would own
+    # it. Hand it to sandbox root before the drop; tmpfs and overlay chowns apply.
+    for path in ('/','/etc','/root'): os.chown(path,0,0)
+    for path in ('/root','/root/control'): os.chmod(path,0o700)
+    for path in ('/etc/passwd','/etc/group'): os.chown(path,0,0); os.chmod(path,0o644)
 def worker():
     if libc.prctl(38,1,0,0,0)!=0: raise OSError('cannot enforce no-new-privileges')
+    if GVISOR:
+        # B4: a fork error below the sandbox's pids.max 512, not a killed sandbox.
+        import resource
+        resource.setrlimit(resource.RLIMIT_NPROC,(448,448))
     os.setgroups([]); os.setgid(gid); os.setuid(uid)
     os.umask(0o022)
+if GVISOR: own_rootfs()
 try:
-    if job.get('build_cache'):
+    if job.get('build_cache') and GVISOR:
+        # The cache is host-backed: only the worker writes it, so the host
+        # sees the service user's files, never the sandbox uid's (D3, D10).
+        import errno
+        seeder=os.fork()
+        if seeder==0:
+            try: worker(); seed_build_cache(); os._exit(0)
+            except OSError as error:
+                full=error.errno in (errno.ENOSPC,errno.EDQUOT) or 'No space left on device' in str(error)
+                os._exit(28 if full else 1)
+            except BaseException: os._exit(1)
+        code=os.waitstatus_to_exitcode(os.waitpid(seeder,0)[1])
+        if code: raise OSError(errno.ENOSPC if code==28 else errno.EIO,'build cache seeding failed')
+    elif job.get('build_cache'):
         seed_build_cache()
     process=subprocess.Popen(job['argv'],cwd='/workspace',env=environment,
         stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
@@ -244,7 +393,7 @@ except OSError as error:
     result={'error':'VM build cache is full' if full else 'VM command could not start'}
 path=Path('/root/control/outcome.json')
 with path.open('w') as receipt:
-    os.chmod(path,0o600);json.dump(result,receipt);receipt.flush();os.fsync(receipt.fileno())
+    os.chmod(path,HOST_READ);json.dump(result,receipt);receipt.flush();os.fsync(receipt.fileno())
 
 '''
 
@@ -256,25 +405,8 @@ with path.open('w') as receipt:
 BUILD_CACHE_MOUNT = '/build-cache'
 
 
-def qemu_command(config, image, shares, build_cache):
-    """The qemu argv for one build VM."""
-    command = [config['qemu'], '-no-user-config', '-nodefaults', '-machine', 'pc,accel=kvm',
-        '-cpu', 'host', '-m', str(config['memory_mb']), '-smp', '2', '-nographic', '-serial', 'stdio',
-        '-monitor', 'none', '-nic', 'none', '-no-reboot', '-L', config['data_dir'], '-bios', config['firmware'],
-        '-kernel', config['kernel'], '-initrd', str(image), '-append', 'rdinit=/init console=ttyS0 panic=-1 loglevel=3',
-        '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny']
-    if build_cache is not None:
-        escaped = str(build_cache).replace(',', ',,')
-        # werror/rerror=report: a host ENOSPC or I/O error fails the guest's
-        # write. QEMU's default (werror=enospc) pauses the VM, and with no
-        # monitor nothing resumes it, so the build would hang to its deadline.
-        command.extend(['-drive', f'if=none,id=buildcache,format=raw,discard=unmap,werror=report,rerror=report,file={escaped}',
-            '-device', 'virtio-blk-pci,drive=buildcache'])
-    for tag, path, readonly in shares:
-        escaped = str(path).replace(',', ',,')
-        command.extend(['-fsdev', f'local,id={tag},path={escaped},security_model=none,readonly={"on" if readonly else "off"}',
-            '-device', f'virtio-9p-pci,fsdev={tag},mount_tag={tag}'])
-    return command
+# The launch module owns the guest argv (spec D1); kept here for existing callers.
+qemu_command = sandbox.qemu_command
 
 
 def validate_snapshot_links(workspace):
@@ -303,13 +435,17 @@ def validate_snapshot_links(workspace):
 
 
 def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, node_workspaces=(), download_info=None,
-        scratch_dir=None, build_cache=None, storage_lease=None, ci_context=None, cleanup_receipt=None):
+        scratch_dir=None, build_cache=None, storage_lease=None, ci_context=None, cleanup_receipt=None,
+        failure_evidence=None):
     """Execute argv in a disposable source snapshot; return after verified VM exit.
 
+    `failure_evidence` is an owner-only directory that keeps the supervisor
+    log tail when the supervisor exits non-zero (#3259).
+
     `scratch_dir` holds the VM's private control files (default temp dir when
-    omitted). `build_cache` is an ext4 image, owned by the caller, that outlives
-    this command: its target directory and Cargo home make later builds
-    incremental.
+    omitted). `build_cache` outlives this command, owned by the caller: its
+    target directory and Cargo home make later builds incremental. Under KVM
+    (v1) it is an ext4 image; under gVisor (v2) a private directory (D10).
     """
     workspace = Path(workspace)
     if os.getuid() == 0:
@@ -327,13 +463,18 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
         scratch = Path(scratch_dir)
         if not scratch.is_absolute() or scratch.is_symlink() or not scratch.is_dir():
             raise Unavailable('VM scratch directory must be an absolute directory')
+    cache_directory = sandbox.version(getattr(runtime, 'config', None) or {}) == sandbox.GVISOR
     if build_cache is not None:
         cache = Path(build_cache)
         try:
             info = cache.lstat()
         except OSError:
             info = None
-        if (not cache.is_absolute() or info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        if cache_directory:
+            if (not cache.is_absolute() or info is None or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise Unavailable('invalid build cache directory')
+        elif (not cache.is_absolute() or info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise Unavailable('invalid build cache image')
     validate_snapshot_links(workspace)
@@ -379,6 +520,7 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
                 or os.path.lexists(cleanup_receipt)):
             raise Unavailable('cleanup receipt requires a fresh controller-private path')
     config = runtime.config
+    gvisor = sandbox.version(config) == sandbox.GVISOR
     with command_directory(prefix='jarvis-build-vm-', dir=scratch_dir) as temporary:
         private = Path(temporary)
         control = private / 'control'; control.mkdir(mode=0o700)
@@ -406,7 +548,8 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
         entries.extend([('etc/jarvis-registry-ca.pem', stat.S_IFREG | 0o444, certificate.read_bytes(), 0, 0),
                         ('root/registry-key.pem', stat.S_IFREG | 0o400, key.read_bytes(), 0, 0)])
         entries.append(('dev/console', stat.S_IFCHR | 0o600, b'', 5, 1))
-        entries.append(('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']).read_bytes(), 0, 0))
+        if not gvisor:  # A KVM boot needs busybox and modules; a gVisor bundle drops them (D5).
+            entries.append(('bootstrap/busybox', stat.S_IFREG | 0o755, Path(config['busybox']).read_bytes(), 0, 0))
         for name in ('sh', 'mount', 'ip', 'insmod', 'poweroff'):
             entries.append(('bootstrap/' + name, stat.S_IFLNK | 0o777, b'busybox', 0, 0))
         for name in ('bin', 'sbin', 'lib', 'lib64'):
@@ -414,7 +557,7 @@ def run(runtime, workspace, argv, environment, timeout=120, node_modules=None, n
         for name, target in [('cc', '/usr/bin/gcc'), ('c++', '/usr/bin/g++'), ('cpp', '/usr/bin/cpp')]:
             entries.append(('etc/alternatives/' + name, stat.S_IFLNK | 0o777, target.encode(), 0, 0))
         module_commands = []
-        for index, path in enumerate(config['modules']):
+        for index, path in enumerate([] if gvisor else config['modules']):
             name = f'modules/{index}.ko'
             entries.append((name, stat.S_IFREG | 0o600, Path(path).read_bytes(), 0, 0))
             module_commands.append(f'insmod /{name} || poweroff -f')
@@ -457,25 +600,43 @@ mount -t 9p -o trans=virtio,version=9p2000.L,nosuid,nodev,noexec control /root/c
 /bootstrap/busybox umount /build-cache 2>/dev/null
 poweroff -f
 '''
+        job = {'argv': argv, 'environment': environment, 'uid': os.getuid(), 'gid': os.getgid(),
+               'build_cache': build_cache is not None, 'ci_context': ci_context is not None, 'ort_cache': 'ort_cache' in config}
+        if gvisor:
+            job['sandbox'] = 'gvisor'
         entries.extend([('init', stat.S_IFREG | 0o755, boot.encode(), 0, 0),
             ('guest.py', stat.S_IFREG | 0o400, GUEST_RUNNER.encode(), 0, 0),
-            ('job.json', stat.S_IFREG | 0o400, json.dumps({'argv': argv, 'environment': environment,
-                'uid': os.getuid(), 'gid': os.getgid(), 'build_cache': build_cache is not None,'ci_context':ci_context is not None,
-                'ort_cache':'ort_cache' in config}).encode(), 0, 0)])
-        image = private / 'initrd.gz'; image.write_bytes(initrd(entries))
-        command = qemu_command(config, image, shares, build_cache)
-        host_environment = {'PATH': os.defpath, 'LD_LIBRARY_PATH': config['library_dir'], 'QEMU_MODULE_DIR': config['module_dir']}
+            ('job.json', stat.S_IFREG | 0o400, json.dumps(job).encode(), 0, 0)])
+        # §6 rows for gVisor: the same sources the QEMU shares export, at their guest paths.
+        destinations = {'runtime': '/usr', 'workspace': '/workspace', 'control': '/root/control',
+                        'ci_runtime': '/ci-runtime', 'ci_objects': '/ci-git-objects', 'toolchain': '/toolchain',
+                        'registry': '/cargo/registry', 'cargo_git': '/cargo/git', 'ort_cache': '/ort-cache'}
+        destinations.update({f'node_{index}': str(Path('/workspace') / relative) for index, (relative, _) in enumerate(node_mounts)})
+        guest_mounts = [(destinations[tag], str(path), readonly) for tag, path, readonly in shares]
+        guest_mounts.insert(1, ('/etc/alternatives', '/etc/alternatives', True))
+        if gvisor and build_cache is not None:
+            guest_mounts.append(('/build-cache', str(build_cache), False))
+        owners = sandbox.trusted_owners(config)
+        host_environment = {'PATH': os.defpath}
         supervisor = Path(__file__).with_name('provider-supervisor.py')
         cleanup = private / 'cleanup-complete' if cleanup_receipt is None else cleanup_receipt
-        broker = dependency_proxy.Broker(control)
+        broker = dependency_proxy.Broker(control) if owners is None else dependency_proxy.Broker(control, owners=owners)
         if storage_lease is not None:
             storage_lease.check()
             host_environment["JARVIS_STORAGE_LEASE_FD"] = str(storage_lease.fd)
             host_environment["JARVIS_STORAGE_LEASE_FDS"] = ','.join(str(fd) for fd in getattr(storage_lease,'fds',[storage_lease.fd]))
-        with tempfile.TemporaryFile(dir=private) as log:
-            process = subprocess.Popen([sys.executable, '-I', str(supervisor), str(cleanup), *command],
-                env=host_environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                pass_fds=() if storage_lease is None else tuple(getattr(storage_lease,'fds',[storage_lease.fd])))
+        with tempfile.TemporaryFile(dir=private) as log, ExitStack() as owned:
+            if gvisor:
+                # The bundle dir outlives an unverified cleanup, like the private dir.
+                bundle_dir = owned.enter_context(command_paths(sandbox.new_private_dir('build')))
+            launch = sandbox.prepare(sandbox.Spec(runtime=config, mode='build', entries=entries,
+                mounts=guest_mounts if gvisor else shares,
+                memory_mb=config['memory_mb'], private_dir=bundle_dir if gvisor else private, archive=initrd, qemu_argv=qemu_command,
+                build_cache=None if gvisor else build_cache,
+                prefix=[sys.executable, '-I', str(supervisor), str(cleanup)], environment=host_environment,
+                stdio={'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': log, 'start_new_session': True,
+                       'pass_fds': () if storage_lease is None else tuple(getattr(storage_lease,'fds',[storage_lease.fd]))}))
+            process = sandbox.start(launch)
             try:
                 deadline = None if timeout is None else time.monotonic() + min(max(timeout, 1), 900)
                 while True:
@@ -490,12 +651,15 @@ poweroff -f
                         break
                     except subprocess.TimeoutExpired:
                         continue
-                if not cleanup_verified(cleanup):
+                sandbox.recover(launch)
+                if not (cleanup_verified(cleanup) and sandbox.cleanup_proven(launch)):
                     raise CleanupUnverified('VM command cleanup could not be verified')
                 if status:
-                    raise ExecutionFailed('VM execution failed')
+                    failure = ExecutionFailed('VM execution failed')
+                    failure.evidence = keep_failure_evidence(log, failure_evidence, status)
+                    raise failure
                 try:
-                    result = private_json(control / 'outcome.json')
+                    result = private_json(control / 'outcome.json', owners)
                 except (OSError, ValueError) as exc:
                     raise Unavailable('VM did not produce a trusted command result') from exc
                 if 'error' in result:
@@ -519,5 +683,9 @@ poweroff -f
                 finally:
                     # Signal/wait errors cannot bypass proof or delete live
                     # resources. Valid proof retains the original error type.
-                    if not cleanup_verified(cleanup):
+                    try:
+                        sandbox.recover(launch)
+                    except Exception:
+                        pass  # Recovery never replaces the original error; the proof check decides.
+                    if not (cleanup_verified(cleanup) and sandbox.cleanup_proven(launch)):
                         raise CleanupUnverified('VM command cleanup could not be verified')

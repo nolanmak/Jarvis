@@ -1974,6 +1974,8 @@ fn live_binding(tx: &Transaction<'_>, call_id: &str, session_id: &str) -> PhoneR
 }
 #[path = "phone_live_delivery.rs"]
 mod delivery;
+#[path = "phone_live_dispatch.rs"]
+mod live_dispatch;
 #[path = "phone_attention.rs"]
 mod attention;
 
@@ -2198,3 +2200,7 @@ pub use live_summary::PhoneLiveSummaryJob;
 #[path = "phone_live_playback.rs"]
 mod live_playback;
 pub use live_playback::PhoneLivePlayback;
+
+#[path = "phone_live_rejections.rs"]
+mod live_rejections;
+pub use live_rejections::{LiveRejectionRecord, PhoneLiveRejection};

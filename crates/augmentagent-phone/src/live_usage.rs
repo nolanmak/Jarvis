@@ -21,6 +21,7 @@ impl LiveError {
             Self::StartupTimeout => "startup_timeout",
             Self::CloseTimeout => "close_timeout",
             Self::ConnectionLost => "connection_lost",
+            Self::Unclassified => "unclassified",
         }
     }
 }

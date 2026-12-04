@@ -60,7 +60,7 @@ mod tests {
     const NOW: i64 = 1_000_000;
     const FIVE_MINUTES: i64 = 300_000;
     fn setup(retain_owner: bool, ttl: i64) -> (tempfile::TempDir, WorkflowStore, Lease) {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let root = augmentagent_test_support::canonical_tempdir("autoship-activity-observation-").unwrap();
         let mut store = WorkflowStore::open(&root.path().join("workflow.db")).unwrap();
         let binding = Binding {head:"candidate".into(), contract:"owner-criteria".into(), evidence_hash:"evidence".into()};
         store.register("owner/repo#7", "candidate", binding, NOW).unwrap();
@@ -125,7 +125,7 @@ mod tests {
     }
     #[test]
     fn missing_legacy_activity_is_not_a_due_work_invention() {
-        let root=tempfile::tempdir_in("/tmp").unwrap();let path=root.path().join("legacy.db");
+        let root=augmentagent_test_support::canonical_tempdir("autoship-activity-legacy-").unwrap();let path=root.path().join("legacy.db");
         Connection::open(&path).unwrap().execute_batch("CREATE TABLE legacy_fixture(id INTEGER PRIMARY KEY)").unwrap();
         std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600)).unwrap();
         let store=WorkflowStore::open_read_only(&path).unwrap().unwrap();

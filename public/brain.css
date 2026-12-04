@@ -1,0 +1,40 @@
+/* Brain graph (#3096): the variables /vendor/brain-graph/graph.css and graph.js read.
+   Upstream's page defines them inline; ours live here so the vendored files stay untouched.
+   The graph keeps its own dark surface in both themes (as upstream does), so these are the
+   dark-theme Jarvis tokens from tailwind.input.css, not the light/dark switching ones. */
+:root {
+  --brain-bg: rgb(11 14 20); --brain-bg-2: rgb(24 29 40); --brain-ink: rgb(231 234 241);
+  --brain-faint: rgb(156 165 183); --brain-accent: rgb(106 154 255); --brain-line: rgb(231 234 241 / .14);
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --surface: rgb(15 19 27); --surface-2: rgb(24 29 40); --border: var(--brain-line);
+  --text-2: var(--brain-ink); --text-3: var(--brain-faint);
+  --accent: var(--brain-accent); --accent-soft: rgb(106 154 255 / .26); --accent-ink: var(--brain-ink);
+  --radius: 16px; --nav-h: 0px;
+}
+#graph-wrap [hidden] { display: none !important; }
+#graph-wrap .faint { color: var(--brain-faint); }
+#graph-wrap .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#graph-wrap .grow { flex: 1; min-width: 0; }
+#graph-wrap .cnt { font-size: 12px; }
+#graph-wrap .btn { display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border-radius: 999px;
+  font-size: 14px; font-weight: 600; text-decoration: none; flex: none; }
+#graph-wrap button, #graph-wrap input { font: inherit; color: inherit; }
+#graph-wrap .g-btn svg { stroke: currentColor; }
+
+/* Brain view page (#3097): the chrome around the graph follows the light/dark Jarvis tokens. */
+.brain-page { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; }
+.brain-now { display: flex; align-items: center; gap: 8px; min-height: 36px; overflow: hidden; }
+.brain-now-label { flex: none; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: rgb(var(--j-faint)); }
+#brain-now { display: flex; gap: 6px; margin: 0; padding: 0; list-style: none; overflow-x: auto; scrollbar-width: none; } #brain-now li { flex: none; }
+#brain-now button, .brain-now-empty { display: inline-flex; align-items: center; min-height: 30px; padding: 0 10px; border-radius: 999px; font-size: 13px;
+  border: 1px solid rgb(var(--j-line)); background: rgb(var(--j-panel)); color: rgb(var(--j-muted)); white-space: nowrap; }
+.brain-now-empty { border-style: dashed; }
+#brain-now li:first-child button { color: rgb(var(--j-fg)); animation: brain-in .4s ease-out; }
+#brain-now .brain-now-write { border-color: rgb(var(--j-accent) / .6); } @keyframes brain-in { from { opacity: 0; transform: translateX(-6px); } }
+.brain-detail { border: 1px solid rgb(var(--j-line)); border-radius: 14px; background: rgb(var(--j-panel)); padding: 12px 14px; }
+.brain-detail-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.brain-detail-head h2 { flex: 1; min-width: 0; font-size: 16px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brain-detail dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; font-size: 14px; }
+.brain-detail dt { color: rgb(var(--j-faint)); } .brain-detail dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.brain-panel-sub { margin-top: 10px; }
+@media (prefers-reduced-motion: reduce) { #brain-now li:first-child button { animation: none; } }

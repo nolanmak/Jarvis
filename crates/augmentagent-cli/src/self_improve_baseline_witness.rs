@@ -916,9 +916,7 @@ mod tests {
     use super::*;
     pub(super) fn fixture()->(tempfile::TempDir,tempfile::TempDir,PreparedAcceptance) {fixture_for_source(AcceptanceSource::PullRequest(840))}
     fn fixture_for_source(source:AcceptanceSource)->(tempfile::TempDir,tempfile::TempDir,PreparedAcceptance) {
-        // Canonical, so the fixture also runs where /tmp is a symlink (macOS).
-        let tmp=std::fs::canonicalize("/tmp").unwrap();
-        let root=tempfile::tempdir_in(&tmp).unwrap();let control=tempfile::tempdir_in(&tmp).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("witness-root-").unwrap();let control=augmentagent_test_support::canonical_tempdir("witness-control-").unwrap();
         std::fs::write(root.path().join("behavior.py"),"READY = False\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","baseline"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
             let out=std::process::Command::new("/usr/bin/git").args(args).current_dir(root.path()).env_clear().env("PATH","/usr/bin:/bin").output().unwrap();assert!(out.status.success());
@@ -1013,7 +1011,7 @@ mod tests {
             }
             return;
         }
-        let scripts=tempfile::tempdir_in("/tmp").unwrap();let script=scripts.path().join("gh");
+        let scripts=augmentagent_test_support::canonical_tempdir("witness-scripts-").unwrap();let script=scripts.path().join("gh");
         let out=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::acceptance::baseline_witness::tests::retained_environment_mismatch_cannot_enter_paid_verifier_amendment","--nocapture"])
             .env(CHILD,&script).env("GH_BIN",&script).env("CODEX_CLI","/bin/false").env("CLAUDE_CLI","/bin/false")
@@ -1106,7 +1104,7 @@ mod tests {
             assert!(guard.bind_acceptance(&prepared,control.path()).is_err(),"negative diagnosis granted implementation authority");
             guard.finish().unwrap();return;
         }
-        let scripts=tempfile::tempdir_in("/tmp").unwrap();
+        let scripts=augmentagent_test_support::canonical_tempdir("witness-scripts-").unwrap();
         let output=tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::acceptance::baseline_witness::tests::initial_correction_receives_authenticated_private_witness_diagnosis","--nocapture"])
             .env(CHILD,"1").env("XDG_STATE_HOME",scripts.path().join("state")).env("AUGMENTAGENT_RUN_RESOURCES","1").output().await.unwrap();
@@ -1245,7 +1243,7 @@ mod tests {
             guard.finish().unwrap();
             return;
         }
-        let scripts=tempfile::tempdir_in("/tmp").unwrap();
+        let scripts=augmentagent_test_support::canonical_tempdir("witness-scripts-").unwrap();
         let out=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::acceptance::baseline_witness::tests::retained_unknown_reenters_existing_repair_without_requerying_witness","--nocapture"])
             .env(CHILD,"1").env("GH_BIN",scripts.path().join("gh")).env("AUGMENTAGENT_RUN_RESOURCES","1").env("CODEX_CLI","/bin/false").env("CLAUDE_CLI","/bin/false")
@@ -2065,7 +2063,7 @@ mod tests {
             return;
         }
         for source_kind in ["pr","issue"] {
-        let scripts=tempfile::tempdir_in("/tmp").unwrap();let script=scripts.path().join("gh");
+        let scripts=augmentagent_test_support::canonical_tempdir("witness-scripts-").unwrap();let script=scripts.path().join("gh");
         let out=std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact","self_improve::acceptance::baseline_witness::tests::qualify_reuses_complete_retained_original_witness_without_native_admission","--nocapture"])
             .env(CHILD,&script).env("AUTOSHIP_RETAINED_QUALIFICATION_SOURCE",source_kind).env("GH_BIN",&script).env("CODEX_CLI","/bin/false").env("CLAUDE_CLI","/bin/false")
@@ -2101,7 +2099,7 @@ mod tests {
         assert_eq!(Some(identity),retained_semantic_judgment(root.path(),&prepared,&custody).unwrap());
         assert_eq!(serde_json::from_str::<serde_json::Value>(&diagnosis).unwrap(),judgment);
         assert!(diagnosis.contains("Original fixture is absent and the observer measures candidate-owned test markers"));
-        let foreign=tempfile::tempdir_in("/tmp").unwrap();
+        let foreign=augmentagent_test_support::canonical_tempdir("witness-foreign-").unwrap();
         assert!(retained_semantic_diagnosis_in(root.path(),foreign.path(),&prepared,&custody).is_err());
         assert!(retained_semantic_judgment_in(root.path(),foreign.path(),&prepared,&custody).is_err(),"negative source crossed workflow authority directories");
         let mut different=prepared.clone();different.proposal.contract.criteria[0].requirement="A different owner requirement".into();

@@ -611,8 +611,16 @@ fi
 
 log "update available: $LOCAL -> $REMOTE"
 
-# What changed? Decide whether each side needs a rebuild.
-CHANGED_FILES=$(git diff --name-only "$LOCAL" "$REMOTE")
+# What changed? Decide whether each side needs a rebuild. Judge from the last
+# commit the artifacts were built from, not just HEAD: a deferred build (e.g.
+# storage busy) pulls without advancing the stamp, and diffing only
+# HEAD..origin on the next tick would skip that pull's changes for good. Every
+# decision below (Rust, dashboard, sidecars, sync scripts) uses this range.
+BASE=$LOCAL
+if [ -n "$BUILT" ] && git merge-base --is-ancestor "$BUILT" "$LOCAL" 2>/dev/null; then
+  BASE=$BUILT
+fi
+CHANGED_FILES=$(git diff --name-only "$BASE" "$REMOTE")
 NEEDS_REBUILD=0
 NEEDS_DASHBOARD_REBUILD=0
 NEEDS_COMPUTER_REBUILD=0
@@ -647,7 +655,7 @@ fi
 # Missing one means the PR merges but the daemon keeps the stale embedded copy.
 # scripts/tests/updater-rebuild-trigger.test.sh fails when a new include target
 # outside crates/ is added without being classified here.
-RUST_REBUILD_PATHS='^(crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|schema/|\.env\.example$|docs/slack-app-manifest\.json$|scripts/(autoship-hosted-ci|ci-apt-install|ci-pinned-tools|ci-build-vm|native-provider-(vm(-guest)?|mcp-relay|gateway)|run-resource-scope|autoship-deployment-readiness|autoship-verifier-checkout|autoship-registry-integrity|autoship-scope-guard|codex-tool-bridge|codex-command-sandbox|codex-build-vm|build-dependency-proxy|provider-supervisor|pdf-runtime|code-mode-compute(-guest|-prepare)?)\.py$|scripts/ci-contract\.(py|json)$|scripts/run-rs\.sh$|sidecars/code-mode-runner/runner\.ts$)'
+RUST_REBUILD_PATHS='^(crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|schema/|\.env\.example$|docs/slack-app-manifest\.json$|scripts/(autoship-hosted-ci|ci-apt-install|ci-pinned-tools|ci-build-vm|native-provider-(vm(-guest)?|mcp-relay|gateway)|run-resource-scope|autoship-deployment-readiness|autoship-verifier-checkout|autoship-registry-integrity|autoship-scope-guard|codex-tool-bridge|codex-command-sandbox|codex-build-vm|sandbox_backend|gvisor-wrapper|build-dependency-proxy|provider-supervisor|pdf-runtime|code-mode-compute(-guest|-prepare)?)\.py$|scripts/ci-contract\.(py|json)$|scripts/run-rs\.sh$|sidecars/code-mode-runner/runner\.ts$)'
 if printf '%s\n' "$CHANGED_FILES" | grep -qE "$RUST_REBUILD_PATHS"; then
   NEEDS_REBUILD=1
 fi
@@ -708,6 +716,10 @@ auto_register() {
       fi
       ;;
     Linux)
+      # Mirror of the Darwin guard: a launchd label is never a systemd unit,
+      # so without this its installer re-ran after every deploy (and
+      # install-dashboard.sh restarted the dashboard each time).
+      case "$unit_id" in com.*) return 0 ;; esac
       if ! systemctl --user list-unit-files "$unit_id" 2>/dev/null | grep -q "$unit_id"; then
         log "auto-registering $unit_id via $script_name"
         "$script_path" >> "$LOG" 2>&1 || log "auto-register $unit_id failed (continuing)"
@@ -722,5 +734,6 @@ auto_register "install-digest.sh" "augmentagent-digest.timer"  # Linux
 auto_register "install-digest.sh" "com.nolanmak.augmentagent.digest"  # macOS label (uname gate inside)
 auto_register "install-research.sh" "augmentagent-research.timer"  # Linux
 auto_register "install-research.sh" "com.nolanmak.augmentagent.research"  # macOS label (uname gate inside)
+auto_register "install-stale-prs.sh" "augmentagent-stale-prs.timer"  # Linux only
 auto_register "install-dashboard.sh" "augmentagent-dashboard.service"  # Linux
 auto_register "install-dashboard.sh" "com.nolanmak.augmentagent-dashboard"  # macOS label (uname gate inside)

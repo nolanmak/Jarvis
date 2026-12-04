@@ -31,36 +31,208 @@ pub(super) struct Evidence {
     #[serde(default)]
     pub receipts: Vec<Value>,
     /// Ratebudget: immutable reads the reader made (see `Cache` in the
-    /// reader). Kept in [`IMMUTABLE`] for later observations.
+    /// reader). Kept in the [`EvidenceStore`] for later observations.
     #[serde(default)]
     pub cache_updates: serde_json::Map<String, Value>,
+    /// #2909: a run of this commit is unfinished, so its verdict can still
+    /// change without a new run.
+    #[serde(default)]
+    pub active: bool,
+    /// #2929: the PR base this was read at, the requests the reader made,
+    /// and whether it returned a held verdict instead of reading again.
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub reused: bool,
 }
 
 impl Evidence {
     /// Evidence that was not read: deferred, never a verdict.
     pub(super) fn deferred(reason: &str) -> Self {
         Self { state: "unknown".into(), head: String::new(), failures: Vec::new(),
-            reason: reason.into(), receipts: Vec::new(), cache_updates: Default::default() }
+            reason: reason.into(), receipts: Vec::new(), cache_updates: Default::default(), active: false,
+            base: String::new(), calls: 0, reused: false }
     }
 }
 
 /// Ratebudget: answers to reads that cannot change, handed back to the
 /// reader on every observation. Keys bind the repository and an exact commit
-/// SHA (or a completed run attempt), so a stale entry is impossible; the
-/// bound only limits memory. The reader still compares every policy hash.
-static IMMUTABLE: std::sync::Mutex<Option<serde_json::Map<String, Value>>> = std::sync::Mutex::new(None);
-const IMMUTABLE_BOUND: usize = 8_192;
-
-fn immutable_snapshot() -> serde_json::Map<String, Value> {
-    IMMUTABLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone().unwrap_or_default()
+/// SHA, git blob or completed run attempt, so an entry never goes stale; the
+/// bounds only limit memory and disk. The reader still compares every policy
+/// hash.
+///
+/// #2929: the answers are also kept on disk in the worker's state directory
+/// (`autopr-hosted-ci-cache.json`). A deploy restarts the worker several
+/// times an hour and each restart used to pay the whole first read again.
+/// Nothing invalidates an entry but its age and the size bounds; a missing,
+/// corrupt or other-version file is an empty cache. Only a worker tick
+/// writes the file; a one-shot command keeps its answers in memory.
+pub(super) struct EvidenceStore {
+    path: Option<PathBuf>,
+    /// Key to (when stored, answer).
+    entries: std::collections::HashMap<String, (i64, Value)>,
+    /// Unfinished PR verdicts standing inside their backoff, per `gh`
+    /// binary, repository and PR. Memory only.
+    held: std::collections::HashMap<(String, String, u64), HeldPr>,
 }
 
-fn remember_immutable(updates: &serde_json::Map<String, Value>) {
-    if updates.is_empty() { return; }
-    let mut cache = IMMUTABLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = cache.get_or_insert_with(Default::default);
-    if cache.len() + updates.len() > IMMUTABLE_BOUND { cache.clear(); }
-    cache.extend(updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+struct HeldPr {
+    head: String,
+    base: String,
+    result: Value,
+    delay: std::time::Duration,
+    retry_at: std::time::Instant,
+}
+
+const STORE_VERSION: u64 = 1;
+const STORE_BOUND: usize = 8_192;
+const STORE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const STORE_MAX_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1_000;
+const STORE_FILE_ENV: &str = "AUGMENTAGENT_AUTOPR_HOSTED_CI_CACHE_FILE";
+/// #2929: an unfinished PR verdict stands this long after a read, doubling
+/// while nothing about it changes. Inside the wait only the PR's identity
+/// (head and base) is read; a moved head or base is read in full at once.
+const PR_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(30);
+/// The wait stops doubling at this many times its first step (240 s).
+const PR_BACKOFF_CAP_STEPS: u32 = 8;
+/// Seconds for the first step; `0` reads every PR in full every time.
+const PR_BACKOFF_ENV: &str = "AUGMENTAGENT_AUTOPR_PR_EVIDENCE_BACKOFF_SECS";
+
+fn pr_backoff() -> std::time::Duration {
+    match std::env::var(PR_BACKOFF_ENV).ok().and_then(|v| v.trim().parse().ok()) {
+        Some(seconds) => std::time::Duration::from_secs(seconds),
+        // Scripted fixtures change a PR's checks between two reads made
+        // back to back; unit tests opt in to the wait explicitly.
+        None if cfg!(test) => std::time::Duration::ZERO,
+        None => PR_BACKOFF_START,
+    }
+}
+const HELD_BOUND: usize = 1_024;
+
+impl EvidenceStore {
+    pub(super) fn open(path: Option<PathBuf>, now_ms: i64) -> Self {
+        let mut store = Self { path, entries: Default::default(), held: Default::default() };
+        let stored = store.path.as_ref().and_then(|path| std::fs::read(path).ok())
+            .filter(|bytes| bytes.len() <= 2 * STORE_MAX_BYTES)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|file| file["version"] == STORE_VERSION);
+        if let Some(Value::Object(entries)) = stored.map(|mut file| file["entries"].take()) {
+            store.entries = entries.into_iter().filter_map(|(key, row)| {
+                let at = row.get(0)?.as_i64()?;
+                Some((key, (at, row.get(1)?.clone())))
+            }).collect();
+        }
+        store.prune(now_ms);
+        store
+    }
+    fn snapshot(&self) -> serde_json::Map<String, Value> {
+        self.entries.iter().map(|(key, (_, value))| (key.clone(), value.clone())).collect()
+    }
+    fn drop_oldest(&mut self, keep: usize) {
+        let mut ages = self.entries.iter().map(|(key, (at, _))| (*at, key.clone())).collect::<Vec<_>>();
+        ages.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, key) in ages.into_iter().skip(keep) {
+            self.entries.remove(&key);
+        }
+    }
+    fn prune(&mut self, now_ms: i64) {
+        self.entries.retain(|_, (at, _)| *at <= now_ms && now_ms - *at < STORE_MAX_AGE_MS);
+        if self.entries.len() > STORE_BOUND {
+            self.drop_oldest(STORE_BOUND * 3 / 4);
+        }
+    }
+    fn remember(&mut self, updates: &serde_json::Map<String, Value>, now_ms: i64, persist: bool) {
+        if updates.is_empty() { return; }
+        self.entries.extend(updates.iter().map(|(key, value)| (key.clone(), (now_ms, value.clone()))));
+        self.prune(now_ms);
+        if persist { self.save(); }
+    }
+    fn save(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        let body = loop {
+            let entries = self.entries.iter().map(|(key, (at, value))| (key.clone(), serde_json::json!([at, value])))
+                .collect::<serde_json::Map<_, _>>();
+            let body = serde_json::json!({"version": STORE_VERSION, "entries": entries}).to_string();
+            if body.len() <= STORE_MAX_BYTES || self.entries.is_empty() { break body; }
+            self.drop_oldest(self.entries.len() * 3 / 4);
+        };
+        if let Err(error) = write_private(&path, body.as_bytes()) {
+            warn!("hosted CI evidence cache not saved: {error:#}");
+        }
+    }
+    fn held(&self, gh: &str, repository: &str, pr: u64, now: std::time::Instant) -> Option<Value> {
+        let held = self.held.get(&(gh.to_owned(), repository.to_owned(), pr)).filter(|held| now < held.retry_at)?;
+        Some(serde_json::json!({"head": held.head, "base": held.base, "result": held.result}))
+    }
+    /// Keep an unfinished PR verdict for its backoff; a green or unknown one
+    /// is never kept, so the next question is always answered by a read.
+    fn note_pr(&mut self, reading: &Reading<'_>, pr: u64, evidence: &Evidence, mut result: Value) {
+        if evidence.reused { return; }
+        let (now, start) = (reading.now, reading.backoff);
+        let key = (reading.gh.to_owned(), reading.repository.to_owned(), pr);
+        if start.is_zero() || !matches!(evidence.state.as_str(), "pending" | "failed") || evidence.base.is_empty() {
+            self.held.remove(&key);
+            return;
+        }
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("cache_updates");
+            fields.remove("calls");
+        }
+        let delay = match self.held.get(&key) {
+            Some(held) if held.result == result => (held.delay * 2).min(start * PR_BACKOFF_CAP_STEPS),
+            _ => start,
+        };
+        if self.held.len() >= HELD_BOUND { self.held.clear(); }
+        self.held.insert(key, HeldPr { head: evidence.head.clone(), base: evidence.base.clone(), result, delay, retry_at: now + delay });
+    }
+}
+
+fn write_private(path: &Path, body: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    let staged = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&staged);
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged)
+        .and_then(|mut file| file.write_all(body))
+        .and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() { let _ = std::fs::remove_file(&staged); }
+    Ok(written?)
+}
+
+fn store_path() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var(STORE_FILE_ENV) {
+        if !path.trim().is_empty() { return Some(PathBuf::from(path)); }
+    }
+    // Unit tests never write into the developer's state directory.
+    if cfg!(test) { return None; }
+    augmentagent_channel_core::state_dir::state_dir().map(|dir| dir.join("autopr-hosted-ci-cache.json"))
+}
+
+fn worker_store() -> &'static std::sync::Mutex<EvidenceStore> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<EvidenceStore>> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(EvidenceStore::open(store_path(), chrono::Utc::now().timestamp_millis())))
+}
+
+/// One evidence read: where it goes, what it may spend, and what it keeps.
+struct Reading<'a> {
+    gh: &'a str,
+    /// Canonical name: cache keys and identity checks.
+    repository: &'a str,
+    /// The name requests are addressed to.
+    api: &'a str,
+    remaining: Option<u64>,
+    /// The controller's checkout: policy files at a commit it has (or can
+    /// fetch) are read from git instead of the contents API.
+    root: Option<&'a Path>,
+    store: &'a std::sync::Mutex<EvidenceStore>,
+    now: std::time::Instant,
+    /// First step of the PR backoff; zero never holds a verdict.
+    backoff: std::time::Duration,
+    /// Whether new answers may be written to the state directory.
+    persist: bool,
 }
 
 /// An optional observation (CI repair diagnosis, integration wait): stands
@@ -230,21 +402,43 @@ pub(super) async fn inherited_policy_drift(
 
 pub(super) async fn observe(root: &Path, pr: Option<u64>, head: Option<&str>) -> Result<Evidence> {
     let repository = workflow::canonical_repository(root).await?;
-    observe_with(root, &gh_bin(), &repository, pr, head).await
+    let api = gh_budget::api_repository(&repository);
+    let remaining = gh_budget::remaining(root).await;
+    observe_in(&Reading { gh: &gh_bin(), repository: &repository, api: &api, remaining, root: Some(root),
+        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
 }
 
 async fn observe_with(
-    _root: &Path,
+    root: &Path,
     gh: &str,
     repository: &str,
     pr: Option<u64>,
     head: Option<&str>,
 ) -> Result<Evidence> {
+    let api = gh_budget::api_repository(repository);
+    observe_in(&Reading { gh, repository, api: &api, remaining: None, root: Some(root),
+        store: worker_store(), now: std::time::Instant::now(), backoff: pr_backoff(), persist: gh_budget::in_tick() }, pr, head).await
+}
+
+/// Every hosted CI evidence read goes through here: the worker's request
+/// budget, the immutable-read cache and the PR backoff all apply to each.
+async fn observe_in(reading: &Reading<'_>, pr: Option<u64>, head: Option<&str>) -> Result<Evidence> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncWriteExt;
+    let Reading { gh, repository, .. } = *reading;
+    if let Some(why) = gh_budget::evidence_refusal(reading.remaining) {
+        warn!(pr = ?pr, "{why}");
+        return Ok(Evidence::deferred(&why));
+    }
+    let (cache, held) = {
+        let store = reading.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (store.snapshot(), pr.and_then(|pr| store.held(gh, repository, pr, reading.now)))
+    };
     let private = tempfile::tempdir()?;
-    let request = serde_json::json!({"gh":gh,"repository":repository,"pr":pr,"head":head,
-        "cache":immutable_snapshot(),
+    let request = serde_json::json!({"gh":gh,"repository":repository,"api_repository":reading.api,
+        "aliases":repository_identity::repository_aliases(repository),"pr":pr,"head":head,
+        "git_dir":reading.root.and_then(|root| std::path::absolute(root).ok()),
+        "cache":cache,"held":held,
         "contract":serde_json::from_str::<Value>(CONTRACT)?,
         "policy_files":{"scripts/ci-contract.py":format!("{:x}",Sha256::digest(RUNNER)),
             "scripts/ci-apt-install.py":format!("{:x}",Sha256::digest(APT_INSTALLER)),
@@ -271,8 +465,15 @@ async fn observe_with(
         output.status.success(),
         "GitHub CI evidence reader unavailable"
     );
-    let evidence: Evidence = serde_json::from_slice(&output.stdout).context("invalid hosted CI evidence")?;
-    remember_immutable(&evidence.cache_updates);
+    let result: Value = serde_json::from_slice(&output.stdout).context("invalid hosted CI evidence")?;
+    let evidence = Evidence::deserialize(&result).context("invalid hosted CI evidence")?;
+    gh_budget::spent(evidence.calls);
+    let mut store = reading.store.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    store.remember(&evidence.cache_updates, chrono::Utc::now().timestamp_millis(), reading.persist);
+    if let Some(pr) = pr {
+        store.note_pr(reading, pr, &evidence, result);
+    }
+    drop(store);
     Ok(evidence)
 }
 
@@ -501,7 +702,25 @@ enum MainVerdict {
     /// Nothing usable yet: the head is pending and no recent ancestor
     /// completed green (a red ancestor may already be fixed at the head).
     Pending(String),
+    /// #3260: main's CI policy is newer than this controller's reviewed
+    /// policy, so no main commit can be read until the autoship pin moves.
+    RolloutPending(String),
 }
+
+/// #3260: the observation state for a main commit the reader refused
+/// because its CI policy no longer matches this controller's reviewed policy.
+const ROLLOUT_PENDING_STATE: &str = "rollout-pending";
+
+/// #3260: an answer repeated from inside a backoff window, not a new read.
+/// The caller logs a new read once and stays quiet for its repeats.
+#[derive(Debug)]
+pub(super) struct HeldMainRead(String);
+impl std::fmt::Display for HeldMainRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for HeldMainRead {}
 
 /// `observations` are `(sha, state)` newest first, starting at the head and
 /// stopping at the first completed run. `main` moves every 10–40 minutes and
@@ -516,6 +735,10 @@ fn decide_main(observations: &[(String, String)]) -> MainVerdict {
     match head_state.as_str() {
         "passed" => return MainVerdict::Green { observed: head.clone() },
         "failed" => return MainVerdict::Red,
+        // #3260: no ancestor's verdict stands in for a head this controller
+        // cannot read; only a pin move changes the answer.
+        ROLLOUT_PENDING_STATE => return MainVerdict::RolloutPending(format!(
+            "main head {head}: {CONTROLLER_ROLLOUT_PENDING}")),
         _ => {}
     }
     for (sha, state) in &observations[1..] {
@@ -532,14 +755,140 @@ fn decide_main(observations: &[(String, String)]) -> MainVerdict {
     MainVerdict::Pending(format!("head {head} {head_state}; no recently completed main commit"))
 }
 
+/// #3260: what one main commit's evidence says, as a `decide_main` state.
+/// The reader answers `unknown` with no head whenever it refuses a commit; the
+/// reason is kept so the yield names it, and a refusal because the commit's
+/// CI policy is newer than this controller's is its own state.
+fn observed_state(evidence: &Evidence, sha: &str) -> String {
+    if evidence.head == sha {
+        return evidence.state.clone();
+    }
+    if evidence.reason.contains("reviewed controller rollout required") {
+        return ROLLOUT_PENDING_STATE.into();
+    }
+    match evidence.reason.trim() {
+        "" => "unknown".into(),
+        reason => format!("unknown: {reason}"),
+    }
+}
+
 /// How many first-parent main commits to look back while the head is pending.
 const MAIN_LOOKBACK: usize = 8;
 
+/// #2909: what the worker remembers about `main` between ticks. A tick
+/// comes every ~30 s; while the head's CI was pending each one re-read the
+/// head and every recent commit from scratch (~200 REST calls a minute).
+///
+/// This lives in the worker, not in the reader: the reader is a stateless
+/// child that never persists a result, while the worker already owns the
+/// tick clock, the immutable-read cache and the request budget.
+#[derive(Default)]
+struct MainWatch {
+    /// The answer that stands until `retry_at`; no GitHub call is made.
+    held: Option<Held>,
+    retry_at: Option<std::time::Instant>,
+    delay: std::time::Duration,
+    /// Head and run state at the last read. A change restarts the backoff.
+    seen: String,
+    /// First-parent commits below a head: fixed for that head.
+    lineage: Option<(String, Vec<String>)>,
+    /// Older commits whose runs are all finished (or absent), with when they
+    /// were read. Only the head and commits with a live run are polled.
+    settled: std::collections::HashMap<String, (String, std::time::Instant)>,
+}
+
+enum Held {
+    /// The head is pending and a recent ancestor passed.
+    InheritedGreen,
+    Pending(String),
+    /// #3260: main's CI policy is past this controller's; see
+    /// [`MAIN_ROLLOUT_BACKOFF_START`].
+    RolloutPending(String),
+}
+
+static MAIN_WATCH: tokio::sync::Mutex<Option<MainWatch>> = tokio::sync::Mutex::const_new(None);
+
+/// First wait after a read that found the head's CI unfinished; doubled on
+/// every further read that finds the same head in the same state.
+const MAIN_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(30);
+const MAIN_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(240);
+/// #3260: while main's CI policy is past this controller's, only a pin move
+/// (which restarts the worker on a new build) can change the answer. Ask
+/// GitHub again after 15 minutes, doubling to an hour, instead of every 30 s.
+const MAIN_ROLLOUT_BACKOFF_START: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const MAIN_ROLLOUT_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// A settled older commit is read again after this long: a re-run can still
+/// turn it green, but it is not worth a read on every poll of the head.
+const MAIN_SETTLED_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+impl MainWatch {
+    fn hold(&mut self, held: Held, seen: String, now: std::time::Instant) {
+        let (start, cap) = match held {
+            Held::RolloutPending(_) => (MAIN_ROLLOUT_BACKOFF_START, MAIN_ROLLOUT_BACKOFF_CAP),
+            _ => (MAIN_BACKOFF_START, MAIN_BACKOFF_CAP),
+        };
+        self.delay = if self.seen == seen && !self.delay.is_zero() {
+            (self.delay * 2).clamp(start, cap)
+        } else {
+            start
+        };
+        self.seen = seen;
+        self.held = Some(held);
+        self.retry_at = Some(now + self.delay);
+    }
+    fn release(&mut self) {
+        self.held = None;
+        self.retry_at = None;
+        self.delay = std::time::Duration::ZERO;
+        self.seen.clear();
+    }
+}
+
 pub(super) async fn main_status(root: &Path) -> Result<Option<RedMain>> {
+    let mut watch = MAIN_WATCH.lock().await;
+    let watch = watch.get_or_insert_with(Default::default);
+    let now = std::time::Instant::now();
+    // Inside a backoff window nothing is asked, not even the identity.
+    if let Some(answer) = held_answer(watch, now) {
+        return answer;
+    }
     let repository = workflow::canonical_repository(root).await?;
+    let remaining = gh_budget::remaining(root).await;
+    main_status_with(root, &gh_bin(), &repository, remaining, now, watch).await
+}
+
+fn held_answer(watch: &MainWatch, now: std::time::Instant) -> Option<Result<Option<RedMain>>> {
+    let wait = watch.retry_at?.checked_duration_since(now).filter(|wait| !wait.is_zero())?;
+    // #3260: a repeat is marked, so the caller logs each read once.
+    Some(match watch.held.as_ref()? {
+        Held::InheritedGreen => Ok(None),
+        Held::Pending(why) => Err(HeldMainRead(format!(
+            "GitHub main CI pending or unavailable: {why}; next read in {}s", wait.as_secs())).into()),
+        Held::RolloutPending(why) => Err(HeldMainRead(format!(
+            "{why}; next read in {}s", wait.as_secs())).into()),
+    })
+}
+
+async fn main_status_with(
+    root: &Path,
+    gh: &str,
+    repository: &str,
+    remaining: Option<u64>,
+    now: std::time::Instant,
+    watch: &mut MainWatch,
+) -> Result<Option<RedMain>> {
+    if let Some(answer) = held_answer(watch, now) {
+        return answer;
+    }
+    // #2909: never spend the last of a budget everything else shares.
+    if gh_budget::below_floor(remaining, gh_budget::main_ci_floor()) {
+        bail!("GitHub main CI pending or unavailable: GitHub REST budget low ({} left, floor {}); main read deferred",
+            remaining.unwrap_or_default(), gh_budget::main_ci_floor());
+    }
+    let api = gh_budget::api_repository(repository);
     let (ok, raw, _) = run(
-        &gh_bin(),
-        &["api", &format!("repos/{repository}/branches/main")],
+        gh,
+        &["api", &format!("repos/{api}/branches/main")],
         root,
     )
     .await?;
@@ -548,42 +897,74 @@ pub(super) async fn main_status(root: &Path) -> Result<Option<RedMain>> {
     let head = branch["commit"]["sha"]
         .as_str()
         .context("main head unavailable")?;
-    let evidence = observe_with(root, &gh_bin(), &repository, None, Some(head)).await?;
-    let mut observations = vec![(head.to_owned(), if evidence.head == head { evidence.state.clone() } else { "unknown".into() })];
-    if !matches!(observations[0].1.as_str(), "passed" | "failed") {
-        let (ok, raw, _) = run(
-            &gh_bin(),
-            &["api", &format!("repos/{repository}/commits?sha={head}&per_page={}", MAIN_LOOKBACK + 1)],
-            root,
-        )
-        .await?;
-        if ok {
-            let commits: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-            for sha in commits.as_array().into_iter().flatten().filter_map(|c| c["sha"].as_str()).skip(1) {
-                let older = observe_with(root, &gh_bin(), &repository, None, Some(sha)).await;
-                let state = match older {
-                    Ok(e) if e.head == sha => e.state,
-                    _ => "unknown".into(),
-                };
-                let done = matches!(state.as_str(), "passed" | "failed");
-                observations.push((sha.to_owned(), state));
-                if done { break; }
+    let evidence = observe_with(root, gh, repository, None, Some(head)).await?;
+    let mut observations = vec![(head.to_owned(), observed_state(&evidence, head))];
+    if !matches!(observations[0].1.as_str(), "passed" | "failed" | ROLLOUT_PENDING_STATE) {
+        if watch.lineage.as_ref().is_none_or(|(of, _)| of != head) {
+            let (ok, raw, _) = run(
+                gh,
+                &["api", &format!("repos/{api}/commits?sha={head}&per_page={}", MAIN_LOOKBACK + 1)],
+                root,
+            )
+            .await?;
+            let commits: Value = if ok { serde_json::from_str(&raw).unwrap_or(Value::Null) } else { Value::Null };
+            watch.lineage = commits.as_array().map(|commits| {
+                (head.to_owned(), commits.iter().filter_map(|c| c["sha"].as_str()).skip(1).map(str::to_owned).collect())
+            });
+            if let Some((_, older)) = &watch.lineage {
+                watch.settled.retain(|sha, _| older.contains(sha));
             }
         }
+        for sha in watch.lineage.iter().flat_map(|(_, older)| older) {
+            let known = watch.settled.get(sha)
+                .filter(|(_, at)| now.saturating_duration_since(*at) < MAIN_SETTLED_TTL)
+                .map(|(state, _)| state.clone());
+            let state = match known {
+                Some(state) => state,
+                None => {
+                    let older = observe_with(root, gh, repository, None, Some(sha)).await;
+                    let (state, settled) = match older {
+                        // A spent quota says nothing about the commit.
+                        Ok(e) if e.head == *sha => (e.state, !e.active),
+                        Ok(e) => (observed_state(&e, sha), !e.reason.to_ascii_lowercase().contains("rate limit")),
+                        Err(_) => ("unknown".into(), false),
+                    };
+                    if settled {
+                        watch.settled.insert(sha.clone(), (state.clone(), now));
+                    }
+                    state
+                }
+            };
+            let done = matches!(state.as_str(), "passed" | "failed");
+            observations.push((sha.to_owned(), state));
+            if done { break; }
+        }
     }
+    // The head and what its runs (and its ancestors') currently say.
+    let seen = serde_json::json!([observations, evidence.active, evidence.receipts]).to_string();
     match decide_main(&observations) {
         MainVerdict::Green { observed } => {
             if observed != head {
                 info!(head, observed, "main head CI pending; newest completed main commit passed");
+                watch.hold(Held::InheritedGreen, seen, now);
+            } else {
+                watch.release();
             }
             return Ok(None);
         }
-        MainVerdict::Pending(why) => bail!("GitHub main CI pending or unavailable: {why}"),
-        MainVerdict::Red => {}
+        MainVerdict::Pending(why) => {
+            watch.hold(Held::Pending(why.clone()), seen, now);
+            bail!("GitHub main CI pending or unavailable: {why}")
+        }
+        MainVerdict::Red => watch.release(),
+        MainVerdict::RolloutPending(why) => {
+            watch.hold(Held::RolloutPending(why.clone()), seen, now);
+            bail!("{why}; next read in {}s", watch.delay.as_secs())
+        }
     }
     match evidence.state.as_str() {
         "failed" if evidence.head == head => {
-            Ok(Some(failed_main_diagnostics(root,&gh_bin(),&repository,head,&evidence.failures).await))
+            Ok(Some(failed_main_diagnostics(root,gh,repository,head,&evidence.failures).await))
         }
         _ => bail!("GitHub main CI pending or unavailable: {} {}", evidence.state, evidence.reason),
     }
@@ -737,13 +1118,23 @@ else:
 "#, log = log.to_str().unwrap());
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let observe = || observe_with(dir.path(), gh.to_str().unwrap(), "ratebudget/fixture", Some(7), None);
-        let first = observe().await.unwrap();
+        // #2929: the second read comes after the first one's backoff, so it
+        // is a full read and not the held verdict.
+        let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+        let start = std::time::Instant::now();
+        let observe_at = |seconds: u64| {
+            let (gh, store) = (gh.to_str().unwrap(), &store);
+            async move {
+                observe_in(&Reading { gh, repository: "ratebudget/fixture", api: "ratebudget/fixture", remaining: None, root: None,
+                    store, now: start + std::time::Duration::from_secs(seconds), backoff: PR_BACKOFF_START, persist: true }, Some(7), None).await
+            }
+        };
+        let first = observe_at(0).await.unwrap();
         assert_eq!(first.state, "pending", "{}", first.reason);
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("/contents/"), "{calls}");
         std::fs::write(&log, "").unwrap();
-        let second = observe().await.unwrap();
+        let second = observe_at(31).await.unwrap();
         assert_eq!(second.state, "pending", "{}", second.reason);
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(!calls.contains("/contents/") && !calls.contains("/files"), "cache hit still read: {calls}");
@@ -786,6 +1177,406 @@ else:
         assert_eq!(job_diagnostics("plain diagnostic\n"), "plain diagnostic\n");
     }
 
+    /// #2909: a scripted `gh` for main observations. Every invocation is
+    /// logged; main's head is whatever `head` holds; no commit has a run.
+    fn pending_main_gh(dir: &Path) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("calls.log");
+        let gh = dir.join("gh");
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(r#"#!/usr/bin/env python3
+import base64, json, pathlib, sys
+args = sys.argv[1:]
+open({log:?}, 'a').write(' '.join(args) + '\n')
+here = pathlib.Path({log:?}).parent
+endpoint = args[1]
+if endpoint.endswith('/branches/main'):
+    print(json.dumps({{'commit': {{'sha': (here / 'head').read_text().strip()}}}}))
+elif '/commits?sha=' in endpoint:
+    print((here / 'lineage').read_text())
+elif '/commits/' in endpoint:
+    print(json.dumps({{'files': [{{'filename': 'src/a.rs'}}]}}))
+elif '/compare/' in endpoint:
+    print(json.dumps({{'status': 'ahead', 'behind_by': 0}}))
+elif '/contents/' in endpoint:
+    path = endpoint.split('/contents/', 1)[1].split('?', 1)[0]
+    body = open({repo:?} + '/' + path, 'rb').read()
+    # `policy-drift`: main changed its CI contract after this controller.
+    if (here / 'policy-drift').exists() and path == 'scripts/ci-contract.json':
+        body += b'\n'
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(body).decode()}}))
+elif '/actions/runs?' in endpoint:
+    print(json.dumps({{'total_count': 0, 'workflow_runs': []}}))
+else:
+    sys.exit(1)
+"#, log = log.to_str().unwrap());
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (gh.to_str().unwrap().to_owned(), log)
+    }
+
+    fn main_lineage(dir: &Path, head: char, older: &str) {
+        let shas = std::iter::once(head).chain(older.chars()).map(|c| serde_json::json!({"sha": c.to_string().repeat(40)})).collect::<Vec<_>>();
+        std::fs::write(dir.join("head"), head.to_string().repeat(40)).unwrap();
+        std::fs::write(dir.join("lineage"), serde_json::to_string(&shas).unwrap()).unwrap();
+    }
+
+    fn drain_calls(log: &Path) -> Vec<String> {
+        let calls = std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_owned).collect();
+        std::fs::write(log, "").unwrap();
+        calls
+    }
+
+    /// #2909: with main's head pending and no completed ancestor, the worker
+    /// ticked every 30 s and re-read every recent commit each time. Twenty
+    /// ticks (ten minutes) must cost a bounded number of GitHub calls: the
+    /// head is re-read on a doubling backoff and settled ancestors once.
+    #[tokio::test]
+    async fn a_pending_main_head_costs_a_bounded_number_of_github_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), '1', "23456789");
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let tick = std::time::Duration::from_secs(30);
+        let mut per_tick = Vec::new();
+        for n in 0..20u32 {
+            let error = main_status_with(dir.path(), &gh, "quota/fixture", Some(5_000), start + tick * n, &mut watch)
+                .await.err().expect("a pending head with no completed ancestor yields");
+            assert!(format!("{error:#}").contains("pending"), "{error:#}");
+            per_tick.push(drain_calls(&log));
+        }
+        let counts = per_tick.iter().map(Vec::len).collect::<Vec<_>>();
+        eprintln!("GitHub calls per tick: {counts:?} (total {})", counts.iter().sum::<usize>());
+        // Reads happen at 0 s, then after 30, 60, 120 and 240 s of waiting.
+        let read = counts.iter().enumerate().filter(|(_, calls)| **calls > 0).map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(read, vec![0, 1, 3, 7, 15], "backoff doubles from 30 s to the cap: {counts:?}");
+        // After the first read only the head is polled: no ancestor is
+        // compared or has its run inventory read again.
+        for calls in &per_tick[1..] {
+            assert!(calls.len() <= 4, "a head re-read stays small: {calls:?}");
+            assert!(calls.iter().all(|c| !c.contains("/compare/") && !c.contains("commits?sha=")), "{calls:?}");
+            assert!(calls.iter().filter(|c| c.contains("/actions/runs?")).all(|c| c.contains(&"1".repeat(40))), "{calls:?}");
+        }
+        // The first read also fills the immutable cache (policy bytes and
+        // changed paths per commit). The nineteen ticks after it used to
+        // cost 45 calls each (855); now four head re-reads share 16.
+        assert!(counts[1..].iter().sum::<usize>() <= 16, "ten pending minutes cost {counts:?}");
+    }
+
+    /// #2909: a new head (or a change in its runs) restarts the backoff at
+    /// its first step, and the capped wait never exceeds a few minutes.
+    #[tokio::test]
+    async fn main_backoff_resets_when_the_head_moves_and_stops_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), 'a', "bc");
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+        let mut reads = Vec::new();
+        for second in (0..1_500).step_by(30) {
+            if second == 900 { main_lineage(dir.path(), 'd', "abc"); }
+            let _ = main_status_with(dir.path(), &gh, "quota/fixture", None, at(second), &mut watch).await.err().unwrap();
+            if !drain_calls(&log).is_empty() { reads.push(second); }
+        }
+        // 30, 60, 120, 240, 240 … then the head moves (seen at the next
+        // read, 930 s) and the wait starts again from 30 s.
+        assert_eq!(reads, vec![0, 30, 90, 210, 450, 690, 930, 960, 1020, 1140, 1380], "{reads:?}");
+    }
+
+    /// #2909: inside the reserved budget the main read is not made at all.
+    #[tokio::test]
+    async fn a_low_github_budget_defers_the_main_read_without_spending_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        main_lineage(dir.path(), 'e', "f");
+        let mut watch = MainWatch::default();
+        let now = std::time::Instant::now();
+        let error = main_status_with(dir.path(), &gh, "quota/fixture", Some(gh_budget::DEFAULT_MAIN_CI_FLOOR - 1), now, &mut watch).await.err().unwrap();
+        assert!(format!("{error:#}").contains("budget"), "{error:#}");
+        assert_eq!(drain_calls(&log), Vec::<String>::new(), "a low budget spends nothing");
+        // An unknown budget never blocks, and a low one left no backoff behind.
+        let error = main_status_with(dir.path(), &gh, "quota/fixture", None, now, &mut watch).await.err().unwrap();
+        assert!(format!("{error:#}").contains("pending"), "{error:#}");
+        assert!(!drain_calls(&log).is_empty());
+    }
+
+    /// #2929: a scripted `gh` for open PRs whose CI is still running. PR `n`
+    /// has its own head; every PR shares one base and this checkout's policy
+    /// files. Every invocation is logged.
+    fn open_prs_gh(dir: &Path) -> (String, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("calls.log");
+        let gh = dir.join("gh");
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(r#"#!/usr/bin/env python3
+import base64, glob, hashlib, json, os, sys
+args = sys.argv[1:]
+open({log:?}, 'a').write(' '.join(args) + '\n')
+repo = {repo:?}
+def head(n): return '%040x' % (0xa00 + n)
+base = 'b' * 40
+def blob(path):
+    data = open(os.path.join(repo, path), 'rb').read()
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), data
+if args[0] == 'pr':
+    print(json.dumps([{{'name': 'rust', 'state': 'PENDING'}}])); sys.exit(8)
+endpoint = args[1]
+rest = endpoint.split('/', 3)[3]
+if rest.startswith('git/trees/'):
+    paths = [os.path.relpath(p, repo) for p in glob.glob(repo + '/.github/workflows/*') + glob.glob(repo + '/scripts/ci-*')]
+    print(json.dumps({{'truncated': False, 'tree': [{{'path': p, 'type': 'blob', 'sha': blob(p)[0]}} for p in paths]}}))
+elif rest.startswith('contents/'):
+    path = rest.split('contents/', 1)[1].split('?', 1)[0]
+    sha, data = blob(path)
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'sha': sha, 'content': base64.b64encode(data).decode()}}))
+elif rest.startswith('actions/runs?'):
+    sha = rest.split('head_sha=', 1)[1].split('&', 1)[0]
+    n = int(sha, 16) - 0xa00
+    print(json.dumps({{'total_count': 1, 'workflow_runs': [{{'id': n * 10, 'run_attempt': 1, 'status': 'in_progress', 'head_sha': sha,
+        'head_branch': 'work', 'event': 'pull_request', 'path': '.github/workflows/rust.yml',
+        'repository': {{'full_name': 'Quota/PRs'}}, 'pull_requests': [{{'number': n}}]}}]}}))
+elif rest.startswith('actions/runs/'):
+    run = int(rest.split('/')[2])
+    print(json.dumps({{'total_count': 1, 'jobs': [{{'id': run + 1, 'run_id': run, 'run_attempt': 1, 'head_sha': head(run // 10),
+        'name': 'rust', 'status': 'in_progress', 'conclusion': None}}]}}))
+elif rest.startswith('pulls/') and '/files' in rest:
+    print(json.dumps([{{'filename': 'src/a.rs'}}]))
+elif rest.startswith('pulls/'):
+    n = int(rest.split('/')[1])
+    print(json.dumps({{'head': {{'sha': head(n)}}, 'base': {{'sha': base, 'ref': 'main', 'repo': {{'full_name': 'Quota/PRs'}}}}, 'state': 'open', 'changed_files': 1}}))
+else:
+    sys.exit(1)
+"#, log = log.to_str().unwrap());
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (gh.to_str().unwrap().to_owned(), log)
+    }
+
+    fn reading<'a>(gh: &'a str, store: &'a std::sync::Mutex<EvidenceStore>, now: std::time::Instant) -> Reading<'a> {
+        Reading { gh, repository: "quota/prs", api: "quota/prs", remaining: None, root: None, store, now, backoff: PR_BACKOFF_START, persist: true }
+    }
+
+    /// #2929: six open PRs with unchanged heads and CI still running, read
+    /// on eight ticks 30 s apart. It used to cost 169 calls on the first
+    /// tick (133 of them policy files, re-read for every commit) and 30 on
+    /// every tick after.
+    #[tokio::test]
+    async fn open_prs_with_unchanged_heads_cost_a_bounded_number_of_calls_per_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = open_prs_gh(dir.path());
+        let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+        let start = std::time::Instant::now();
+        let mut per_tick = Vec::new();
+        for tick in 0..8u32 {
+            for pr in 1..=6u64 {
+                let now = start + std::time::Duration::from_secs(30) * tick;
+                let evidence = observe_in(&reading(&gh, &store, now), Some(pr), None).await.unwrap();
+                assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+                assert_eq!(evidence.head, format!("{:040x}", 0xa00 + pr));
+            }
+            per_tick.push(drain_calls(&log));
+        }
+        let counts = per_tick.iter().map(Vec::len).collect::<Vec<_>>();
+        eprintln!("GitHub calls per tick for six open PRs: {counts:?} (total {})", counts.iter().sum::<usize>());
+        let contents = per_tick[0].iter().filter(|c| c.contains("/contents/")).count();
+        eprintln!("policy file reads on the first tick: {contents}");
+        assert!(contents <= 25, "policy files are read once, not once per commit: {contents}");
+        // A full read is five requests a PR (identity twice, run inventory,
+        // one unfinished run's jobs, required checks). It happens after 30,
+        // 60 and 120 s of waiting; in between a PR costs its identity read.
+        assert_eq!(&counts[1..], &[30, 6, 30, 6, 6, 6, 30], "{counts:?}");
+        for calls in [&per_tick[2], &per_tick[4]] {
+            assert!(calls.iter().all(|c| c.starts_with("api repos/quota/prs/pulls/") && !c.contains("/files")), "{calls:?}");
+        }
+    }
+
+    /// #2929: a deploy restarts the worker several times an hour. With the
+    /// cache on disk a restart re-reads only what can have changed.
+    #[tokio::test]
+    async fn a_restart_with_a_warm_disk_cache_does_not_repeat_the_first_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = open_prs_gh(dir.path());
+        let file = dir.path().join("state").join("cache.json");
+        let now_ms = || chrono::Utc::now().timestamp_millis();
+        let observe_all = |store: std::sync::Mutex<EvidenceStore>| {
+            let (gh, log) = (gh.clone(), log.clone());
+            async move {
+                for pr in 1..=3u64 {
+                    let evidence = observe_in(&reading(&gh, &store, std::time::Instant::now()), Some(pr), None).await.unwrap();
+                    assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+                }
+                drain_calls(&log)
+            }
+        };
+        let cold = observe_all(std::sync::Mutex::new(EvidenceStore::open(Some(file.clone()), now_ms()))).await;
+        assert!(cold.iter().any(|c| c.contains("/contents/")) && cold.iter().any(|c| c.contains("/git/trees/")), "{cold:?}");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // The restarted worker has no memory, only the file.
+        let warm = observe_all(std::sync::Mutex::new(EvidenceStore::open(Some(file.clone()), now_ms()))).await;
+        eprintln!("GitHub calls for three open PRs: {} cold, {} after a restart", cold.len(), warm.len());
+        assert!(warm.iter().all(|c| !c.contains("/contents/") && !c.contains("/git/trees/") && !c.contains("/files")),
+            "a restart repeated an immutable read: {warm:?}");
+        assert_eq!(warm.len(), 15, "five requests a PR: {warm:?}");
+        // A one-shot command (outside a worker tick) reads without writing.
+        let quiet = dir.path().join("untouched").join("cache.json");
+        let one_shot = std::sync::Mutex::new(EvidenceStore::open(Some(quiet.clone()), now_ms()));
+        let evidence = observe_in(&Reading { persist: false, ..reading(&gh, &one_shot, std::time::Instant::now()) }, Some(1), None).await.unwrap();
+        assert_eq!(evidence.state, "pending");
+        assert!(!quiet.parent().unwrap().exists(), "a one-shot command leaves no state behind");
+        drain_calls(&log);
+        // Without the file the restart pays the first read again.
+        std::fs::remove_file(&file).unwrap();
+        let lost = observe_all(std::sync::Mutex::new(EvidenceStore::open(Some(file), now_ms()))).await;
+        assert_eq!(lost.len(), cold.len());
+    }
+
+    /// The stale-PR sweep and every worker restart are new processes with no
+    /// answers of their own, and each used to download every policy file
+    /// again for every PR head (about 60 contents reads per five minutes).
+    /// A commit the controller's checkout has is read from git: a cold
+    /// process and a second head with the same files make no contents or
+    /// tree reads. The bytes are still hashed against the compiled policy on
+    /// every observation, and a commit git cannot supply is read as before.
+    #[tokio::test]
+    async fn policy_files_at_a_local_commit_cost_no_contents_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let (stale, main) = retained_policy_fixture(&root).await;
+        policy_git(&root, &["checkout", "-q", "-f", "-B", "work", &main]).await;
+        std::fs::write(root.join("product"), "one").unwrap();
+        let first = commit_policy_fixture(&root, "first head").await;
+        std::fs::write(root.join("product"), "two").unwrap();
+        let second = commit_policy_fixture(&root, "second head").await;
+        let absent = "c".repeat(40);
+        let heads = serde_json::json!({"1": first, "2": second, "3": stale, "4": absent}).to_string();
+        let log = dir.path().join("calls.log");
+        let gh = dir.path().join("gh");
+        let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let script = format!(r#"#!/usr/bin/env python3
+import base64, glob, hashlib, json, os, sys
+args = sys.argv[1:]
+open({log:?}, 'a').write(' '.join(args) + '\n')
+repo, heads, base = {repo:?}, json.loads({heads:?}), {main:?}
+def blob(path):
+    data = open(os.path.join(repo, path), 'rb').read()
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest(), data
+if args[0] == 'pr':
+    print(json.dumps([{{'name': 'rust', 'state': 'PENDING'}}])); sys.exit(8)
+rest = args[1].split('/', 3)[3]
+if rest.startswith('git/trees/'):
+    paths = [os.path.relpath(p, repo) for p in glob.glob(repo + '/.github/workflows/*') + glob.glob(repo + '/scripts/ci-*')]
+    print(json.dumps({{'truncated': False, 'tree': [{{'path': p, 'type': 'blob', 'sha': blob(p)[0]}} for p in paths]}}))
+elif rest.startswith('contents/'):
+    sha, data = blob(rest.split('contents/', 1)[1].split('?', 1)[0])
+    print(json.dumps({{'type': 'file', 'encoding': 'base64', 'sha': sha, 'content': base64.b64encode(data).decode()}}))
+elif rest.startswith('actions/runs?'):
+    print(json.dumps({{'total_count': 0, 'workflow_runs': []}}))
+elif rest.startswith('pulls/') and '/files' in rest:
+    print(json.dumps([{{'filename': 'src/a.rs'}}]))
+elif rest.startswith('pulls/'):
+    head = heads[rest.split('/')[1]]
+    print(json.dumps({{'head': {{'sha': head}}, 'base': {{'sha': base, 'ref': 'main', 'repo': {{'full_name': 'local/policy'}}}}, 'state': 'open', 'changed_files': 1}}))
+else:
+    sys.exit(1)
+"#, log = log.to_str().unwrap());
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = gh.to_str().unwrap();
+        // Every observation is a separate process: a fresh store, no disk.
+        let observe_as_new_process = |pr: u64| {
+            let (root, log) = (root.clone(), log.clone());
+            async move {
+                let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+                let reading = Reading { gh, repository: "local/policy", api: "local/policy", remaining: None,
+                    root: Some(&root), store: &store, now: std::time::Instant::now(), backoff: PR_BACKOFF_START, persist: false };
+                let evidence = observe_in(&reading, Some(pr), None).await.unwrap();
+                (evidence, drain_calls(&log))
+            }
+        };
+        for pr in [1, 2] {
+            let (evidence, calls) = observe_as_new_process(pr).await;
+            assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+            assert!(calls.iter().all(|c| !c.contains("/contents/") && !c.contains("/git/trees/")),
+                "PR {pr}: a policy file at a local commit was downloaded: {calls:?}");
+            assert!(calls.iter().any(|c| c.contains("/actions/runs?")), "mutable state is still read: {calls:?}");
+        }
+        // A local read certifies nothing: drifted policy still refuses.
+        let (evidence, calls) = observe_as_new_process(3).await;
+        assert_eq!(evidence.state, "unknown");
+        assert!(evidence.reason.contains("CI policy changed"), "{}", evidence.reason);
+        assert!(calls.iter().all(|c| !c.contains("/contents/")), "{calls:?}");
+        // A head this checkout cannot fetch falls back to the API, for that
+        // commit only; the local base costs nothing.
+        let (evidence, calls) = observe_as_new_process(4).await;
+        assert_eq!(evidence.state, "pending", "{}", evidence.reason);
+        let contents = calls.iter().filter(|c| c.contains("/contents/")).collect::<Vec<_>>();
+        assert!(!contents.is_empty() && contents.iter().all(|c| c.ends_with(&format!("?ref={absent}"))), "{calls:?}");
+    }
+
+    /// #2929: the disk cache is bounded in age and size, and anything
+    /// unreadable is an empty cache, never an error.
+    #[test]
+    fn the_disk_cache_is_bounded_in_age_and_size_and_tolerates_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cache.json");
+        let t0 = 1_800_000_000_000_i64;
+        let one = |key: &str| std::iter::once((key.to_owned(), serde_json::json!("digest"))).collect::<serde_json::Map<_, _>>();
+        let mut store = EvidenceStore::open(Some(file.clone()), t0);
+        store.remember(&one("contents:o/r:old"), t0, true);
+        store.remember(&one("contents:o/r:new"), t0 + STORE_MAX_AGE_MS - 1, true);
+        assert_eq!(EvidenceStore::open(Some(file.clone()), t0 + STORE_MAX_AGE_MS - 1).snapshot().len(), 2);
+        let aged = EvidenceStore::open(Some(file.clone()), t0 + STORE_MAX_AGE_MS);
+        assert_eq!(aged.snapshot().keys().collect::<Vec<_>>(), vec!["contents:o/r:new"], "entries end with their age");
+        // Past the entry bound the oldest quarter goes, never everything.
+        let many = (0..=STORE_BOUND).map(|n| (format!("blob:o/r:{n}"), serde_json::json!(n))).collect::<serde_json::Map<_, _>>();
+        let mut store = EvidenceStore::open(Some(file.clone()), t0);
+        store.remember(&one("contents:o/r:oldest"), t0, true);
+        store.remember(&many, t0 + 1, true);
+        let kept = store.snapshot();
+        assert_eq!(kept.len(), STORE_BOUND * 3 / 4);
+        assert!(!kept.contains_key("contents:o/r:oldest"));
+        assert!(std::fs::metadata(&file).unwrap().len() as usize <= STORE_MAX_BYTES);
+        // One oversized answer cannot grow the file past its byte bound.
+        store.remember(&std::iter::once(("files:o/r:huge".to_owned(), serde_json::json!("x".repeat(STORE_MAX_BYTES)))).collect(), t0 + 2, true);
+        assert!(std::fs::metadata(&file).unwrap().len() as usize <= STORE_MAX_BYTES);
+        for junk in [&b"{not json"[..], br#"{"version":99,"entries":{"k":[1,"v"]}}"#, br#"{"version":1,"entries":{"k":"v"}}"#] {
+            std::fs::write(&file, junk).unwrap();
+            assert!(EvidenceStore::open(Some(file.clone()), t0).snapshot().is_empty());
+        }
+    }
+
+    /// #2929: a moved head is read in full at once, and a spent budget
+    /// defers the read without a request.
+    #[tokio::test]
+    async fn a_held_pr_verdict_never_hides_a_moved_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = open_prs_gh(dir.path());
+        let store = std::sync::Mutex::new(EvidenceStore::open(None, 0));
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+        observe_in(&reading(&gh, &store, at(0)), Some(1), None).await.unwrap();
+        observe_in(&reading(&gh, &store, at(30)), Some(1), None).await.unwrap();
+        drain_calls(&log);
+        let held = observe_in(&reading(&gh, &store, at(60)), Some(1), None).await.unwrap();
+        assert!(held.reused && held.state == "pending");
+        assert_eq!(drain_calls(&log).len(), 1);
+        // The store believes another head: the reader sees the live one.
+        store.lock().unwrap().held.get_mut(&(gh.clone(), "quota/prs".to_owned(), 1)).unwrap().head = "c".repeat(40);
+        let fresh = observe_in(&reading(&gh, &store, at(61)), Some(1), None).await.unwrap();
+        assert!(!fresh.reused);
+        assert_eq!(fresh.head, format!("{:040x}", 0xa01));
+        assert_eq!(drain_calls(&log).len(), 5);
+        let low = Reading { remaining: Some(gh_budget::DEFAULT_EVIDENCE_FLOOR - 1), ..reading(&gh, &store, at(400)) };
+        let deferred = observe_in(&low, Some(1), None).await.unwrap();
+        assert_eq!(deferred.state, "unknown");
+        assert!(deferred.reason.contains("budget low"), "{}", deferred.reason);
+        assert_eq!(drain_calls(&log), Vec::<String>::new());
+    }
+
     fn obs(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
     }
@@ -806,6 +1597,56 @@ else:
             MainVerdict::Pending(why) if why.contains("p1") && why.contains("failed")));
         assert!(matches!(decide_main(&obs(&[("h", "pending"), ("p1", "pending")])), MainVerdict::Pending(_)));
         assert!(matches!(decide_main(&[]), MainVerdict::Pending(_)));
+    }
+
+    /// #3260: a main whose CI policy is newer than this controller's reviewed
+    /// policy reads as `unknown` at every commit. That is a rollout wait with
+    /// one cure (move the pin), not "main CI unavailable".
+    #[test]
+    fn a_controller_policy_mismatch_is_rollout_pending_not_unknown() {
+        let stale = ROLLOUT_PENDING_STATE;
+        assert!(matches!(decide_main(&obs(&[("h", stale), ("p1", stale), ("p2", stale)])),
+            MainVerdict::RolloutPending(why) if why.contains("controller rollout pending") && why.contains('h')));
+        // An older green commit from before the policy change cannot vouch
+        // for a head this controller cannot read.
+        assert!(matches!(decide_main(&obs(&[("h", stale), ("p1", "passed")])), MainVerdict::RolloutPending(_)));
+        // Any other unknown names its cause instead of a bare "unknown".
+        assert!(matches!(decide_main(&obs(&[("h", "unknown: main source moved")])),
+            MainVerdict::Pending(why) if why.contains("main source moved") && why.contains("no recently completed main commit")));
+    }
+
+    /// #3260: the worker logged "GitHub main CI unavailable ... unknown; no
+    /// recently completed main commit" every 30 s for nine hours while main
+    /// was green: main had moved its CI policy past the pinned controller.
+    /// The read must name the rollout, and wait far longer than 30 s before
+    /// asking GitHub again, because only a pin move can change the answer.
+    #[tokio::test]
+    async fn main_past_the_controller_policy_names_the_rollout_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, log) = pending_main_gh(dir.path());
+        // Its own repository: the worker-wide immutable-read cache must not
+        // answer with another test's (undrifted) policy digests.
+        main_lineage(dir.path(), '1', "23456789");
+        std::fs::write(dir.path().join("policy-drift"), "").unwrap();
+        let mut watch = MainWatch::default();
+        let start = std::time::Instant::now();
+        let error = main_status_with(dir.path(), &gh, "rollout/fixture", Some(5_000), start, &mut watch)
+            .await.err().expect("a controller behind main's CI policy cannot read main");
+        let text = format!("{error:#}");
+        assert!(text.contains(CONTROLLER_ROLLOUT_PENDING), "{text}");
+        assert!(!text.contains("no recently completed main commit"), "{text}");
+        assert_eq!(super::super::infra_failure_reason(&text), Some("controller CI policy rollout pending"), "{text}");
+        assert!(error.downcast_ref::<HeldMainRead>().is_none(), "a fresh read is logged: {text}");
+        drain_calls(&log);
+        // Ten minutes of 30 s ticks: the same named answer, no GitHub call,
+        // and each one marked as held so the caller does not re-log it.
+        for n in 1..20u32 {
+            let error = main_status_with(dir.path(), &gh, "rollout/fixture", Some(5_000), start + std::time::Duration::from_secs(30) * n, &mut watch)
+                .await.err().unwrap();
+            assert!(format!("{error:#}").contains("controller rollout pending"), "{error:#}");
+            assert!(error.downcast_ref::<HeldMainRead>().is_some(), "{error:#}");
+        }
+        assert_eq!(drain_calls(&log), Vec::<String>::new(), "no re-poll inside the rollout backoff");
     }
 
     async fn policy_git(root: &Path, args: &[&str]) -> String {
@@ -877,7 +1718,7 @@ else:
     }
     #[tokio::test]
     async fn inherited_policy_drift_requests_reconciliation_without_blessing_stale_ci() {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         let (old, main) = retained_policy_fixture(&root).await;
         let audit = test_resource_audit(directory.path());
@@ -935,7 +1776,7 @@ else:
     #[tokio::test]
     async fn candidate_policy_edits_cannot_masquerade_as_inherited_drift() {
         use sha2::{Digest, Sha256};
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         retained_policy_fixture(&root).await;
         let path = ".github/workflows/apple-notes.yml";
@@ -965,7 +1806,7 @@ else:
     }
     #[tokio::test]
     async fn unreviewed_main_policy_cannot_supply_reconciliation_authority() {
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         let (old, _) = retained_policy_fixture(&root).await;
         let path = ".github/workflows/apple-notes.yml";
@@ -1003,7 +1844,7 @@ else:
     #[tokio::test]
     async fn legacy_parked_policy_drift_gets_a_same_day_reconciliation_without_state_edits() {
         use crate::autoship_workflow::{Binding, NextAction, Stage, WorkflowStore};
-        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-policy-").unwrap();
         let root = directory.path().join("repo");
         retained_policy_fixture(&root).await;
         let head = commit_policy_fixture(&root, "preserved candidate").await;
@@ -1111,10 +1952,7 @@ else:
 
     #[tokio::test]
     async fn prepublication_requires_a_checkout_without_claiming_a_passing_gate() {
-        let directory = tempfile::Builder::new()
-            .prefix("hosted-ci-preflight-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let directory = augmentagent_test_support::canonical_tempdir("hosted-ci-preflight-").unwrap();
         let audit = test_resource_audit(directory.path());
         let error = preflight(directory.path(), &audit).await.unwrap_err();
         assert!(error.downcast_ref::<AwaitingHostedCi>().is_none());

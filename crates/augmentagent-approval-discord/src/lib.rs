@@ -14,6 +14,7 @@ pub mod imessage_owner;
 pub mod imessage_owner_control;
 pub mod compute_inputs;
 pub mod conversation;
+pub mod conversation_card;
 pub mod interaction;
 pub mod owner_text;
 #[cfg(test)]
@@ -21,6 +22,7 @@ mod yolo_isolation_tests;
 pub mod voice_bridge;
 pub mod voice_tool;
 mod broker;
+mod crm_cmd;
 mod custom_id;
 mod event_handler;
 mod journal_cmd;
@@ -30,6 +32,8 @@ mod nudge;
 pub mod owner_alerts;
 // #1292 — the shared owner-command registry (Discord triggers, Slack mapping).
 pub mod owner_commands;
+// #2914 — archive owner Discord images to S3; delete a turn's image temp files.
+pub mod owner_images;
 pub mod phone;
 pub mod autoship;
 pub mod nonce;
@@ -52,10 +56,12 @@ pub mod sync;
 pub mod timeparse;
 
 pub use broker::{DiscordApprovalBroker, DiscordConfig};
+pub use conversation_card::{dashboard_public_base, ConversationReader, ConversationSnapshot};
 // #501 — `append_envelope_markers` is shared with the CLI's Back-to-queue
 // repost so it renders the same To/cc/bcc decoration as the Revise repost.
 pub use event_handler::{append_envelope_markers, chunk_for_discord, edit_card_for_action, note_compose_card};
 pub use event_handler::{fetch_owner_history, interrupted_turn_target, INTERRUPTED_TURN_NOTICE};
+pub use crm_cmd::{web_crm_reply, CRM_NO_WIKI, CRM_TEXT_USAGE};
 pub use journal_cmd::{parse_journal_command, JournalCmd, JOURNAL_NOT_CONFIGURED, JOURNAL_USAGE};
 // #35 Phase 5: the email channel appends the needs-input marker to the
 // persisted draft via this; the card decodes it on render. `NeedsInput` is
@@ -79,6 +85,11 @@ pub use loops::{
     next_cron_firing_ms, normalize_and_validate_cron, parse_interval, pause_after_failures,
     validate_tz, LoopCommandParser, LoopPoster, LoopRunner, LoopScheduler, ParsedLoop,
 };
+// #2817 — loops and reminders in Jarvis Dashboard threads.
+pub use loops::{
+    handle_loop_command_on, handle_web_text, is_web_loop_text, parse_one_shot_reminder, parse_web_loop_ref,
+    resolve_web_reminder, web_loop_ref, WebAwareLoopPoster, WebReminderOutcome, WEB_LOOP_CHANNEL,
+};
 // #1292 — Slack's loop command reuses the deterministic grammar and checks.
 pub use loops::{parse_create_args, validate_parsed};
 // #2246 — loop findings emailed to allowlisted owner addresses.
@@ -89,7 +100,7 @@ pub use loops::{
 pub use nudge::NudgeScheduler;
 pub use status_bus::{StatusBus, StatusChanged};
 pub use surface::{ApprovalSurface, ComposedSurface};
-pub use presets::{Preset, MAX_REDRAFT_ITERATIONS, PRESETS};
+pub use presets::{redraft, refine as quick_refine, Preset, Refine, MAX_REDRAFT_ITERATIONS, PRESETS};
 // #1289 — what the Slack approval surface reuses unchanged from the Discord
 // card: the needs-input feedback shape and the Revise-result header.
 pub use layout::{fill_feedback, revise_result_prefix};
@@ -551,6 +562,11 @@ pub trait QueryHandler: Send + Sync {
     fn autoship_progress_status_lost(&self,_delivery:&autoship::ProgressDelivery)->anyhow::Result<()> {Ok(())}
     async fn answer(&self, ctx: &AuditCtx, question: &str) -> anyhow::Result<String>;
 
+    /// #2812 — whether the native provider named `provider` ("claude",
+    /// "codex") can serve an owner turn right now (not on a cooldown).
+    /// A surface falls back down the chain when it cannot.
+    fn native_provider_ready(&self, _provider: &str) -> bool { true }
+
     /// Attach the private voice-tool endpoint after the Discord gateway has
     /// connected. Non-voice query handlers keep the default no-op behavior.
     fn attach_voice_tools(&self, _service: std::sync::Arc<voice_tool::VoiceToolService>) {}
@@ -605,6 +621,23 @@ pub trait QueryHandler: Send + Sync {
         _cx: owner_text::OwnerCommandCtx,
         _text: &str,
     ) -> Option<owner_text::OwnerCommandOutcome> {
+        None
+    }
+
+    /// #2874 — whether `text` typed in a Jarvis Dashboard thread is one of
+    /// this handler's owner commands. Must be pure: the runner asks this
+    /// before it claims the turn, and runs the command only once the claim
+    /// proves the turn was not cancelled while queued.
+    fn is_web_owner_command(&self, _text: &str) -> bool {
+        false
+    }
+
+    /// #2874 — run an owner command typed in Jarvis Dashboard thread
+    /// `thread_id` as turn `turn_id`, with no model call. Called only for
+    /// text [`Self::is_web_owner_command`] accepted, and only after the
+    /// turn was claimed, because a command may change state. `Some` is the
+    /// reply, stored as the turn's answer.
+    async fn web_owner_command(&self, _thread_id: &str, _turn_id: &str, _text: &str) -> Option<String> {
         None
     }
 

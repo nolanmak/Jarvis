@@ -321,7 +321,7 @@ mod tests {
             return;
         }
         // Keep the IPC fixture within Unix socket path limits under managed TMPDIR.
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("whatsapp-phone-").unwrap();
         let store = Arc::new(Store::open(dir.path().join("db")).unwrap());
         let account = SurfaceAccountRef::new(
             SurfacePlatform::new("whatsapp").unwrap(),

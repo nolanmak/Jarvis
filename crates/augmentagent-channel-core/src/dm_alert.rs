@@ -140,10 +140,10 @@ pub fn evaluate(
 /// Where a DM alert points the owner: the dashboard's message history, read
 /// from the dashboard's own `AUGMENTAGENT_PUBLIC_URL` / `DASHBOARD_PORT`. A
 /// non-HTTP(S) origin is ignored, not allowed to fail every alert.
+/// The origin check is shared with the Discord card's conversation link
+/// (`augmentagent_approval_discord::dashboard_public_base`, #3108).
 pub fn dashboard_history_url() -> String {
-    let public = std::env::var("AUGMENTAGENT_PUBLIC_URL").unwrap_or_default();
-    let public = public.trim().trim_end_matches('/');
-    if public.starts_with("https://") || public.starts_with("http://") {
+    if let Some(public) = augmentagent_approval_discord::dashboard_public_base() {
         return format!("{public}/history");
     }
     format!("http://localhost:{}/history",

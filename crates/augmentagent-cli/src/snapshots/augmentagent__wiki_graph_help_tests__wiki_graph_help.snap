@@ -1,0 +1,19 @@
+---
+source: crates/augmentagent-cli/src/main.rs
+expression: help
+---
+Print the wiki as a graph of pages and typed edges (#3093).
+
+Nodes are core-section pages plus ghosts for missing link targets. Edges are `link`, `org` (person to org page) and `cosource` (pages citing the same message). Names, paths, public tags and freshness only: never page bodies or owner-only tags.
+
+Usage: graph [OPTIONS]
+
+Options:
+      --json
+          Print `{nodes, edges, groups, generated_at_ms}` as JSON instead of a summary
+
+      --include-memory
+          Add `memory` nodes (#3098) from the database: phone profile facts, call summary notes and loop findings, with a `subtype` of `fact`, `call` or `finding`. Keys and labels only, never fact values, summaries or finding text
+
+  -h, --help
+          Print help (see a summary with '-h')

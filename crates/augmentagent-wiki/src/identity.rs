@@ -17,6 +17,7 @@ use serde_yaml_ng::Value;
 use tracing::warn;
 
 use crate::layout::WikiLayout;
+use crate::normalize::{normalize_identity, IdentityKey};
 
 /// Multi-platform identity block lifted from a `people/<slug>.md` front-matter.
 ///
@@ -85,6 +86,37 @@ fn one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error>
 }
 
 impl Identities {
+    /// Every identity on the page as a normalized [`IdentityKey`] (#3183),
+    /// deduplicated. Entries that do not normalize (a short code, an
+    /// address) are left out: they cannot link two pages.
+    pub fn keys(&self) -> Vec<IdentityKey> {
+        let lists: [(&str, &[String]); 6] = [
+            ("email", &self.email),
+            ("phone", &self.phone),
+            ("imessage", &self.imessage),
+            ("whatsapp", &self.whatsapp),
+            ("telegram", &self.telegram),
+            ("instagram", &self.instagram),
+        ];
+        let scalars = [
+            ("linkedin", &self.linkedin),
+            ("discord", &self.discord),
+            ("twitter", &self.twitter),
+            ("slack", &self.slack),
+        ];
+        let pairs = lists
+            .into_iter()
+            .flat_map(|(kind, ids)| ids.iter().map(move |id| (kind, id.as_str())))
+            .chain(scalars.into_iter().filter_map(|(kind, id)| Some((kind, id.as_deref()?))));
+        let mut keys: Vec<IdentityKey> = Vec::new();
+        for key in pairs.filter_map(|(kind, id)| normalize_identity(kind, id)) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     /// `true` if this identity block has an entry for `platform` matching `id`.
     /// Case-sensitive for IDs (emails are lowercased before comparison since
     /// address case is non-significant per RFC 5321, but we don't normalize
@@ -129,6 +161,13 @@ impl Identities {
 /// field optional so legacy pages (no `identities:` block) deserialize cleanly.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct FrontMatter {
+    kind: Option<String>,
+    /// Display name (#3180). Read leniently: a malformed value must not drop
+    /// the page from the index.
+    #[serde(default)]
+    name: Option<Value>,
+    status: Option<String>,
+    redirect: Option<String>,
     #[serde(default)]
     identities: Identities,
     /// User-set engagement opt-in (#13). When `true` *and* the page carries
@@ -163,6 +202,11 @@ pub struct PersonPage {
     /// `household:` front-matter (#1539), as bare slugs: `[[sam-doe]]` and
     /// `sam-doe.md` are both written by hand and both name `sam-doe`.
     pub household: Vec<String>,
+    /// Display name: front-matter `name:`, else the page's first `# ` heading.
+    pub name: Option<String>,
+    /// Normalized identity keys (#3183): the page's own identities plus any
+    /// attached during this run by [`crate::resolve::get_or_create_person`].
+    pub keys: Vec<IdentityKey>,
 }
 
 /// In-memory index of every `people/*.md` page's identity block. Rebuild on
@@ -188,7 +232,10 @@ impl IdentityIndex {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            if !entry.file_type()?.is_file()
+                || path.extension().and_then(|s| s.to_str()) != Some("md")
+                || matches!(path.file_name().and_then(|s| s.to_str()), Some("index.md" | "log.md"))
+            {
                 continue;
             }
             let slug = match path.file_stem().and_then(|s| s.to_str()) {
@@ -197,22 +244,67 @@ impl IdentityIndex {
             };
 
             match parse_front_matter(&path) {
-                Ok(fm) => {
+                Ok((fm, name)) if fm.redirect.is_none()
+                    && !matches!(fm.status.as_deref(), Some("draft" | "deprecated"))
+                    && matches!(fm.kind.as_deref(), None | Some("person")) => {
                     let household = fm.household.iter().map(|s| page_slug(s)).collect();
+                    let keys = fm.identities.keys();
                     people.push(PersonPage {
                         slug, path, identities: fm.identities, close: fm.close,
-                        aliases: fm.aliases, household,
+                        aliases: fm.aliases, household, name, keys,
                     })
                 }
+                Ok(_) => {}
                 Err(e) => warn!(path = %path.display(), error = %e, "skipping page with bad front-matter"),
             }
         }
         Ok(Self { people })
     }
 
-    /// O(n) scan — hundreds of pages, irrelevant at our scale.
+    /// O(n) scan — hundreds of pages, irrelevant at our scale. Matches on
+    /// the normalized identity (#3183), so `4155550123`, `+1 415-555-0123`
+    /// and `14155550123@s.whatsapp.net` all find the page holding
+    /// `+14155550123`; a raw value that does not normalize still matches
+    /// verbatim.
     pub fn lookup(&self, platform: &str, id: &str) -> Option<&PersonPage> {
-        self.people.iter().find(|p| p.identities.matches(platform, id))
+        let key = normalize_identity(platform, id);
+        self.people.iter().find(|p| {
+            key.as_ref().is_some_and(|k| p.keys.contains(k)) || p.identities.matches(platform, id)
+        })
+    }
+
+    /// Record that `slug` (at `path`) holds `identities`, so later lookups in
+    /// the same run find it before the page is written or re-read. Used by
+    /// [`crate::resolve::get_or_create_person`].
+    pub(crate) fn attach(
+        &mut self,
+        slug: &str,
+        path: &Path,
+        identities: &[(String, String)],
+        name: Option<&str>,
+    ) {
+        let i = match self.people.iter().position(|p| p.slug == slug) {
+            Some(i) => i,
+            None => {
+                self.people.push(PersonPage {
+                    slug: slug.to_string(),
+                    path: path.to_path_buf(),
+                    identities: Identities::default(),
+                    close: false,
+                    aliases: Vec::new(),
+                    household: Vec::new(),
+                    name: name.map(str::to_string),
+                    keys: Vec::new(),
+                });
+                self.people.len() - 1
+            }
+        };
+        let page = &mut self.people[i];
+        for key in identities.iter().filter_map(|(k, v)| normalize_identity(k, v)) {
+            if !page.keys.contains(&key) {
+                page.keys.push(key);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -259,9 +351,26 @@ fn page_slug(raw: &str) -> String {
 /// the page's email/phone identities over it is worse than losing the handle.
 /// Anything else still fails, so `IdentityIndex::build` keeps skipping pages
 /// whose front-matter is genuinely unusable.
-fn parse_front_matter(path: &Path) -> anyhow::Result<FrontMatter> {
+fn parse_front_matter(path: &Path) -> anyhow::Result<(FrontMatter, Option<String>)> {
     let raw = fs::read_to_string(path)?;
-    let yaml = match extract_yaml_block(&raw) {
+    let fm = front_matter(path, &raw)?;
+    let name = match &fm.name {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => first_heading(&raw),
+    };
+    Ok((fm, name))
+}
+
+/// The first `# ` heading of a page, trimmed.
+fn first_heading(raw: &str) -> Option<String> {
+    raw.lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+}
+
+fn front_matter(path: &Path, raw: &str) -> anyhow::Result<FrontMatter> {
+    let yaml = match extract_yaml_block(raw) {
         Some(y) => y,
         None => return Ok(FrontMatter::default()),
     };

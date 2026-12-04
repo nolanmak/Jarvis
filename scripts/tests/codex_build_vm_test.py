@@ -226,6 +226,74 @@ class BuildScratchPlacementTests(unittest.TestCase):
         self.assertEqual(type(error).__name__, 'ExecutionFailed',
                          'verified supervisor failure must survive bridge dispatch as execution failure')
 
+    def supervisor_failure_fixture(self, root, written, evidence):
+        """A supervisor that writes `written` to its log, then exits 1 after verified cleanup."""
+        from unittest.mock import Mock
+        workspace = root / 'workspace'; workspace.mkdir()
+        runtime = self.runtime(root); process = Mock(); process.poll.return_value = None; seen = {}
+        def launch(command, **kwargs):
+            seen['cleanup'] = Path(command[3])
+            kwargs['stderr'].write(written); kwargs['stderr'].flush()
+            return process
+        def wait(**kwargs):
+            seen['cleanup'].write_bytes(b'all-descendants-reaped\n'); seen['cleanup'].chmod(0o600)
+            process.poll.return_value = 1
+            return 1
+        process.wait.side_effect = wait
+        def certificate(command, **kwargs):
+            Path(command[command.index('-keyout') + 1]).write_bytes(b'fixture key')
+            Path(command[command.index('-out') + 1]).write_bytes(b'fixture certificate')
+        from io import StringIO
+        warnings = StringIO()
+        with patch.object(vm.subprocess, 'run', side_effect=certificate), \
+                patch.object(vm, 'initrd', return_value=b'fixture'), \
+                patch.object(vm, 'qemu_command', return_value=['synthetic-qemu']), \
+                patch.object(vm.dependency_proxy, 'Broker'), \
+                patch.object(vm.subprocess, 'Popen', side_effect=launch), \
+                patch.object(vm.sys, 'stderr', warnings):
+            with self.assertRaises(vm.ExecutionFailed) as raised:
+                vm.run(runtime, workspace, ['true'], {}, scratch_dir=str(root), failure_evidence=evidence)
+        return raised.exception, warnings.getvalue()
+
+    def test_supervisor_failure_keeps_a_private_log_tail_as_evidence(self):
+        """#3259: a supervisor exit was undiagnosable; its log was discarded."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'supervisor-failures'
+            noise = b'x' * (vm.FAILURE_LOG_TAIL * 2)
+            error, warnings = self.supervisor_failure_fixture(
+                root, noise + b'\nrunsc: SYNTHETIC_GUEST_STDERR cannot create sandbox\n', str(evidence))
+            self.assertEqual(str(error), 'VM execution failed', 'public failure text must not gain guest output')
+            files = list(evidence.iterdir())
+            self.assertEqual(len(files), 1, files)
+            kept = files[0].read_bytes()
+            self.assertTrue(kept.endswith(b'runsc: SYNTHETIC_GUEST_STDERR cannot create sandbox\n'), kept[-200:])
+            self.assertLessEqual(len(kept), vm.FAILURE_LOG_TAIL)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+            self.assertEqual(evidence.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(error.evidence, files[0])
+            self.assertIn('WARN', warnings)
+            self.assertIn('status 1', warnings)
+            self.assertIn(str(files[0]), warnings)
+            self.assertNotIn('SYNTHETIC_GUEST_STDERR', warnings, 'the worker log names the file, never guest output')
+
+    def test_supervisor_failure_evidence_is_bounded_and_refuses_a_shared_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'supervisor-failures'
+            evidence.mkdir(mode=0o700)
+            for index in range(vm.FAILURE_EVIDENCE_KEEP + 3):
+                old = evidence / f'supervisor-{index:020d}-1.log'; old.write_bytes(b'old'); old.chmod(0o600)
+            self.supervisor_failure_fixture(root, b'fresh failure\n', str(evidence))
+            files = sorted(evidence.iterdir())
+            self.assertEqual(len(files), vm.FAILURE_EVIDENCE_KEEP)
+            self.assertTrue(any(path.read_bytes() == b'fresh failure\n' for path in files), 'newest evidence was pruned')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'shared'
+            evidence.mkdir(); evidence.chmod(0o755)
+            error, warnings = self.supervisor_failure_fixture(root, b'SYNTHETIC_GUEST_STDERR\n', str(evidence))
+            self.assertIsNone(error.evidence, 'evidence written to a non-private directory')
+            self.assertEqual(list(evidence.iterdir()), [])
+            self.assertIn('WARN', warnings); self.assertIn('status 1', warnings)
+
     def test_explicit_ort_cache_is_read_only_and_pinned_in_guest_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); workspace = root / 'workspace'; workspace.mkdir()
@@ -306,132 +374,316 @@ class QemuCommandTests(unittest.TestCase):
         self.assertNotIn('-drive', vm.qemu_command(config, Path('/synthetic/initrd.gz'), [], None))
 
 
-@unittest.skipUnless(os.environ.get('JARVIS_TEST_VM_CONFIG'), 'requires a provisioned private KVM runtime')
-class BuildVmTests(unittest.TestCase):
-    def test_explicit_ort_cache_is_visible_but_not_writable_or_a_home_export(self):
-        runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-        with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary); workspace=root/'workspace'; workspace.mkdir()
-            cache=root/'ort'; cache.mkdir(); (cache/'fixture.a').write_bytes(b'synthetic native dependency')
-            secret=root/'private'; secret.write_bytes(b'SYNTHETIC_PRIVATE')
-            runtime.config['ort_cache']=str(cache)
-            program='''import json,os
-from pathlib import Path
-cache=Path(os.environ['ORT_CACHE_DIR'])
-result={'value':(cache/'fixture.a').read_text(),'home':os.environ['HOME'],
-        'interfaces':sorted(p.name for p in Path('/sys/class/net').iterdir()),
-        'sibling_visible':(cache.parent/'private').exists()}
-try:
- (cache/'fixture.a').write_text('forged'); result['writable']=True
-except OSError: result['writable']=False
-print(json.dumps(result))
-'''
-            result=vm.run(runtime,workspace,['/usr/bin/python3','-c',program],{},timeout=30)
-            self.assertEqual(result['exit_code'],0,result)
-            self.assertEqual(json.loads(result['stdout']),{'value':'synthetic native dependency',
-                'home':'/home/worker','interfaces':['lo'],'sibling_visible':False,'writable':False})
-            self.assertEqual((cache/'fixture.a').read_bytes(),b'synthetic native dependency')
+class RuntimeV2Tests(unittest.TestCase):
+    """Spec D9 (Python half): runtime.json v2 pins the whole gVisor dir and the root launcher."""
 
-    def test_output_limit_stops_a_running_command_before_its_deadline(self):
-        runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = Path(temporary) / 'workspace'; workspace.mkdir()
-            # The producer never exits by itself: enforce the cap while reading,
-            # rather than allowing unbounded spool files until process exit.
-            program = "import os,time; os.write(1,b'x'*(9*1024*1024)); time.sleep(60)"
-            with self.assertRaisesRegex(vm.Unavailable, 'exceeded output limit'):
-                vm.run(runtime, workspace, ['/usr/bin/python3', '-c', program], {}, timeout=10)
+    def setUp(self):
+        import hashlib
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.gvisor = self.root / 'gvisor'; (self.gvisor / 'gvisor-bin').mkdir(parents=True)
+        self.files = {'runsc': b'runsc', 'gvisor-bin/gvisor_sentry': b'sentry', 'gvisor-bin/runsc-gofer': b'gofer'}
+        for name, data in self.files.items():
+            (self.gvisor / name).write_bytes(data); (self.gvisor / name).chmod(0o755)
+        self.launcher = self.root / 'jarvis-runsc'; self.launcher.write_bytes(b'launcher'); self.launcher.chmod(0o755)
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        self.config = {'version': 2, 'gvisor_dir': str(self.gvisor), 'memory_mb': 2048,
+                       'gvisor_manifest': {name: digest(data) for name, data in self.files.items()},
+                       'launcher_sha256': digest(b'launcher')}
+        self.path = self.root / 'runtime.json'
+        for name, value in [('PINNED_OWNER', os.getuid()), ('LAUNCHER', self.launcher)]:
+            patcher = patch.object(vm, name, value); patcher.start(); self.addCleanup(patcher.stop)
 
-    def test_cargo_compiles_and_runs_tests_with_loopback_and_process_sessions(self):
-        runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-        self.assertIn('toolchain', runtime.config, 'provision Rust for the build contract')
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = Path(temporary) / 'workspace'; workspace.mkdir()
-            (workspace / 'src').mkdir()
-            (workspace / 'Cargo.toml').write_text('[package]\nname="synthetic-vm-fixture"\nversion="0.1.0"\nedition="2021"\n')
-            source = '''#[test]
-fn guest_runtime_supports_normal_tests() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let _server = listener.accept().unwrap();
-    drop(client);
-    assert!(std::process::Command::new("setsid").arg("true").status().unwrap().success());
-}
-'''
-            (workspace / 'src/lib.rs').write_text(source)
-            result = vm.run(runtime, workspace, ['cargo', 'test', '--offline'], {}, timeout=30)
-            self.assertEqual(result['exit_code'], 0, result)
-            self.assertIn('1 passed', result['stdout'])
-            self.assertEqual((workspace / 'src/lib.rs').read_text(), source)
+    def load(self, config=None):
+        self.path.write_text(json.dumps(self.config if config is None else config)); self.path.chmod(0o600)
+        return vm.Runtime.load(self.path)
 
-    def test_guest_supports_loopback_sessions_and_scoped_writes_without_host_access(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            workspace = root / 'workspace'; workspace.mkdir()
-            secret = root / 'private.txt'; secret.write_text('SYNTHETIC_PRIVATE')
-            readonly = root / 'readonly'; readonly.mkdir()
-            (workspace / 'escape').symlink_to(secret)
-            (workspace / 'probe.py').write_text('''import json, os, socket, subprocess
-from pathlib import Path
-server=socket.socket(); server.bind(('127.0.0.1',0)); server.listen(1)
-client=socket.create_connection(server.getsockname()); accepted,_=server.accept()
-client.sendall(b'synthetic'); assert accepted.recv(9)==b'synthetic'
-subprocess.run(['/usr/bin/setsid','/usr/bin/true'],check=True)
-Path('result.txt').write_text('SYNTHETIC_GUEST_WRITE')
-result={'interfaces':sorted(p.name for p in Path('/sys/class/net').iterdir()),
-        'uid':os.getuid(),'secret_env':os.environ.get('SYNTHETIC_HOST_SECRET'),
-        'escaped':Path('escape').exists(),'control_readable':os.access('/root/control/outcome.json',os.R_OK)}
-result['no_new_privileges']='NoNewPrivs:\t1' in Path('/proc/self/status').read_text()
-try:
- Path('/cargo/registry/denied.txt').write_text('bad')
- result['cache_write']=True
-except OSError:
- result['cache_write']=False
-try:
- Path('/root/control/outcome.json').write_text('forged')
- result['forged_receipt']=True
-except PermissionError:
- result['forged_receipt']=False
-print(json.dumps(result))
-''')
-            runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-            runtime.config['registry'] = str(readonly)
-            result = vm.run(runtime, workspace, ['/usr/bin/python3', 'probe.py'], {}, timeout=20)
-            self.assertEqual(result['exit_code'], 0, result)
-            observed = json.loads(result['stdout'])
-            self.assertEqual(observed['interfaces'], ['lo'])
-            self.assertNotEqual(observed['uid'], 0)
-            self.assertIsNone(observed['secret_env'])
-            self.assertFalse(observed['escaped'])
-            self.assertFalse(observed['control_readable'])
-            self.assertFalse(observed['forged_receipt'])
-            self.assertTrue(observed['no_new_privileges'])
-            self.assertFalse(observed['cache_write'])
-            self.assertFalse((readonly / 'denied.txt').exists())
-            self.assertEqual((workspace / 'result.txt').read_text(), 'SYNTHETIC_GUEST_WRITE')
-            self.assertEqual(secret.read_text(), 'SYNTHETIC_PRIVATE')
+    def assertStatus(self, status, config=None):
+        with self.assertRaises(vm.Unavailable) as raised:
+            self.load(config)
+        self.assertEqual(str(raised.exception), status)
 
-    def test_exit_status_is_from_guest_command_and_deadline_stops_vm(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = Path(temporary) / 'workspace'; workspace.mkdir()
-            runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-            result = vm.run(runtime, workspace, ['/usr/bin/python3', '-c', 'raise SystemExit(17)'], {}, timeout=20)
-            self.assertEqual(result['exit_code'], 17)
-            with self.assertRaisesRegex(vm.Unavailable, 'timed out'):
-                vm.run(runtime, workspace, ['/usr/bin/sleep', '60'], {}, timeout=2)
+    def test_v2_required_optional_and_forbidden_keys(self):
+        self.assertEqual(self.load().config['gvisor_dir'], str(self.gvisor))
+        toolchain = self.root / 'toolchain'; toolchain.mkdir(mode=0o755)
+        self.assertEqual(self.load({**self.config, 'toolchain': str(toolchain)}).config['toolchain'], str(toolchain))
+        for key in ('gvisor_dir', 'gvisor_manifest', 'launcher_sha256', 'memory_mb'):
+            with self.subTest(missing=key):
+                self.assertStatus('invalid VM runtime configuration', {k: v for k, v in self.config.items() if k != key})
+        for key in ('qemu', 'kernel', 'busybox', 'firmware', 'library_dir', 'module_dir', 'modules', 'data_dir', 'backend'):
+            with self.subTest(forbidden=key):
+                self.assertStatus('invalid VM runtime configuration', {**self.config, key: '/usr/bin/true'})
+        for memory in (256, 8192, '2048', True):
+            with self.subTest(memory=memory):
+                self.assertStatus('invalid VM runtime configuration', {**self.config, 'memory_mb': memory})
+        self.assertStatus('build-config-gvisor-mismatch', {**self.config, 'gvisor_dir': 'relative/gvisor'})
+        for version in (3, 0, '2', None):
+            with self.subTest(version=version):
+                self.assertStatus('build-config-version-unsupported', {**self.config, 'version': version})
 
-    def test_timeout_prevents_later_background_writes(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            workspace = Path(temporary) / 'workspace'; workspace.mkdir()
-            runtime = vm.Runtime.load(Path(os.environ['JARVIS_TEST_VM_CONFIG']))
-            program = "import os,time; os.setsid(); open('ready.txt','w').write('ready'); time.sleep(5); open('late.txt','w').write('late')"
-            with self.assertRaisesRegex(vm.Unavailable, 'timed out'):
-                vm.run(runtime, workspace, ['/usr/bin/python3', '-c',
-                    "import subprocess,time; subprocess.Popen(['/usr/bin/python3','-c'," + repr(program) + "]); time.sleep(60)"],
-                    {}, timeout=3)
-            self.assertTrue((workspace / 'ready.txt').exists(), 'probe must reach its detached child before timeout')
-            time.sleep(4)
-            self.assertFalse((workspace / 'late.txt').exists())
+    def test_gvisor_manifest_and_launcher_hash_and_ownership_checked_on_load(self):
+        self.load()
+        (self.gvisor / 'gvisor-bin/gvisor_sentry').write_bytes(b'swapped sentry')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/gvisor_sentry').write_bytes(b'sentry'); self.load()
+        (self.gvisor / 'gvisor-bin/extra').write_bytes(b'extra')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/extra').unlink(); self.load()
+        (self.gvisor / 'runsc').chmod(0o775)
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'runsc').chmod(0o755); (self.gvisor / 'gvisor-bin').chmod(0o777)
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin').chmod(0o755)
+        (self.gvisor / 'gvisor-bin/runsc-gofer').unlink()
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/runsc-gofer').symlink_to(self.gvisor / 'runsc')
+        self.assertStatus('build-config-gvisor-mismatch')
+        (self.gvisor / 'gvisor-bin/runsc-gofer').unlink(); (self.gvisor / 'gvisor-bin/runsc-gofer').write_bytes(b'gofer')
+        self.load()
+        with patch.object(vm, 'PINNED_OWNER', os.getuid() + 1):
+            self.assertStatus('build-config-gvisor-mismatch')
+        self.assertStatus('build-config-launcher-mismatch', {**self.config, 'launcher_sha256': '0' * 64})
+        self.launcher.chmod(0o775)
+        self.assertStatus('build-config-launcher-mismatch')
+        self.launcher.chmod(0o755); self.launcher.unlink()
+        self.assertStatus('build-config-launcher-mismatch')
+
+    def test_version_alone_selects_launch_path(self):
+        artifact = self.root / 'artifact'; artifact.write_bytes(b'synthetic'); artifact.chmod(0o600)
+        v1 = {name: str(artifact) for name in ('qemu', 'kernel', 'busybox', 'firmware', 'data_dir', 'library_dir', 'module_dir')}
+        v1.update(modules=[str(artifact)], memory_mb=512)
+        self.path.write_text(json.dumps(v1)); self.path.chmod(0o600)
+        self.assertEqual(vm.Runtime.load(self.path).config, v1, 'v1 no longer loads unchanged')
+        v2 = self.load().config
+        chosen = []
+        def spec(config):
+            private = Path(tempfile.mkdtemp(dir=self.root))
+            return vm.sandbox.Spec(runtime=config, mode='build', entries=[], mounts=[], memory_mb=config['memory_mb'],
+                                   private_dir=private, stdio={}, archive=lambda entries: b'image')
+        with patch.object(vm.sandbox, 'prepare_gvisor', side_effect=lambda s: chosen.append('gvisor') or 'gvisor-launch'), \
+                patch.object(vm.sandbox, 'prepare_qemu', side_effect=lambda s: chosen.append('qemu') or 'qemu-launch'), \
+                patch.object(vm.os.path, 'exists', side_effect=AssertionError('probed the host')):
+            self.assertEqual(vm.sandbox.prepare(spec(v1)), 'qemu-launch')
+            self.assertEqual(vm.sandbox.prepare(spec(v2)), 'gvisor-launch')
+            with self.assertRaises(vm.Unavailable):
+                vm.sandbox.prepare(spec({**v2, 'version': 3}))
+        self.assertEqual(chosen, ['qemu', 'gvisor'])
+        self.assertEqual(vm.sandbox.prepare(spec(v1)).argv[0], str(artifact))
+
+
+def certificate(command, **kwargs):
+    Path(command[command.index('-keyout') + 1]).write_bytes(b'fixture key')
+    Path(command[command.index('-out') + 1]).write_bytes(b'fixture certificate')
+
+
+class RecordingOS:
+    """`os` for guest-runner functions run on the host: records ownership calls, forwards the rest."""
+    def __init__(self, calls, root):
+        self.calls, self.root = calls, root
+
+    def __getattr__(self, name):
+        if name in ('chown', 'lchown', 'chmod', 'setgroups', 'setgid', 'setuid', 'umask'):
+            return lambda *args: self.calls.append((name, *[str(a) for a in args]))
+        return getattr(os, name)
+
+
+def guest_functions(names, namespace):
+    """Compile only the named top-level functions of BVM's GUEST_RUNNER into `namespace`."""
+    import ast
+    tree = ast.parse(vm.GUEST_RUNNER)
+    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    exec(compile(ast.Module(body=body, type_ignores=[]), 'guest.py', 'exec'), namespace)
+    return namespace
+
+
+class GvisorStartTests(unittest.TestCase):
+    """Spec D1/D3/D7 v6 and v7 B1/B4/B11: a v2 build runs only through the wrapper."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.workspace = self.root / 'workspace'; self.workspace.mkdir(mode=0o750)
+        self.scratch = self.root / 'scratch'; self.scratch.mkdir(mode=0o700)
+        self.sandbox_root = self.root / 'home/.local/state/augmentagent/sandbox'
+        launcher_config = self.root / 'jarvis-runsc.json'
+        launcher_config.write_text(json.dumps({'gvisor_dir': '/x', 'memory_mb_max': 4096, 'pids_max': 512, 'sandbox_uid': 99994}))
+        self.runtime = vm.Runtime()
+        self.runtime.config = {'version': 2, 'gvisor_dir': str(self.root / 'gvisor'), 'gvisor_manifest': {'runsc': '0' * 64},
+                               'launcher_sha256': '0' * 64, 'memory_mb': 1024}
+        for target, name, value in [(vm.sandbox, 'sandbox_root', lambda: self.sandbox_root),
+                                    (vm.sandbox, 'LAUNCHER_CONFIG', str(launcher_config)),
+                                    (vm.sandbox, 'CONFIG_OWNER', os.getuid())]:
+            patcher = patch.object(target, name, value); patcher.start(); self.addCleanup(patcher.stop)
+
+    def run_build(self, proof=True, outcome_mode=0o644):
+        from unittest.mock import Mock
+        seen = {}
+        def launch(argv, **kwargs):
+            seen['argv'], seen['kwargs'] = argv, kwargs
+            sandbox_dir, bundle = Path(argv[7]), Path(argv[8])
+            seen['config'] = json.loads((bundle / 'config.json').read_text())
+            seen['job'] = json.loads((bundle / 'rootfs/job.json').read_text())
+            seen['workspace_mode'] = self.workspace.stat().st_mode
+            control = next(Path(m['source']) for m in seen['config']['mounts'] if m['destination'] == '/root/control')
+            outcome = control / 'outcome.json'
+            outcome.write_text(json.dumps({'exit_code': 0, 'stdout': 'ok', 'stderr': ''})); outcome.chmod(outcome_mode)
+            Path(argv[3]).write_bytes(b'all-descendants-reaped\n'); Path(argv[3]).chmod(0o600)
+            if proof:
+                (sandbox_dir / 'sandbox-proof').write_bytes(b'sandbox-deleted\n'); (sandbox_dir / 'sandbox-proof').chmod(0o600)
+            process = Mock(); process.wait.return_value = 0; process.poll.return_value = 0
+            return process
+        with patch.object(vm.subprocess, 'run', side_effect=certificate), \
+                patch.object(vm.subprocess, 'Popen', side_effect=launch):
+            try:
+                seen['result'] = vm.run(self.runtime, self.workspace, ['true'], {}, scratch_dir=str(self.scratch))
+            except vm.Unavailable as error:
+                seen['error'] = error
+        return seen
+
+    def test_v2_start_runs_wrapper_with_bundle_under_sandbox_dir(self):
+        seen = self.run_build()
+        self.assertEqual(seen['result'], {'exit_code': 0, 'stdout': 'ok', 'stderr': ''})
+        argv = seen['argv']
+        self.assertEqual(argv[1:3], ['-I', str(Path(vm.__file__).with_name('provider-supervisor.py'))])
+        self.assertEqual(argv[4:7], ['/usr/bin/python3', '-I', str(Path(vm.__file__).with_name('gvisor-wrapper.py'))])
+        sandbox_dir, bundle = Path(argv[7]), Path(argv[8])
+        self.assertEqual(sandbox_dir.parent, self.sandbox_root)
+        self.assertEqual(bundle, sandbox_dir / 'bundle')
+        self.assertFalse(any(arg.startswith('--') or 'runsc' in Path(arg).name for arg in argv), argv)
+        self.assertEqual(seen['kwargs']['env'], {'PATH': os.defpath})
+        self.assertFalse(sandbox_dir.exists(), 'a verified run kept its bundle dir')
+        self.assertEqual(seen['config']['process']['args'], ['/usr/bin/python3', '-I', '/guest.py'])
+        with self.assertRaisesRegex(vm.Unavailable, 'cache directory'):
+            image = self.root / 'cache.img'; image.write_bytes(b''); image.chmod(0o600)
+            with patch.object(vm.subprocess, 'run', side_effect=certificate):
+                vm.run(self.runtime, self.workspace, ['true'], {}, scratch_dir=str(self.scratch), build_cache=str(image))
+
+    def test_missing_sandbox_proof_raises_cleanup_unverified(self):
+        seen = self.run_build(proof=False)
+        self.assertIsInstance(seen['error'], vm.CleanupUnverified)
+        self.assertTrue(Path(seen['argv'][7]).is_dir(), 'an unverified sandbox lost its retained bundle dir')
+        for mode in (0o664, 0o666):
+            with self.subTest(outcome_mode=oct(mode)):
+                self.assertNotIn('result', self.run_build(outcome_mode=mode), 'a writable outcome was trusted')
+
+    def test_kill_path_deletes_by_recorded_id_before_the_proof_check(self):
+        """SUP's killpg reaches the wrapper first on a timeout; BVM deletes by id as the wrapper would."""
+        wrapper = vm.sandbox._wrapper()
+        state = self.root / 'run'; calls = []
+        def quiet(argv):
+            calls.append(argv)
+            return 0 if leave is None else leave
+        wrapper.quiet, wrapper.STATE_BASE = quiet, str(state)
+        for leave, verified in [(None, True), (1, False)]:
+            with self.subTest(delete_status=leave), patch.object(vm.sandbox, '_wrapper', return_value=wrapper):
+                del calls[:]
+                seen = {}
+                def launch_then_record(argv, **kwargs):
+                    seen['dir'] = Path(argv[7])
+                    (seen['dir'] / 'sandbox-id').write_bytes(b'0123456789abcdef\n'); (seen['dir'] / 'sandbox-id').chmod(0o600)
+                    return process
+                from unittest.mock import Mock
+                process = Mock(); process.wait.return_value = 0; process.poll.return_value = 0
+                def wait(**kwargs):
+                    Path(seen['argv'][3]).write_bytes(b'all-descendants-reaped\n'); Path(seen['argv'][3]).chmod(0o600)
+                    control = next(Path(a) for a in seen['argv'][9:] if Path(a).name == 'control')
+                    (control / 'outcome.json').write_text('{"exit_code":0,"stdout":"","stderr":""}'); (control / 'outcome.json').chmod(0o644)
+                    return 0
+                process.wait.side_effect = wait
+                def popen(argv, **kwargs):
+                    seen['argv'] = argv
+                    return launch_then_record(argv, **kwargs)
+                with patch.object(vm.subprocess, 'run', side_effect=certificate), patch.object(vm.subprocess, 'Popen', side_effect=popen):
+                    try:
+                        outcome = vm.run(self.runtime, self.workspace, ['true'], {}, scratch_dir=str(self.scratch))
+                    except vm.CleanupUnverified:
+                        outcome = None
+                self.assertEqual(outcome is not None, verified)
+                # Delete is idempotent: a failed recovery may try again on the final proof check.
+                self.assertTrue(calls and all(argv[-2:] == ['delete', '0123456789abcdef'] for argv in calls), calls)
+                self.assertEqual(calls[0][:3], ['sudo', '-n', '/usr/local/libexec/jarvis-runsc'])
+                self.assertEqual(seen['dir'].exists(), not verified)
+
+    def test_mount_modes_unchanged_worker_is_service_uid_and_host_chown_skipped(self):
+        before = self.workspace.stat().st_mode
+        seen = self.run_build()
+        self.assertEqual(seen['workspace_mode'], before)
+        self.assertEqual(self.workspace.stat().st_mode, before)
+        rows = {m['destination']: m for m in seen['config']['mounts']}
+        self.assertEqual(rows['/workspace']['source'], str(self.workspace))
+        self.assertEqual(rows['/workspace']['options'], ['rw', 'nosuid', 'nodev', 'bind'])
+        self.assertEqual(rows['/root/control']['options'], ['rw', 'nosuid', 'nodev', 'noexec', 'bind'])
+        self.assertEqual(rows['/etc/alternatives']['source'], '/etc/alternatives')
+        self.assertEqual((seen['job']['uid'], seen['job']['gid'], seen['job']['sandbox']), (os.getuid(), os.getgid(), 'gvisor'))
+        self.assertNotIn('a+rwX', vm.GUEST_RUNNER); self.assertNotIn('umask(0)', vm.GUEST_RUNNER)
+        cache = self.root / 'build-cache'; cache.mkdir()
+        for gvisor in (True, False):
+            with self.subTest(gvisor=gvisor):
+                shutil_calls = []
+                rooted = lambda raw: Path(str(self.root) + str(raw)) if str(raw).startswith('/') else Path(raw)
+                namespace = guest_functions({'seed_build_cache'}, {'Path': rooted, 'GVISOR': gvisor, 'uid': 1, 'gid': 1,
+                                                                    'os': RecordingOS(shutil_calls, self.root)})
+                import shutil
+                shutil.rmtree(cache); cache.mkdir()
+                namespace['seed_build_cache']()
+                chowns = [call for call in shutil_calls if call[0] in ('chown', 'lchown')]
+                self.assertEqual(chowns == [], gvisor, chowns)
+
+    def test_guest_roots_rootfs_and_caps_nproc_before_drop(self):
+        from types import SimpleNamespace
+        calls = []
+        resource = SimpleNamespace(RLIMIT_NPROC='NPROC', setrlimit=lambda *args: calls.append(('setrlimit', *map(str, args))))
+        libc = SimpleNamespace(prctl=lambda *args: calls.append(('prctl', *map(str, args))) or 0)
+        for gvisor in (True, False):
+            with self.subTest(gvisor=gvisor):
+                del calls[:]
+                namespace = guest_functions({'own_rootfs', 'worker'}, {'os': RecordingOS(calls, self.root), 'libc': libc,
+                                                                      'GVISOR': gvisor, 'uid': 1000, 'gid': 1000})
+                with patch.dict('sys.modules', {'resource': resource}):
+                    if gvisor: namespace['own_rootfs']()
+                    namespace['worker']()
+                expected = [('chown', '/', '0', '0'), ('chown', '/etc', '0', '0'), ('chown', '/root', '0', '0'),
+                            ('chmod', '/root', str(0o700)), ('chmod', '/root/control', str(0o700)),
+                            ('chown', '/etc/passwd', '0', '0'), ('chmod', '/etc/passwd', str(0o644)),
+                            ('chown', '/etc/group', '0', '0'), ('chmod', '/etc/group', str(0o644)),
+                            ('prctl', '38', '1', '0', '0', '0'), ('setrlimit', 'NPROC', '(448, 448)')] if gvisor else \
+                           [('prctl', '38', '1', '0', '0', '0')]
+                self.assertEqual(calls[:len(expected)], expected)
+                self.assertEqual([c[0] for c in calls[len(expected):]], ['setgroups', 'setgid', 'setuid', 'umask'])
+        runner = vm.GUEST_RUNNER
+        self.assertLess(runner.index('if GVISOR: own_rootfs()'), runner.index('process=subprocess.Popen'))
+        self.assertIn("os.chmod(path,HOST_READ)", runner)
+        self.assertIn("HOST_READ=0o644 if GVISOR else 0o600", runner)
+
+    def test_v2_readers_admit_the_sandbox_uid_only(self):
+        from types import SimpleNamespace
+        import stat as stat_module
+        owners = vm.sandbox.trusted_owners(self.runtime.config)
+        self.assertEqual(owners, {os.getuid(), 99994})
+        self.assertIsNone(vm.sandbox.trusted_owners({'memory_mb': 512}))
+        fake = lambda uid, mode, links=1: SimpleNamespace(st_mode=stat_module.S_IFREG | mode, st_uid=uid, st_nlink=links)
+        trusted = vm.dependency_proxy.request_trusted
+        self.assertTrue(trusted(fake(99994, 0o644), owners), 'sandbox-uid 0644 file refused')
+        self.assertTrue(trusted(fake(os.getuid(), 0o600), owners))
+        self.assertFalse(trusted(fake(4242, 0o644), owners), 'foreign uid accepted')
+        self.assertFalse(trusted(fake(99994, 0o646), owners), 'other-writable accepted')
+        self.assertFalse(trusted(fake(99994, 0o664), owners), 'group-writable accepted')
+        self.assertFalse(trusted(fake(99994, 0o644, links=2), owners), 'hard-linked accepted')
+        self.assertFalse(trusted(SimpleNamespace(st_mode=stat_module.S_IFLNK | 0o777, st_uid=99994, st_nlink=1), owners))
+        self.assertFalse(trusted(fake(99994, 0o600), None), 'v1 accepted a sandbox-uid file')
+        self.assertFalse(trusted(fake(os.getuid(), 0o644), None), 'v1 accepted a 0644 file')
+        document = self.root / 'doc.json'; document.write_text('{}'); document.chmod(0o644)
+        self.assertEqual(vm.private_json(document, owners), {})
+        with self.assertRaises(vm.Unavailable):
+            vm.private_json(document)
+        (self.root / 'link.json').symlink_to(document)
+        with self.assertRaises(OSError):
+            vm.private_json(self.root / 'link.json', owners)
+
+
+# The real-sandbox build cases live in sandbox_conformance_test.py (spec D11).
 
 
 if __name__ == '__main__':

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Controller CI adapter for the existing no-NIC build VM. Never executes tests on host."""
-import argparse,fcntl,hashlib,importlib.util,json,os,re,stat,sys,struct,subprocess,tempfile
+import argparse,fcntl,hashlib,importlib.util,json,os,re,shutil,stat,sys,struct,subprocess,tempfile,time
 from pathlib import Path
 
 BASE=Path(__file__).resolve().parent
@@ -75,8 +75,11 @@ def cache_full(outcome):
     return 'No space left on device' in text or 'VM build cache is full' in text
 
 
-def discard_cache(path, lease):
-    """Drop a full cache image; ensure_cache recreates it empty."""
+def discard_cache(path, lease, directory=False):
+    """Drop a full cache image; ensure_cache recreates it empty. A directory cache
+    (gVisor) is reset by ensure_cache itself, so discarding it is a no-op."""
+    if directory:
+        return
     lease.check()
     try:
         Path(path).unlink()
@@ -84,7 +87,20 @@ def discard_cache(path, lease):
         pass
 
 
-def ensure_cache(path, capacity, lease):
+def directory_usage(path, limit_entries=2_000_000, limit_seconds=30):
+    """Bytes under a cache directory, or None when the bounded walk stops. Follows no symlinks."""
+    deadline=time.monotonic()+limit_seconds;entries=used=0;stack=[str(path)]
+    while stack:
+        with os.scandir(stack.pop()) as listing:
+            for entry in listing:
+                entries+=1
+                if entries>limit_entries or time.monotonic()>deadline:return None
+                info=entry.stat(follow_symlinks=False);used+=info.st_blocks*512
+                if stat.S_ISDIR(info.st_mode):stack.append(entry.path)
+    return used
+
+
+def ensure_cache(path, capacity, lease, directory=False, reset=False):
     """Provision only inside the controller's registered, already leased target."""
     path=Path(path)
     if type(capacity) is not int or capacity<64*1024*1024 or capacity%4096:
@@ -99,6 +115,23 @@ def ensure_cache(path, capacity, lease):
     # Target/path locks must accompany the global lease; controller owns their
     # registration. A global-only fixture cannot provision an arbitrary cache.
     if len(lease.fds)<2:raise vm.Unavailable('managed CI cache target lease missing')
+    if directory:
+        # gVisor (D10): a plain directory. Never mke2fs, never a chmod pass: the
+        # worker is the service user and owns what it writes (D3).
+        if path.exists() or path.is_symlink():
+            info=path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077:
+                raise vm.Unavailable('managed CI cache identity changed')
+            used=None if reset else directory_usage(path)
+            if used is not None and used<capacity*(1-CACHE_MIN_FREE_FRACTION):
+                available=os.statvfs(parent)
+                if available.f_bavail*available.f_frsize<lease.floor+capacity-used:raise vm.Unavailable('managed CI cache growth reserve unavailable')
+                return
+            lease.check();shutil.rmtree(path)
+        available=os.statvfs(parent)
+        if available.f_bavail*available.f_frsize<lease.floor+capacity:raise vm.Unavailable('managed CI cache growth reserve unavailable')
+        os.mkdir(path,0o700)
+        return
     available=os.statvfs(parent);free=available.f_bavail*available.f_frsize
     if path.exists() or path.is_symlink():
         fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC)
@@ -194,6 +227,7 @@ def execute(request,run=vm.run,progress=None):
     lease=InheritedStorage(request['storage'],scratch)
     progress['stage']='runtime_load'
     runtime=vm.Runtime.load(Path(request['runtime_config']))
+    directory=vm.sandbox.version(getattr(runtime,'config',None) or {})==vm.sandbox.GVISOR
     progress['stage']='command_prepare'
     command=['/usr/bin/python3','-I','/ci-tools/runner.py','--contract','/ci-tools/contract.json']
     if request['operation']=='plan':
@@ -204,7 +238,8 @@ def execute(request,run=vm.run,progress=None):
     else:
         if not isinstance(request['build_cache'],str):raise vm.Unavailable('managed CI cache image is required')
         progress['stage']='cache_prepare'
-        ensure_cache(request['build_cache'],request.get('cache_bytes'),lease)
+        cache_mode={'directory':True} if directory else {}
+        ensure_cache(request['build_cache'],request.get('cache_bytes'),lease,**cache_mode)
         if request['operation']=='step':
             identifier=request.get('id')
             if not isinstance(identifier,str) or len(identifier)>4096 or '\0' in identifier:raise vm.Unavailable('invalid CI command identity')
@@ -225,8 +260,8 @@ def execute(request,run=vm.run,progress=None):
     if request['operation']!='plan' and cache_full(outcome):
         # Retry once on a fresh cache: a second ENOSPC is a real report, not a loop.
         progress['stage']='cache_reset'
-        discard_cache(request['build_cache'],lease)
-        ensure_cache(request['build_cache'],request.get('cache_bytes'),lease)
+        discard_cache(request['build_cache'],lease,**cache_mode)
+        ensure_cache(request['build_cache'],request.get('cache_bytes'),lease,**({'directory':True,'reset':True} if directory else {}))
         cache_reset='full';progress['stage']='vm_launch'
         outcome=launch()
     progress['stage']='receipt_validate'

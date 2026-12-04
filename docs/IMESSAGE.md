@@ -116,7 +116,10 @@ by this command; `backfill.py` covers earlier history.
 HEIC and HEIF photos (the iPhone default) are uploaded as JPEG copies, because
 the drafting models cannot open HEIC. The conversion uses macOS `sips`; if it
 fails, the original file is uploaded unchanged. Photos uploaded before this
-was added stay HEIC.
+was added stay HEIC. Jarvis converts those older objects to a temporary,
+readable JPEG when it fetches them for chat or drafting. On Linux, make
+`heif-convert` (provided by Ubuntu's `libheif-examples` package) available on
+the Jarvis service's PATH. On macOS, Jarvis uses the built-in `sips`.
 
 ### Setting up the bucket
 
@@ -331,10 +334,28 @@ the card, then the send interval once you approve.
 ### Limits
 
 - iMessage conversations, text only. SMS and RCS conversations are
-  refused. Group chats need a `chat_guid` in the bundle index (written by
+  refused unless SMS/RCS sending is on (see below). Group chats need a `chat_guid` in the bundle index (written by
   this exporter, not by older jobs) and their own `allow-outbound` entry;
   a group without a `chat_guid` still gets a card, but Approve is refused.
   Compose is 1:1 only.
+
+### SMS and RCS conversations (#2283)
+
+Threads with people who do not use iMessage (Android phones) are SMS or RCS.
+The Mac sends them through the paired iPhone, so this needs:
+
+1. On the iPhone: Settings > Apps > Messages > Text Message Forwarding, with
+   the Mac that runs the sender turned on.
+2. On the agent: `AUGMENTAGENT_IMESSAGE_SMS_ENABLED=1`.
+
+While either is missing, SMS/RCS threads get no reply cards, and compose and
+Approve refuse them with a message naming both steps. With both in place
+they work like iMessage threads: the same allowlists, owner approval and
+at-most-once outbox. The card names the service ("SMS (Android): <name>" on
+a reply card, "New message · SMS (Android)" on a compose card) so you see it
+before approving, and the sender uses that service's account in Messages.
+Which service a thread uses follows its latest message, so a thread that
+moved to iMessage is sent as iMessage.
 
 ### Group chats (#1738)
 
@@ -369,18 +390,32 @@ Approve queues the text through the same outbox and Mac sender.
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "running ten minutes late" --post
 augmentagent imessage compose --to +15555550100 --body-file - --post < message.txt
 augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --body "hi"            # preview only
+augmentagent imessage compose --to "#Trip planning" --body "running late" --post                     # a group chat
+augmentagent imessage compose --chat-guid "any;+;chat123456789" --body "running late" --post          # same, by GUID
+augmentagent --wiki-dir /absolute/path/to/wiki imessage compose --to "Jane" --to "Sam" --body "hi both" --post  # the group of exactly Jane and Sam
+augmentagent imessage compose --to "imessage:chat123456789" --body "running late" --post              # a group by thread id
 ```
 
 `--to` takes a person from the wiki (full or first name, or page slug, matched
 against the explicit `imessage:` identities on `people/*.md`), an E.164
-phone number, or an Apple-ID email. Resolution fails closed, and every refusal
-names what to do:
+phone number, an Apple-ID email, or `#<group title>` for an existing iMessage
+group chat (`--chat-guid <guid>` picks one of several groups sharing a title).
+Repeat `--to` to name a group by its members: it resolves to the one existing
+group whose members are exactly those people (in any order); a group's thread
+id (`imessage:chat…`) also addresses it (#3174). A new group is never started:
+create it in Messages on the Mac first.
+The group card lists its members; Approve sends to the group's exported chat
+GUID, the same way a group reply does. Resolution fails closed, and every
+refusal names what to do:
 
 - a name matching several people lists them and stores nothing;
 - a person with no explicit iMessage identity in the wiki is refused;
 - the handle must already have a 1:1 `iMessage` conversation in the bundle
-  (SMS, RCS and group chats are refused; a person you have never texted from
-  the Mac is refused until you have);
+  (SMS and RCS are refused; a person you have never texted from the Mac is
+  refused with "text them once from the Mac, then re-run");
+- a group must match exactly one exported iMessage group with a chat GUID
+  (two groups with the same title are listed with their GUIDs; a group with no
+  exported GUID, or an SMS/RCS group, is refused);
 - the conversation must be on `allow-outbound`, and
   `AUGMENTAGENT_IMESSAGE_SEND_ENABLED=1` must be set.
 
@@ -459,16 +494,26 @@ augmentagent imessage outbox health
 
 Do not run `send.py` manually for unattended acceptance. Leave the 15-second
 launchd job to claim the row. Record creation and confirmed-send times, verify
-the elapsed time is under 60 seconds while healthy, and separately ask the owner
-to confirm phone receipt and notification visibility. Check again after reloading
-the sender job; login and awake operation remain prerequisites. Test high urgency
-with `--urgency high --escalation-seconds 60`, then repeat with acknowledgment
+the elapsed time is under 60 seconds while healthy, and record the phone-receipt
+follow-up below. Check again after reloading the sender job; login and awake
+operation remain prerequisites. Test high urgency with
+`--urgency high --escalation-seconds 60`, then repeat with acknowledgment
 before that threshold. `alerts acknowledge ID` (alias `seen`) is the CLI form of
 the **Mark as seen** button: it records that you saw the item, which stays open
 with its preparation reminders armed. `alerts resolve ID` (alias `done`) is the
 CLI form of **Mark done / stop reminders** and is the only control that ends
 them. Neither authorizes any reply. `alerts snooze ID --seconds 600`
 rejects crossing the deadline unless `--override-deadline` is explicit.
+
+Phone receipt and notification visibility are a manual owner follow-up, and stay
+recorded as **unverified** until the owner reports back. A `sent` status, a
+`chat.db` row with `is_sent=1` and `error=0`, and a healthy sender together only
+prove the Mac handed the text to Messages. None of them, and no offline test,
+prove the iPhone showed a notification. So ask the owner to look at the phone for
+the synthetic alert, with that conversation unmuted and Messages notifications
+allowed. Until then, write acceptance records as "sent, phone receipt unverified".
+This follow-up does not block the transport or the sender rollout, and it never
+becomes verified from mocks, heartbeats or send status alone.
 
 Acknowledgment/resolution cancels queued texts at reconciliation or the final
 atomic claim. A text already handed to the Mac cannot be recalled. Owner claims

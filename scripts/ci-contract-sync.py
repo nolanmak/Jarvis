@@ -11,18 +11,73 @@ CONTRACT=ROOT/'scripts/ci-contract.json'
 EXCLUDED={'autonomous-code-scanner.yml':'scheduled autonomous scanner and issue reporting',
           'issue-to-pr.yml':'issue-driven implementation and publication, not PR validation',
           'claude-pr-review.yml':'optional comment-only external review',
-          'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation'}
+          'rust-cache.yml':'main-branch Rust dependency cache warming, not PR validation',
+          'gvisor-conformance.yml':'main, nightly and manual real-gVisor conformance on a root-provisioned hosted runner, not PR validation'}
 
 PR_CONCURRENCY = {
  'group': "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}",
  'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
 }
+# macOS batching (docs/ci/macos-batching.md). Hosted macOS runners are scarce
+# and shared by every repository of the account, so macOS work is not started
+# once per main push. A group without the run id keeps one run in progress and
+# at most one waiting; a newer run replaces the waiting one and nothing cancels
+# the running one, so a main commit is covered by a run on it or a descendant.
+MACOS_CONCURRENCY = {
+ 'group': "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+ 'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
+}
+def macos_job_concurrency(job_id):
+    return {'group': "${{ github.workflow }}-"+job_id+"-${{ github.event.pull_request.number || github.ref }}",
+            'cancel-in-progress': False}
+# macOS jobs allowed to start without waiting for a Linux job of their own
+# workflow, with the reason. Everything else in a mixed workflow is gated.
+MACOS_UNGATED = {('rust.yml','macos-check'):'the compile gate; rust.yml has no cheap Linux job to wait for'}
+
+def runner_labels(job):
+    """Every runner label a job can resolve to, including matrix values."""
+    runner=job.get('runs-on','');labels=[runner] if isinstance(runner,str) else [str(x) for x in runner]
+    matrix=(job.get('strategy') or {}).get('matrix') or {}
+    if isinstance(matrix,dict):
+        for values in matrix.values():
+            for value in values if isinstance(values,list) else [values]:
+                labels.extend(str(x) for x in (value.values() if isinstance(value,dict) else [value]))
+    else:labels.append(str(matrix))
+    return labels
+def macos_jobs(data):
+    return {name for name,job in (data.get('jobs') or {}).items() if any('macos' in label.lower() for label in runner_labels(job))}
+
 def validate_concurrency(filename,data):
-    # No per-workflow exceptions: a main push must never cancel an earlier
-    # main run, or a merge burst leaves commits with no verdict (most PRs get
-    # the full macOS suites only after merge).
+    # No per-workflow exceptions. Linux: a main push never cancels or delays
+    # an earlier main run, so every commit keeps its own verdict. macOS:
+    # batched, per the policy above.
+    jobs=data.get('jobs') or {};mac=macos_jobs(data)
+    if mac and mac==set(jobs):
+        # A macOS-only workflow batches as a whole.
+        if data.get('concurrency')!=MACOS_CONCURRENCY or any('concurrency' in jobs[name] for name in mac):
+            raise ValueError('workflow requires reviewed macOS batching policy: '+filename)
+        return
     if data.get('concurrency')!=PR_CONCURRENCY:
         raise ValueError('validation workflow requires reviewed PR concurrency policy: '+filename)
+    # Mixed workflow: Linux keeps a run per commit, so each macOS leg batches
+    # on its own. It must be a separate job (a matrix leg cannot wait for its
+    # Linux twin, and reports under a templated name when skipped).
+    events=data.get('on',data.get(True)) or {}
+    for name in sorted(mac):
+        job=jobs[name];where=filename+':'+name;needs=job.get('needs',[])
+        needs=[needs] if isinstance(needs,str) else needs
+        if not str(job.get('runs-on')).startswith('macos-') or job.get('strategy') or '${{' in str(job.get('name','')):
+            raise ValueError('macOS batching policy requires a static macOS job: '+where)
+        if job.get('concurrency')!=macos_job_concurrency(name):
+            raise ValueError('macOS batching policy requires the job batching group: '+where)
+        if (filename,name) in MACOS_UNGATED:
+            if needs:raise ValueError('macOS batching policy: stale ungated exception: '+where)
+        elif not needs or any(n in mac or n not in jobs for n in needs):
+            raise ValueError('macOS batching policy requires the job to wait for a Linux job: '+where)
+        elif isinstance(events,dict) and 'push' in events and not events.get('schedule'):
+            # A gated leg joins its group when its Linux job finishes, not in
+            # push order, so the newest main commit can lose its waiting run.
+            raise ValueError('macOS batching policy requires a scheduled run behind a gated main job: '+where)
 
 def generate(root=ROOT):
     path=root/'scripts/ci-contract.json'

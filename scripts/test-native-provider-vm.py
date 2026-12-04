@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import stat
@@ -25,6 +26,15 @@ spec = importlib.util.spec_from_file_location('native_vm', HERE / 'native-provid
 vm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vm)
 native = vm
+
+# Tests that launch the real supervisor need the Linux child subreaper and
+# /proc. A host without them (macOS) skips them with the reason, or fails them
+# in CI, where REQUIRE_ENFORCEABLE_SANDBOX=1.
+CAPABILITIES_SPEC = importlib.util.spec_from_file_location(
+    'host_capabilities', HERE / 'tests' / 'host_capabilities.py')
+capabilities = importlib.util.module_from_spec(CAPABILITIES_SPEC)
+CAPABILITIES_SPEC.loader.exec_module(capabilities)
+requires_supervisor = capabilities.requirement(capabilities.supervisor_unavailable_reason())
 
 
 class NativeVmTests(unittest.TestCase):
@@ -61,6 +71,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
         return subprocess.Popen([sys.executable, '-I', str(HERE / 'provider-supervisor.py'),
                                  str(root / 'cleanup-complete'), sys.executable, str(worker)], env=env)
 
+    @requires_supervisor
     def test_preflight_waits_for_complete_readiness_publication(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -87,6 +98,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                     process.terminate()
                     process.wait(timeout=5)
 
+    @requires_supervisor
     def test_preflight_rejects_malformed_readiness_without_admission(self):
         for value in ('ready\nextra', 'wrong\n'):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as name:
@@ -102,6 +114,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                         process.terminate()
                         process.wait(timeout=5)
 
+    @requires_supervisor
     def test_cancel_partial_readiness_reaps_worker_without_admission(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -139,6 +152,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
             self.assertFalse(parent.exists())
             self.assertEqual(artifact.read_text(), '{"retained":true}')
 
+    @requires_supervisor
     def test_preflight_ready_does_not_dispatch_without_controller_admission(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -155,6 +169,7 @@ ready.with_name('actual-model-dispatch').write_text('called')
                     process.kill()
                     process.wait()
 
+    @requires_supervisor
     def test_cancel_waiting_vm_cleans_without_model_dispatch(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -262,6 +277,92 @@ ready.with_name('actual-model-dispatch').write_text('called')
             vm.atomic(root / 'complete.json', b'{"generation":"generation-a"}')
             with self.assertRaises(OSError):
                 vm.runtime_seed(root, None, '.codex/auth.json')
+
+    def test_channel_wraps_reader_writer_pair(self):
+        host_read, guest_write = os.pipe()
+        guest_read, host_write = os.pipe()
+        with os.fdopen(host_read, 'rb') as reader, os.fdopen(host_write, 'wb') as writer, \
+                os.fdopen(guest_read, 'rb') as guest_in, os.fdopen(guest_write, 'wb') as guest_out:
+            channel = native.Channel(reader, writer)
+            channel.send({'type': 'admit', 'value': 1})
+            self.assertEqual(guest_in.readline(), b'{"type":"admit","value":1}\n')
+            guest_out.write(b'{"type":"ready"}\n{"type":"exit","code":0}\n'); guest_out.close()
+            self.assertEqual(list(channel.receive()), [{'type': 'ready'}, {'type': 'exit', 'code': 0}])
+            with self.assertRaises(ValueError):
+                channel.send({'type': 'output', 'data': 'x' * native.MAX_FRAME})
+
+    def test_qemu_control_socket_channel_frames_and_abort(self):
+        codec_spec = importlib.util.spec_from_file_location('socket_codec', HERE / 'codex-build-vm.py')
+        codec = importlib.util.module_from_spec(codec_spec); codec_spec.loader.exec_module(codec)
+        sandbox = codec.sandbox
+        with vm.short_channel_endpoint() as endpoint, socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(endpoint)); server.listen(1)
+            launch = SimpleNamespace(spec=SimpleNamespace(channel_endpoint=endpoint))
+            process = mock.Mock(); process.poll.return_value = None
+            channel = native.Channel(*sandbox.channel(launch, process))
+            guest, _ = server.accept()
+            with guest:
+                channel.send({'type': 'admit'})
+                self.assertEqual(guest.recv(64), b'{"type":"admit"}\n')
+                guest.sendall(b'{"type":"ready"}\n')
+                frames = channel.receive()
+                self.assertEqual(next(frames), {'type': 'ready'})
+                blocked = []
+                reader = threading.Thread(target=lambda: blocked.extend(frames))
+                reader.start()
+                sandbox.abort_channel(channel.reader, channel.writer)
+                reader.join(2)
+                self.assertFalse(reader.is_alive(), 'abort did not unblock the receiver')
+                channel.close()
+            process.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, 'could not boot'):
+                sandbox.channel(launch, process)
+
+    def test_launch_goes_through_sandbox_start_and_channel(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            codec_spec = importlib.util.spec_from_file_location('launch_codec', HERE / 'codex-build-vm.py')
+            codec = importlib.util.module_from_spec(codec_spec); codec_spec.loader.exec_module(codec)
+            binary = root / 'cli'; binary.write_bytes(b'synthetic'); binary.chmod(0o755)
+            state = root / 'session'; state.mkdir(mode=0o700)
+            config = {'busybox': str(binary), 'modules': [], 'library_dir': '/synthetic/lib', 'module_dir': '/synthetic/modules'}
+            request = {'version': 1, 'guest_runtime': str(root / 'runtime'), 'runtime_config': 'fixture',
+                       'memory_mb': 1024, 'session_directory': str(state), 'auth_relative': 'auth.json',
+                       'executable': str(binary), 'gateway': {}, 'argv': ['synthetic'], 'environment': {}}
+            gateway = mock.Mock(); gateway.guest_failures = []; gateway.host_failures = []
+            gateway_module = SimpleNamespace(provision=lambda *a: ({}, []), HostGateway=lambda *a, **kw: gateway)
+            process = mock.Mock(); process.poll.return_value = None
+            calls = []
+            start = codec.sandbox.start
+            def recording_start(launch):
+                calls.append(('start', launch.spec.mode))
+                return start(launch)
+            def recording_channel(launch, started):
+                calls.append(('channel', started))
+                return io.BytesIO(b''), io.BytesIO()
+            def popen(argv, **kwargs):
+                calls.append(('popen', argv))
+                return process
+            with mock.patch.object(native, 'module', side_effect=lambda name, filename: codec if filename == 'codex-build-vm.py' else gateway_module), \
+                 mock.patch.object(native, 'private_json', return_value=request), \
+                 mock.patch.object(native, 'validate_runtime'), \
+                 mock.patch.object(codec.Runtime, 'load', return_value=SimpleNamespace(config=config)), \
+                 mock.patch.object(codec, 'qemu_command', return_value=['synthetic-qemu', '-serial', 'stdio']), \
+                 mock.patch.object(native, 'credential_use', return_value=None), \
+                 mock.patch.object(native, 'runtime_seed', return_value=([], None)), \
+                 mock.patch.object(native, 'stage_native_companions'), \
+                 mock.patch.object(codec.sandbox, 'start', side_effect=recording_start), \
+                 mock.patch.object(codec.sandbox, 'channel', side_effect=recording_channel), \
+                 mock.patch.object(native.subprocess, 'Popen', side_effect=popen), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'disconnected without completion'):
+                    native.main(root / 'spec')
+            self.assertEqual([call[0] for call in calls], ['start', 'popen', 'channel'])
+            self.assertEqual(calls[0][1], 'native')
+            argv = calls[1][1]
+            self.assertEqual(argv[:3], ['synthetic-qemu', '-serial', 'null'])
+            self.assertIn('virtserialport,chardev=native,name=org.jarvis.native.control', argv)
+            self.assertIs(calls[2][1], process)
 
 
 class NativeStagingTests(unittest.TestCase):
@@ -1281,6 +1382,374 @@ class CredentialRoundtripTests(unittest.TestCase):
             finally:
                 os.close(lock)
 
+
+
+GUEST_PATH = HERE / 'native-provider-vm-guest.py'
+GUEST_PRELUDE = """import importlib.util, json, os, sys, threading
+spec = importlib.util.spec_from_file_location('guest', sys.argv[1])
+guest = importlib.util.module_from_spec(spec); spec.loader.exec_module(guest)
+"""
+
+
+def load_guest():
+    guest_spec = importlib.util.spec_from_file_location('native_guest_stdio', GUEST_PATH)
+    module = importlib.util.module_from_spec(guest_spec)
+    guest_spec.loader.exec_module(module)
+    return module
+
+
+class NativeGuestExportTests(unittest.TestCase):
+    """#3201: codex's per-process arg0 helper links are scratch; every other link still fails export."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(os.path.realpath(temporary.name))
+        self.guest = load_guest()
+
+    def export(self):
+        frames = []
+        self.guest.export_home(frames.append, self.home)
+        return [frame['path'] for frame in frames if frame['type'] == 'runtime_start']
+
+    def test_export_skips_codex_arg0_linux_helper_symlinks(self):
+        helpers = self.home / '.codex' / 'tmp' / 'arg0-linux' / 'codex-arg0abc'
+        helpers.mkdir(parents=True)
+        for name in ('apply_patch', 'applypatch', 'codex-linux-sandbox'):
+            (helpers / name).symlink_to('/native/cli')
+        (self.home / '.codex' / 'tmp' / 'arg0' / 'codex-arg0old').mkdir(parents=True)
+        (self.home / '.codex' / 'tmp' / 'arg0' / 'codex-arg0old' / 'apply_patch').symlink_to('/native/cli')
+        (self.home / '.codex' / 'sessions').mkdir()
+        (self.home / '.codex' / 'sessions' / 'rollout.jsonl').write_bytes(b'{}\n')
+        self.assertEqual(self.export(), ['.codex/sessions/rollout.jsonl'])
+
+    def test_export_still_refuses_other_symlinks(self):
+        (self.home / '.codex' / 'sessions').mkdir(parents=True)
+        (self.home / '.codex' / 'sessions' / 'x').symlink_to('/etc/passwd')
+        with self.assertRaises(OSError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_kind, 'symlink')
+        self.assertEqual(raised.exception.export_area, 'other')
+
+    def test_export_still_refuses_symlinks_beside_codex_arg0_dirs(self):
+        tmp = self.home / '.codex' / 'tmp'
+        tmp.mkdir(parents=True)
+        (tmp / 'other').symlink_to('/etc/passwd')
+        with self.assertRaises(OSError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_area, 'other')
+        (tmp / 'other').unlink()
+        (tmp / 'arg0-linux').mkdir()
+        (self.home / '.codex' / 'arg0-linux').symlink_to('/etc')
+        with self.assertRaises(ValueError) as raised:
+            self.export()
+        self.assertEqual(raised.exception.export_kind, 'directory_symlink')
+        self.assertEqual(raised.exception.export_area, 'other')
+
+    def test_arg0_linux_failure_is_classified_codex_arg0(self):
+        for relative in ('.codex/tmp/arg0/codex-arg0abc/apply_patch',
+                         '.codex/tmp/arg0-linux/codex-arg0abc/apply_patch',
+                         '.codex/tmp/arg0-linux'):
+            self.assertEqual(self.guest.export_area(self.home, self.home / relative), 'codex_arg0', relative)
+        for relative in ('.codex/sessions/x', '.codex/tmp/other/apply_patch', 'tmp/arg0-linux/x',
+                         '.codex/tmp/notarg0/x'):
+            self.assertEqual(self.guest.export_area(self.home, self.home / relative), 'other', relative)
+
+
+class NativeGuestStdioTests(unittest.TestCase):
+    """gVisor D4: the native runner's control channel is its own stdin/stdout."""
+
+    def run_guest(self, body, frames=b'', timeout=20):
+        process = subprocess.Popen([sys.executable, '-I', '-c', GUEST_PRELUDE + body, str(GUEST_PATH)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        output, _ = process.communicate(frames, timeout=timeout)
+        return process.returncode, [json.loads(line) for line in output.splitlines()]
+
+    def test_runner_speaks_frames_over_stdio(self):
+        code, frames = self.run_guest("""
+reader, writer = guest.open_channel('stdio')
+print('stray diagnostic', flush=True)
+os.write(1, b'raw stray write')
+output = os.fdopen(writer, 'wb', buffering=0)
+lock = threading.Lock()
+guest.send_frame(output, lock, {'type': 'ready'})
+with os.fdopen(reader, 'rb') as stream:
+    frame = json.loads(stream.readline())
+guest.send_frame(output, lock, {'type': 'echo', 'received': frame['type']})
+""", frames=b'{"type":"start"}\n')
+        self.assertEqual(code, 0)
+        # Only frames reach the host: stray prints never land on the channel.
+        self.assertEqual(frames, [{'type': 'ready'}, {'type': 'echo', 'received': 'start'}])
+
+    def test_worker_never_inherits_init_stdio(self):
+        code, frames = self.run_guest("""
+reader, writer = guest.open_channel('stdio')
+channel = {(os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in (reader, writer)}
+probe = '''import json, os, stat
+seen = []
+for fd in range(256):
+    try:
+        info = os.fstat(fd)
+    except OSError:
+        continue
+    seen.append([fd, info.st_dev, info.st_ino, stat.S_ISFIFO(info.st_mode)])
+os.write(1, json.dumps(seen).encode())
+'''
+process = guest.spawn_worker([sys.executable, '-I', '-c', probe])
+process.stdin.close()
+seen = json.loads(process.stdout.read())
+process.stderr.read()
+process.wait()
+os.write(writer, json.dumps({
+    'leaked': [fd for fd, dev, ino, _ in seen if (dev, ino) in channel],
+    'stdio_pipes': [fifo for fd, _, _, fifo in seen if fd in (0, 1, 2)],
+    'stdio_fds': [fd for fd, _, _, _ in seen if fd in (0, 1, 2)],
+}).encode() + b'\\n')
+""")
+        self.assertEqual(code, 0)
+        self.assertEqual(frames, [{'leaked': [], 'stdio_pipes': [True, True, True], 'stdio_fds': [0, 1, 2]}])
+
+    def test_runner_exits_zero_after_exit_frame(self):
+        code, frames = self.run_guest("""
+def main():
+    reader, writer = guest.open_channel('stdio')
+    output = os.fdopen(writer, 'wb', buffering=0)
+    lock = threading.Lock()
+    guest.quiesce_worker = lambda uid: {'scans': 2, 'signalled': 0, 'reaped': 0,
+                                        'remaining_workers': 0, 'quiet_scans': 2}
+    guest.export_home = lambda send: None
+    received = threading.Event()
+    received.set()
+    guest.complete_worker(lambda frame: guest.send_frame(output, lock, frame), [], 1000, 3,
+                          threading.Event(), received, threading.Event())
+guest.main = main
+guest.run()
+""")
+        # The command's status travels in the exit frame; the runner exits 0.
+        self.assertEqual(code, 0)
+        self.assertEqual(frames[-1], {'type': 'exit', 'code': 3})
+        code, frames = self.run_guest("""
+def main():
+    raise RuntimeError('boot failed')
+guest.main = main
+guest.run()
+""")
+        self.assertEqual((code, frames), (126, []))
+
+    def test_rootfs_rooted_and_nproc_capped_before_drop(self):
+        guest = load_guest()
+        calls = []
+        guest.harden_rootfs(chown=lambda path, uid, gid: calls.append(('chown', path, uid, gid)),
+                            chmod=lambda path, mode: calls.append(('chmod', path, mode)),
+                            exists=lambda path: path == '/root/control')
+        self.assertEqual(calls, [
+            ('chown', '/', 0, 0), ('chown', '/etc', 0, 0), ('chown', '/root', 0, 0),
+            ('chmod', '/root', 0o700), ('chmod', '/root/control', 0o700),
+            ('chown', '/etc/passwd', 0, 0), ('chmod', '/etc/passwd', 0o644),
+            ('chown', '/etc/group', 0, 0), ('chmod', '/etc/group', 0o644)])
+
+        def drop(job):
+            events = []
+            libc = mock.Mock()
+            libc.prctl.side_effect = lambda *args: events.append(('prctl', args[:2])) or 0
+            with mock.patch.object(guest.ctypes, 'CDLL', return_value=libc), \
+                    mock.patch.object(guest.os, 'setgroups', lambda groups: events.append(('setgroups',))), \
+                    mock.patch.object(guest.os, 'setgid', lambda gid: events.append(('setgid', gid))), \
+                    mock.patch.object(guest.os, 'setuid', lambda uid: events.append(('setuid', uid))), \
+                    mock.patch.object(guest.os, 'umask', lambda mask: events.append(('umask', mask))), \
+                    mock.patch.object(guest.os, 'chdir', lambda path: None), \
+                    mock.patch.object(guest.os, 'execve', lambda *args: events.append(('execve',))), \
+                    mock.patch.object(guest.resource, 'setrlimit',
+                                      lambda kind, limits: events.append(('rlimit', kind, limits))):
+                guest.worker(job)
+            return events
+
+        job = {'uid': 1001, 'gid': 1001, 'argv': [], 'environment': {}}
+        events = drop(dict(job, transport='stdio'))
+        self.assertIn(('rlimit', guest.resource.RLIMIT_NPROC, (448, 448)), events)
+        self.assertEqual(events[0], ('prctl', (38, 1)))
+        self.assertEqual(events[-1], ('execve',))
+        # D3 v6: the worker keeps today's umask; there is no umask-000 workaround.
+        self.assertIn(('umask', 0o077), events)
+        # The KVM (v1) worker keeps its existing cap.
+        self.assertIn(('rlimit', guest.resource.RLIMIT_NPROC, (128, 128)), drop(job))
+
+
+# Stands in for gvisor-wrapper.py -> jarvis-runsc -> runsc: it checks the bundle it
+# was handed, then speaks the native guest's frames on its own stdin/stdout.
+FAKE_GVISOR = r'''
+import base64, json, os, sys, threading, time
+from pathlib import Path
+behaviour = Path(__file__).with_name('behaviour').read_text()
+private, bundle = Path(sys.argv[1]), Path(sys.argv[2])
+(private / 'sandbox-id').write_text('0123456789abcdef\n')
+config = json.loads((bundle / 'config.json').read_text())
+job = json.loads((bundle / 'rootfs' / 'root' / 'job.json').read_text())
+(private / 'observed.json').write_text(json.dumps({
+    'argv': sys.argv[1:], 'transport': job.get('transport'),
+    'mounts': [[m['destination'], m.get('source'), m['type']] for m in config['mounts']],
+    'stderr_is_null': os.path.realpath('/proc/self/fd/2') == '/dev/null' if os.path.exists('/proc/self/fd/2') else None,
+    'stdin_is_pipe': not os.isatty(0),
+    'dropped': sorted(p for p in ('init', 'bootstrap', 'modules', 'dev/console') if (bundle / 'rootfs' / p).exists())}))
+if behaviour == 'silent':
+    time.sleep(30)
+    sys.exit(0)
+if behaviour == 'dies':
+    sys.exit(3)
+out = os.fdopen(1, 'wb', buffering=0)
+def send(frame):
+    out.write(json.dumps(frame, separators=(',', ':')).encode() + b'\n')
+frames = {}
+arrived = threading.Condition()
+def receive():
+    for raw in os.fdopen(0, 'rb'):
+        kind = json.loads(raw)['type']
+        with arrived:
+            frames[kind] = frames.get(kind, 0) + 1
+            arrived.notify_all()
+threading.Thread(target=receive, daemon=True).start()
+def wait(kind):
+    with arrived:
+        if not arrived.wait_for(lambda: kind in frames, 10):
+            sys.exit(9)
+send({'type': 'ready'})
+wait('start')
+send({'type': 'stdout', 'data': base64.b64encode(b'provider says hi\n').decode()})
+send({'type': 'worker_quiescent', 'scans': 2, 'signalled': 0, 'reaped': 0, 'remaining_workers': 0, 'quiet_scans': 2})
+send({'type': 'runtime_start', 'path': '.codex/state.json', 'size': 2})
+send({'type': 'runtime_data', 'offset': 0, 'data': base64.b64encode(b'{}').decode()})
+send({'type': 'runtime_end'})
+wait('export_progress')
+send({'type': 'exit', 'code': 7})
+wait('export_received')
+if behaviour == 'complete':
+    descriptor = os.open(private / 'sandbox-proof', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.write(descriptor, b'sandbox-deleted\n'); os.close(descriptor)
+sys.exit(0)
+'''
+
+
+class NativeGvisorTests(unittest.TestCase):
+    """Stage 5 host side: a v2 config launches NVM's guest through the sandbox over stdio."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        codec_spec = importlib.util.spec_from_file_location('gvisor_codec', HERE / 'codex-build-vm.py')
+        self.codec = importlib.util.module_from_spec(codec_spec); codec_spec.loader.exec_module(self.codec)
+        self.sandbox_root = self.root / 'sandbox'; self.sandbox_root.mkdir(mode=0o700)
+        self.sandbox_dir = self.sandbox_root / 'native-fixture'; self.sandbox_dir.mkdir(mode=0o700)
+        self.fake = self.root / 'fake-gvisor.py'; self.fake.write_text(FAKE_GVISOR)
+
+    def launch(self, behaviour, deadline=None):
+        root = self.root
+        self.recovered = []
+        (root / 'behaviour').write_text(behaviour)
+        for name in ('cli', 'launch.json', 'launch-continue', 'launch-ready', 'vm-dispatch-intent'):
+            (root / name).unlink(missing_ok=True)
+        for name in ('runtime', 'session'):
+            shutil.rmtree(root / name, ignore_errors=True)
+        for name in self.sandbox_dir.iterdir():
+            shutil.rmtree(name) if name.is_dir() else name.unlink()
+        binary = root / 'cli'; binary.write_bytes(b'synthetic'); binary.chmod(0o755)
+        runtime = root / 'runtime'; runtime.mkdir(mode=0o700)
+        state = root / 'session'; state.mkdir(mode=0o700)
+        spec_path = root / 'launch.json'; spec_path.write_bytes(b'{}'); spec_path.chmod(0o600)
+        ready, proceed = root / 'launch-ready', root / 'launch-continue'
+        proceed.write_bytes(b'admitted\n'); proceed.chmod(0o600)
+        request = {'version': 1, 'guest_runtime': str(runtime), 'runtime_config': 'fixture',
+                   'memory_mb': 1024, 'session_directory': str(state), 'auth_relative': '.codex/auth.json',
+                   'executable': str(binary), 'gateway': {}, 'argv': ['synthetic'], 'environment': {},
+                   'sandbox_directory': str(self.sandbox_dir)}
+        gateway = mock.Mock(); gateway.guest_failures = []; gateway.host_failures = []
+        gateway.transport_receipt.return_value = {'version': 1, 'exchanges': [], 'overflow': False, 'host_failures': []}
+        gateway_module = SimpleNamespace(provision=lambda *a: ({'ca_file': '/run/ca.pem'}, []), HostGateway=lambda *a, **kw: gateway)
+        sandbox = self.codec.sandbox
+        started = []
+        def recording_start(launch):
+            started.append(launch)
+            return original_start(launch)
+        original_start = sandbox.start
+        stdout = SimpleNamespace(buffer=io.BytesIO())
+        stdin = SimpleNamespace(buffer=SimpleNamespace(read1=lambda size: b''))
+        patches = [
+            mock.patch.object(native, 'module', side_effect=lambda name, filename: self.codec if filename == 'codex-build-vm.py' else gateway_module),
+            mock.patch.object(native, 'private_json', return_value=request),
+            mock.patch.object(native, 'validate_runtime'),
+            mock.patch.object(self.codec.Runtime, 'load', return_value=SimpleNamespace(config={'version': 2, 'memory_mb': 1024})),
+            mock.patch.object(native, 'credential_use', return_value=None),
+            mock.patch.object(native, 'runtime_seed', return_value=([], None)),
+            mock.patch.object(native, 'stage_native_companions'),
+            mock.patch.object(native, 'publish_runtime_generation', return_value='generation-fixture'),
+            mock.patch.object(sandbox, 'sandbox_root', return_value=self.sandbox_root),
+            mock.patch.object(sandbox, 'WRAPPER', self.fake),
+            mock.patch.object(sandbox, 'start', side_effect=recording_start),
+            # The real kill-path delete would call sudo and the launcher; record it instead.
+            mock.patch.object(sandbox, 'recover', side_effect=self.recovered.append),
+            mock.patch.object(native.sys, 'stdout', stdout),
+            mock.patch.object(native.sys, 'stdin', stdin),
+            mock.patch.dict(os.environ, {'JARVIS_NATIVE_VM_READY': str(ready), 'JARVIS_NATIVE_VM_CONTINUE': str(proceed)}),
+        ]
+        if deadline is not None:
+            patches.append(mock.patch.object(sandbox, 'BOOT_DEADLINE', deadline))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            try:
+                return native.main(spec_path), started, stdout.buffer.getvalue(), state
+            finally:
+                observed = self.sandbox_dir / 'observed.json'
+                self.observed = json.loads(observed.read_text()) if observed.exists() else None
+
+    def test_session_over_fake_runsc_stdio(self):
+        code, started, output, state = self.launch('complete')
+        self.assertEqual(code, 7)
+        self.assertEqual(output, b'provider says hi\n')
+        self.assertTrue((state / 'complete.json').exists())
+        [launch] = started
+        self.assertEqual(launch.spec.mode, 'native')
+        self.assertEqual(launch.sandbox_dir, self.sandbox_dir)
+        # D4: frames on the wrapper's stdin/stdout, stderr to DEVNULL; no virtio endpoint.
+        self.assertEqual(launch.spec.stdio, {'stdin': subprocess.PIPE, 'stdout': subprocess.PIPE,
+                                             'stderr': subprocess.DEVNULL})
+        self.assertIsNone(launch.spec.channel_endpoint)
+        self.assertEqual(launch.argv[:3], ['/usr/bin/python3', '-I', str(self.fake)])
+        observed = self.observed
+        self.assertEqual(observed['argv'], [str(self.sandbox_dir), str(self.sandbox_dir / 'bundle')])
+        self.assertEqual(observed['transport'], 'stdio')
+        self.assertEqual(observed['dropped'], [])
+        mounts = {destination: (source, kind) for destination, source, kind in observed['mounts']}
+        self.assertEqual(mounts['/usr'], (str(self.root / 'runtime'), 'bind'))
+        self.assertEqual(mounts['/native'][1], 'bind')
+        self.assertTrue(mounts['/native'][0].endswith('/provider'))
+        for tmpfs in ('/workspace', '/tmp', '/home/worker'):
+            self.assertEqual(mounts[tmpfs][1], 'tmpfs')
+        # The proven sandbox's bundle (rootfs with job.json and the seed) is gone.
+        self.assertFalse((self.sandbox_dir / 'bundle').exists())
+        self.assertEqual((self.sandbox_dir / 'sandbox-proof').read_bytes(), b'sandbox-deleted\n')
+
+    def test_missing_sandbox_proof_is_cleanup_unverified(self):
+        with self.assertRaises(native.CleanupUnverified):
+            self.launch('no-proof')
+        # The kill-path delete by sandbox id (B3) was tried before judging.
+        self.assertEqual(len(self.recovered), 1)
+        self.assertTrue((self.sandbox_dir / 'bundle').exists(), 'unproven sandbox state was discarded')
+        stderr = io.StringIO()
+        with mock.patch.object(native, 'main', side_effect=native.CleanupUnverified('private detail')), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(native.entry(self.root / 'spec'), 126)
+        self.assertIn('"native_vm_failure": "cleanup_unverified"', stderr.getvalue())
+        self.assertNotIn('private detail', stderr.getvalue())
+
+    def test_first_frame_deadline_applies_to_stdout(self):
+        began = time.monotonic()
+        with self.assertRaisesRegex(TimeoutError, 'native VM channel admission timed out'):
+            self.launch('silent', deadline=0.5)
+        self.assertLess(time.monotonic() - began, 10)
+        with self.assertRaisesRegex(RuntimeError, 'native VM could not boot'):
+            self.launch('dies', deadline=5)
 
 
 if __name__ == '__main__':

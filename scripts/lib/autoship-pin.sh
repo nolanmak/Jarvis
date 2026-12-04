@@ -20,7 +20,17 @@
 #
 # Callers provide log(); the updater also provides run_update_build,
 # DAEMON_BINARY and REPO_ROOT. Pinning is on by default on Linux (the deploy
-# host); AUGMENTAGENT_AUTOSHIP_PIN=on|off overrides that.
+# host); AUGMENTAGENT_AUTOSHIP_PIN=on|off overrides that. A daemon-only host
+# role (#3037, lib/autopr-host-role.sh) builds no pinned worker at all, and an
+# invalid role refuses pinning whatever the override says.
+
+# Absent library (partial fixtures, older checkouts): combined, as before.
+if [ -f "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh" ]; then
+  # shellcheck source=autopr-host-role.sh
+  . "$(dirname "${BASH_SOURCE[0]}")/autopr-host-role.sh"
+else
+  autopr_host_role() { printf 'combined\n'; }
+fi
 
 autoship_pin_file() { printf '%s/augmentagent/autoship-pin\n' "${XDG_CONFIG_HOME:-$HOME/.config}"; }
 autoship_pin_stamp() { printf '%s/augmentagent/autoship-pinned-built\n' "${XDG_STATE_HOME:-$HOME/.local/state}"; }
@@ -36,6 +46,12 @@ autoship_pin_root() {
 autoship_pin_binary() { printf '%s/bin/augmentagent\n' "$(autoship_pin_root)"; }
 
 autoship_pin_enabled() {
+  local role
+  if ! role=$(autopr_host_role); then
+    echo "autopr-host-role-invalid: $(autopr_host_role_file); no pinned worker build" >&2
+    return 1
+  fi
+  [ "$role" != daemon-only ] || return 1
   case "${AUGMENTAGENT_AUTOSHIP_PIN:-}" in
     on) return 0 ;;
     off) return 1 ;;
@@ -245,14 +261,17 @@ autoship_pin_auto_mode() {
   esac
 }
 
-# GET a GitHub REST path and print the body. gh first (the deploy host has it
-# authed in the updater's environment); otherwise curl with GH_TOKEN or
-# GITHUB_TOKEN, passed on stdin so it never appears in argv or the log.
+# GET a GitHub REST path and print the body. gh first: GH_BIN when the
+# environment names one (#3260: a worker-only host's updater acts as the
+# GitHub App through the wrapper its autoship-worker.env names, and has no
+# personal gh login), else gh on PATH (the combined host has it authed in the
+# updater's environment). Otherwise curl with GH_TOKEN or GITHUB_TOKEN,
+# passed on stdin so it never appears in argv or the log.
 autoship_pin_gh_api() {
-  local path="$1" out bearer limit=()
+  local path="$1" out bearer limit=() gh_bin="${GH_BIN:-gh}"
   command -v timeout >/dev/null 2>&1 && limit=(timeout 30)
-  if command -v gh >/dev/null 2>&1 &&
-     out=$(${limit[@]+"${limit[@]}"} gh api -H 'Accept: application/vnd.github+json' "$path" 2>/dev/null); then
+  if command -v "$gh_bin" >/dev/null 2>&1 &&
+     out=$(${limit[@]+"${limit[@]}"} "$gh_bin" api -H 'Accept: application/vnd.github+json' "$path" 2>/dev/null); then
     printf '%s' "$out"
     return 0
   fi

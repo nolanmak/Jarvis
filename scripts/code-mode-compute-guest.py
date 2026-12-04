@@ -119,7 +119,25 @@ def seal_environment(root):
     return value
 
 
-def result_channel():
+def registry_mode(job):
+    """The proxy mailbox's file mode. Under gVisor sandbox root writes it as the B2 sandbox uid, so the
+    host broker (the service user) reads it only at 0644, as in build mode; KVM keeps 0600."""
+    return 0o644 if job.get('transport') == 'stdio' else 0o600
+
+
+def result_channel(job=None):
+    if job is not None and job.get('transport') == 'stdio':
+        # gVisor (D12): the result channel is this init's own stdout. Move it to a
+        # private close-on-exec descriptor and point fds 0 and 1 at /dev/null, so
+        # neither a stray write nor the workload (fresh pipes) can reach it.
+        descriptor = os.dup(1)
+        null = os.open(os.devnull, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            os.dup2(null, 0)
+            os.dup2(null, 1)
+        finally:
+            os.close(null)
+        return os.fdopen(descriptor, 'wb')
     # devtmpfs creates the port for the trusted supervisor. Make ownership and
     # access explicit before starting any workload. Popen closes this fd in the
     # unprivileged interpreter, including during package preparation.
@@ -139,8 +157,10 @@ def result_channel():
 
 
 def main():
-    channel = result_channel()
     job = json.loads(Path('/job.json').read_text())
+    # gVisor (D12): /cache is a host-backed bind, not this guest's own ext4 image.
+    gvisor = job.get('transport') == 'stdio'
+    channel = result_channel(job)
     uid, gid = job['uid'], job['gid']
     libc = ctypes.CDLL(None)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # subreaper, including detached children
@@ -180,16 +200,18 @@ def main():
     registry = None
     program = '/program.py'
     if job['prepare']:
-        cache = Path('/cache')
-        os.chown(cache, 0, 0); cache.chmod(0o755)
-        envs = cache / 'envs'; envs.mkdir(exist_ok=True); envs.chmod(0o755)
-        target = envs / job['environmentId']
-        target.mkdir(mode=0o700)
-        os.chown(target, uid, gid)
-        registry = make_proxy('/root/control', python=True)
+        if not gvisor:
+            cache = Path('/cache')
+            os.chown(cache, 0, 0); cache.chmod(0o755)
+            envs = cache / 'envs'; envs.mkdir(exist_ok=True); envs.chmod(0o755)
+            target = envs / job['environmentId']
+            target.mkdir(mode=0o700)
+            os.chown(target, uid, gid)
+        # Under gVisor the host made envs/<id> worker-owned: root writes nothing on a host mount (#3135).
+        registry = make_proxy('/root/control', python=True, mode=registry_mode(job))
         program = '/prepare.py'
     elif job.get('environmentId'):
-        site_path = '/cache/envs/' + job['environmentId'] + '/site'
+        site_path = job.get('cacheRoot', '/cache') + '/envs/' + job['environmentId'] + '/site'
         Path('/execute.py').write_text('import site,runpy\nsite.addsitedir(' + repr(site_path) + ')\nrunpy.run_path("/program.py",run_name="__main__")\n')
         os.chmod('/execute.py', 0o444)
         program = '/execute.py'
@@ -261,7 +283,8 @@ def main():
     if job['prepare'] and error is not None:
         error = ('dependency_policy_denied' if b'JARVIS_DEPENDENCY_POLICY' in logs['stderr']
                  else 'resource_limit' if error == 'resource_limit' else 'dependency_unavailable')
-    if job['prepare'] and error is None:
+    if job['prepare'] and error is None and not gvisor:
+        # Under gVisor the host seals after both cleanup proofs, as the service user (#3135).
         try:
             locked = seal_environment(Path('/cache/envs') / job['environmentId'])
         except (OSError, ValueError):

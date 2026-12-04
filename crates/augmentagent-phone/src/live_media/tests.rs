@@ -685,6 +685,7 @@ async fn completed_slow_result_survives_rejected_delegation_and_answers_followup
     let endpoint = format!("ws://{}/", provider.local_addr().unwrap());
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let (follow_tx, follow_rx) = tokio::sync::oneshot::channel();
+    let (rejected_tx, rejected_rx) = tokio::sync::oneshot::channel();
     let mut follow_tx = Some(follow_tx);
     let backend = tokio::spawn(async move {
         let (tcp, _) = provider.accept().await.unwrap();
@@ -702,6 +703,7 @@ async fn completed_slow_result_survives_rejected_delegation_and_answers_followup
         assert_eq!(rejected["delegation_id"], "del-slow");
         assert!(rejected["content"].as_str().unwrap().contains("Tuesday"));
         ws.send(Message::Text(json!({"type":"error","error":{"type":"invalid_request_error","code":null,"param":"delegation_id","client_event_id":rejected["event_id"],"message":"Unknown client or Decision delegation."}}).to_string().into())).await.unwrap();
+        rejected_tx.send((rejected["event_id"].as_str().unwrap().to_owned(),rejected["content"].as_str().unwrap().len())).unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(2), next_non_progress(&mut ws)).await.unwrap().unwrap().unwrap();
         let repaired: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
         assert_eq!(repaired["type"], "session.commentary.append", "rejection must repair context instead of closing the call");
@@ -768,8 +770,84 @@ async fn completed_slow_result_survives_rejected_delegation_and_answers_followup
         }
     }
     assert!(!f.service.store.phone_provider_call(&f.id).unwrap().stop_requested);
+    // The retained evidence correlates the rejection without any provider text.
+    let (rejected_event, rejected_bytes) = rejected_rx.await.unwrap();
+    let rejections = f.service.store.phone_live_rejections(1).unwrap();
+    assert_eq!(rejections.len(), 1, "one rejection, one observation");
+    assert_eq!(rejections[0].category, "delegation_reference");
+    assert_eq!(rejections[0].event_id.as_deref(), Some(rejected_event.as_str()));
+    assert_eq!(rejections[0].command, "commentary");
+    assert!(rejections[0].delegated);
+    assert_eq!(rejections[0].command_bytes, Some(rejected_bytes as i64));
+    assert!(rejections[0].command_age_ms.is_some());
+    let evidence = format!("{} {} {:?}", rejections[0].category, rejections[0].command, rejections[0].event_id);
+    assert!(!evidence.contains("Tuesday") && !evidence.contains("Unknown client") && !evidence.contains("delegation_id"));
     ws.send(Message::Text(json!({"event":"stop","sequenceNumber":"2","streamSid":"MZ-test","stop":{"accountSid":"AC-test","callSid":"CA-test"}}).to_string().into())).await.unwrap();
     backend.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unclassified_provider_error_stays_terminal_and_keeps_the_primary_failure() {
+    use std::time::Duration;
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}/", provider.local_addr().unwrap());
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let (tcp, _) = provider.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        let _ = next_non_progress(&mut ws).await.unwrap().unwrap();
+        ws.send(Message::Text(json!({"type":"session.started","session":{"id":"live-test","model":"gpt-live-1","audio":{"format":{"type":"audio/pcmu","rate":8000},"output":{"voice":"gleam"}},"delegation":{"type":"client"}}}).to_string().into())).await.unwrap();
+        for event in [
+            json!({"type":"session.input_transcript.delta","event_id":"request-one","delta":"Research the synthetic project deadlines.","start_ms":0,"end_ms":100}),
+            json!({"type":"session.delegation.created","event_id":"delegate-one","offset_ms":110,"delegation":{"id":"del-work","type":"delegation","target":"client"}}),
+        ] { ws.send(Message::Text(event.to_string().into())).await.unwrap(); }
+        ready_tx.send(()).unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(3), next_non_progress(&mut ws)).await.unwrap().unwrap().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(sent["type"], "session.commentary.append");
+        // Outside every documented category, so no recovery may be invented.
+        ws.send(Message::Text(json!({"type":"error","event_id":"evt-error","error":{"type":"private_unlisted_error","code":"private-code","param":"private-param","client_event_id":sent["event_id"],"message":"private provider body"}}).to_string().into())).await.unwrap();
+        match next_non_progress(&mut ws).await {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
+            Some(Ok(frame)) => panic!("a terminal error must not resend voice material: {frame:?}"),
+        }
+    });
+    let f = fixture(endpoint).await;
+    let (mut ws, _) = connect_async(request(&f, true)).await.unwrap();
+    ws.send(connected()).await.unwrap();
+    ws.send(start("CA-test")).await.unwrap();
+    ready_rx.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f.service.store.phone_pending_dispatches().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let job = f.service.store.phone_pending_dispatches().unwrap().remove(0);
+    f.service.store.phone_start_dispatch(&f.id, &job.task_id).unwrap();
+    f.service.store.phone_finish_dispatch(&f.id, &job.task_id, "Synthetic deadline is Tuesday at 5 PM.").unwrap();
+    f.service.store.phone_dispatch_delivered(&f.id, &job.task_id).unwrap();
+    backend.await.unwrap();
+    let rows = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = f.service.store.phone_live_usage(1).unwrap();
+            if rows[0].trigger.is_some() { return rows; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(rows[0].error.as_deref(), Some("unclassified"));
+    assert_eq!(
+        rows[0].finalization_error.as_deref(),
+        Some("state"),
+        "a finalization failure must not overwrite the primary provider failure"
+    );
+    assert_eq!(rows[0].reason, None);
+    assert!(
+        f.service.store.phone_live_rejections(1).unwrap().is_empty(),
+        "an unclassified error is not documented recoverable evidence"
+    );
+    assert_eq!(
+        f.service.store.phone_live_result_disposition(&f.id, "del-work").unwrap().as_deref(),
+        Some("discarded"),
+        "pending voice material is discarded truthfully, never replayed"
+    );
 }
 
 // Spoken acknowledgments and bounded delay updates cannot count as the

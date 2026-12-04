@@ -32,10 +32,7 @@ async fn missing_publication_checkout_reconstruction_preserves_workflow_authorit
     git(root.path(), &["fetch", "-q", "origin", "main"])
         .await
         .unwrap();
-    let state = tempfile::Builder::new()
-        .prefix("publication-isolation-control-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let state = augmentagent_test_support::canonical_tempdir("publication-isolation-control-").unwrap();
     let database = state.path().join("workflow.db");
     let candidate = workspace::candidate_parent(root.path())
         .await

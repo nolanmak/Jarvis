@@ -13,8 +13,13 @@ for (const level of ["log", "info", "warn", "error"] as const) {
 }
 
 import express from "express";
+import http from "http";
+import { listen } from "./socketActivation";
 import path from "path";
-import { initDb } from "./db";
+import { initDb, listPushSubscriptions, removePushSubscription } from "./db";
+import webpush from "web-push";
+import { startInboxPush } from "./web/inboxPush";
+import { webReadDb } from "./web/routes";
 import dashboardRouter from "./dashboard";
 import apiV1Router from "./apiV1";
 import webhooksRouter from "./webhooks";
@@ -25,6 +30,7 @@ import {
   hostOriginGuard,
   contentSecurityPolicy,
   loginPageHandler,
+  assertAccessConfig,
   loginSubmitHandler,
 } from "./security";
 
@@ -41,6 +47,8 @@ function main(): void {
 
   // Ensure auth is initialized (generates+persists+logs a key on first run).
   resolveApiKey();
+  // #2708: refuse to start on partial AUGMENTAGENT_CF_ACCESS_* config.
+  assertAccessConfig();
 
   // #297: DNS-rebinding (Host allow-list) + CSRF (Origin/Referer) guard and
   // strict CSP/security headers, applied before any handler.
@@ -68,9 +76,31 @@ function main(): void {
   app.use(apiV1Router);
   app.use(dashboardRouter);
 
-  app.listen(DASHBOARD_PORT, DASHBOARD_HOST, () => {
-    console.log(`Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}`);
+  // #3232: notices the daemon mirrors into the app's Inbox thread go out as
+  // web push to every subscribed device. Off until VAPID keys are configured.
+  const inboxPush = startInboxPush({
+    env: process.env,
+    webpush,
+    readDb: webReadDb(),
+    subscriptions: listPushSubscriptions,
+    remove: removePushSubscription,
   });
+  console.log(inboxPush ? "Inbox push notifications on" : "Inbox push notifications off (no VAPID keys)");
+
+  // Adopt the port held by augmentagent-dashboard.socket when systemd passes
+  // it (restarts then queue requests instead of refusing them); else bind.
+  listen(http.createServer(app), DASHBOARD_PORT, DASHBOARD_HOST).then(
+    ({ activated }) => {
+      console.log(
+        `Dashboard running at http://${DASHBOARD_HOST}:${DASHBOARD_PORT}` +
+          (activated ? " (systemd socket)" : ""),
+      );
+    },
+    (err) => {
+      console.error(`Dashboard failed to listen: ${err.message}`);
+      process.exit(1);
+    },
+  );
 }
 
 main();

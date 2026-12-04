@@ -1,0 +1,87 @@
+<div id="log" class="j-log" hx-get="/web/threads/<%= encodeURIComponent(thread.id) %>/log" hx-trigger="jarvis:refresh" hx-swap="outerHTML">
+<% if (!rows.length) { %>
+  <div class="j-empty">
+    <span class="j-mark j-mark-lg" aria-hidden="true">J</span>
+    <p class="j-empty-title">Ask Jarvis anything</p>
+    <p>Jarvis can use your wiki, memory and tools. Drafts that need approval land in Approvals.</p>
+  </div>
+<% } %>
+<% const labels = { queued: 'Queued', running: 'Working', failed: 'Failed', cancelled: 'Cancelled' };
+   const pills = { queued: 'j-pill-queued', running: 'j-pill-running', failed: 'j-pill-failed', cancelled: 'j-pill-cancelled' }; %>
+<% const reminderNotes = { acknowledged: 'Acknowledged: done for now.', dismissed: 'Dismissed: I will remind you next cycle.', expired: 'This reminder was already handled.' }; %>
+<% rows.forEach((r) => { %>
+  <% if (r.owner) { %>
+  <div class="j-msg j-msg-owner" data-turn="<%= r.turnId %>" data-key="o-<%= r.turnId %>">
+    <div class="j-bubble"><%= r.owner.text %></div>
+    <time class="j-msg-time" datetime="<%= new Date(r.owner.created_at).toISOString() %>"><%= clockTime(r.owner.created_at) %></time>
+  </div>
+  <% } %>
+  <% if (r.answerHtml !== null) { %>
+  <div class="j-msg j-msg-jarvis" data-key="a-<%= r.turnId %>">
+    <span class="j-mark j-avatar" aria-hidden="true">J</span>
+    <div class="j-msg-body">
+      <div class="j-prose"><%- r.answerHtml %></div>
+      <% if (r.reminder === 'open') { %>
+      <div class="j-turn-line">
+        <button type="button" class="j-chip" hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/loop" hx-vals="<%= JSON.stringify({ thread_id: thread.id, verb: 'ack' }) %>" hx-target="#log" hx-swap="outerHTML">Acknowledge</button>
+        <button type="button" class="j-chip" hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/loop" hx-vals="<%= JSON.stringify({ thread_id: thread.id, verb: 'dismiss' }) %>" hx-target="#log" hx-swap="outerHTML">Dismiss</button>
+      </div>
+      <% } else if (r.reminder) { %>
+      <p class="j-msg-time"><%= reminderNotes[r.reminder] %></p>
+      <% } %>
+      <time class="j-msg-time" datetime="<%= new Date(r.answerAt).toISOString() %>"><%= clockTime(r.answerAt) %></time>
+      <%- include('trace', { turnId: r.turnId }) %>
+    </div>
+  </div>
+  <% } %>
+  <% if (r.turn) { %>
+  <div class="j-turn" data-status="<%= r.turn.status %>" data-key="t-<%= r.turnId %>">
+    <span class="j-mark j-avatar" aria-hidden="true">J</span>
+    <div class="j-turn-body">
+      <div class="j-turn-line">
+        <span class="j-pill <%= pills[r.turn.status] %>"><span class="j-pill-dot"></span><span data-turn-label><%= labels[r.turn.status] %></span></span>
+        <% if (r.cancellable) { %><span class="j-turn-clock" data-since="<%= r.turn.created_at %>" aria-label="Elapsed"></span><% } %>
+        <% if (r.cancellable) { %>
+        <button type="button" class="j-chip" data-turn-cancel hx-post="/web/turns/<%= encodeURIComponent(r.turnId) %>/cancel" hx-vals="<%= JSON.stringify({ thread_id: thread.id }) %>" hx-target="#log" hx-swap="outerHTML">Cancel</button>
+        <% } %>
+        <% if (r.resettable) { %>
+        <button type="button" class="j-chip" hx-post="/web/threads/<%= encodeURIComponent(thread.id) %>/reset-session" hx-target="#log" hx-swap="outerHTML">Reset session</button>
+        <% } %>
+      </div>
+      <% if (r.turn.status === 'failed' && r.turn.error) { %><p class="j-turn-error"><%= r.turn.error %></p><% } %>
+      <% if (r.cancellable) { %>
+      <%# Live activity (filled by web.js from /activity). hx-preserve keeps it, and
+          its open results and loaded frame, across log refreshes while the turn runs. %>
+      <section id="live-<%= r.turnId %>" class="j-live" hx-preserve data-activity="/web/turns/<%= encodeURIComponent(r.turnId) %>/activity" data-live aria-live="polite" aria-label="What Jarvis is doing">
+        <div class="j-live-head"><span class="j-live-phase j-shimmer"><%= r.turn.status === 'queued' ? 'Your message will run when Jarvis is ready' : 'Starting' %></span></div>
+        <div class="j-live-stats"></div>
+        <figure class="j-live-screen" hidden>
+          <div class="j-live-frame"><img alt="Jarvis's browser right now" decoding="async" referrerpolicy="no-referrer"><span class="j-live-badge">Live</span></div>
+          <figcaption class="j-live-caption"></figcaption>
+        </figure>
+        <%# The browser live (#3090), streamed by web-live.js from the SSE proxy;
+            on end it swaps to the turn's replay. Hidden, with no stream open,
+            until web.js sees the turn use the browser (#3210). %>
+        <div class="j-stream" data-live-stream="/web/turns/<%= encodeURIComponent(r.turnId) %>/live" data-replay="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay" data-fps="2" hidden>
+          <figure class="j-live-screen is-live" hidden>
+            <div class="j-live-frame"><img alt="Jarvis's browser, live" decoding="async"><span class="j-live-badge">Live · 2 fps</span></div>
+            <figcaption class="j-live-caption"></figcaption>
+          </figure>
+          <p class="j-replay-note j-stream-note" hidden></p>
+        </div>
+        <ol class="j-steps"></ol>
+      </section>
+      <% } else if (r.turn.status === 'failed') { %>
+      <%- include('trace', { turnId: r.turnId }) %>
+      <% } %>
+    </div>
+  </div>
+  <% } %>
+  <% if (!r.cancellable) {
+       const endedAt = r.answerAt ?? (r.turn && r.turn.finished_at);
+       const settled = endedAt && Date.now() - endedAt > 120000 ? '?settled=1' : ''; %>
+  <div id="replay-<%= r.turnId %>" class="j-replay-slot" hx-preserve hx-get="/web/turns/<%= encodeURIComponent(r.turnId) %>/replay<%= settled %>" hx-trigger="intersect once" hx-swap="outerHTML"></div>
+  <% } %>
+<% }) %>
+</div>
+<% if (locals.thread && !locals.inPage) { %><%- include("thread-header", { thread, missing: false, oob: true }) %><% } %>

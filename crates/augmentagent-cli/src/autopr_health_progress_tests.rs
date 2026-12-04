@@ -272,3 +272,29 @@ fn capacity_wait_older_than_the_bound_alerts_and_a_fresh_one_does_not() {
     assert_eq!(stale.severity, Severity::Alert);
     assert!(stale.detail.contains(id) && stale.detail.contains("acceptance_strategy_reviewer_capacity"), "{}", stale.detail);
 }
+
+/// #3260 — on a worker-only host, queued work that nothing has built,
+/// repaired or published for six hours is a stalled worker, whatever each
+/// workflow is waiting on.
+#[test]
+fn worker_only_queued_work_without_progress_for_six_hours_alerts() {
+    let t0 = 1_800_000_000_000;
+    let mut f = verifying_workflow(t0);
+    f.store.record_verification_gate_passed(&f.lease, &f.binding, VerificationDomain::Ci, t0).unwrap();
+    let worker = |now: i64| HealthInputs { worker_only: true, worker_active: true, ..inputs(now, workflow_progress_at(&f.path, now)) };
+    let now = t0 + 7 * HOUR_MS;
+    let findings = analyze(&worker(now), &Thresholds::default());
+    let stalled = findings.iter().find(|f| f.code == "worker-stalled")
+        .unwrap_or_else(|| panic!("seven idle hours with a queued workflow must alert: {findings:?}"));
+    assert_eq!(stalled.severity, Severity::Alert);
+    assert!(stalled.detail.contains("1 queued") && stalled.detail.contains("420 min"), "{}", stalled.detail);
+    // Five hours is not yet a stall.
+    let findings = analyze(&worker(t0 + 5 * HOUR_MS), &Thresholds::default());
+    assert!(!findings.iter().any(|f| f.code == "worker-stalled"), "{findings:?}");
+    // The combined host keeps its existing rules only.
+    let combined = HealthInputs { worker_only: false, ..worker(now) };
+    assert!(!analyze(&combined, &Thresholds::default()).iter().any(|f| f.code == "worker-stalled"));
+    // Nothing queued: idle, not stalled.
+    let idle = HealthInputs { workflow_progress: Some(WorkflowProgress::default_complete()), ..worker(now) };
+    assert!(!analyze(&idle, &Thresholds::default()).iter().any(|f| f.code == "worker-stalled"));
+}

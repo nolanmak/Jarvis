@@ -12,7 +12,8 @@ use anyhow::Result;
 use augmentagent_channel_core::dm_alert::{self, DmAlertPolicy, DmEvent};
 use augmentagent_store::{PhoneIdentity, Store};
 use augmentagent_wiki::{
-    merge_person_page, slug_from_email, IdentityIndex, PersonPatch, WikiLayout,
+    get_or_create_person, merge_person_page, slug_from_email, IdentityIndex, PersonPatch,
+    WikiLayout,
 };
 use chrono::DateTime;
 use serde::Serialize;
@@ -56,7 +57,7 @@ pub struct ImessageSyncer<'a> {
 
 impl ImessageSyncer<'_> {
     pub fn run(&self) -> Result<ImessageReport> {
-        let index = IdentityIndex::build(self.layout)?;
+        let mut index = IdentityIndex::build(self.layout)?;
         let mut report = ImessageReport {
             applied: self.apply,
             ..Default::default()
@@ -86,6 +87,18 @@ impl ImessageSyncer<'_> {
                 .unwrap_or_else(|| conv.identifier.clone());
 
             let title = clean_title(&conv.title);
+            let mut patch = PersonPatch::new()
+                .with_display_name(title.clone())
+                .identity("imessage", &handle)
+                .source(format!(
+                    "iMessage history: {} messages through {} ({})",
+                    entries.len(),
+                    last_date.unwrap_or("unknown"),
+                    conv.service
+                ));
+            if handle.starts_with('+') {
+                patch = patch.identity("phone", &handle);
+            }
             let (slug, existing_path) = match self.resolve(&index, &handle) {
                 Some(hit) => hit,
                 None => {
@@ -113,30 +126,21 @@ impl ImessageSyncer<'_> {
                     // people pages carried a phone, so without this step
                     // every texter with an email-only page got a duplicate
                     // `<name>_at_contact.md` stub.
-                    if let Some(hit) = self.resolve_by_name(&title) {
+                    let by_name = self.resolve_by_name(&title).map(|(slug, _)| slug);
+                    let new_slug = by_name
+                        .clone()
+                        .unwrap_or_else(|| slug_from_email(&format!("{title}@contact")));
+                    // #3183: the one creation point. It also remembers this
+                    // handle for the rest of the run.
+                    let target = get_or_create_person(self.layout, &mut index, &patch, &new_slug);
+                    if by_name.as_ref() == Some(&target.slug) {
                         report.resolved_by_name += 1;
-                        hit
-                    } else {
-                        let slug = slug_from_email(&format!("{title}@contact"));
-                        let path = self.layout.people_dir().join(format!("{slug}.md"));
-                        (slug, path)
                     }
+                    (target.slug, target.path)
                 }
             };
 
             let existing = std::fs::read_to_string(&existing_path).ok();
-            let mut patch = PersonPatch::new()
-                .with_display_name(title.clone())
-                .identity("imessage", &handle)
-                .source(format!(
-                    "iMessage history: {} messages through {} ({})",
-                    entries.len(),
-                    last_date.unwrap_or("unknown"),
-                    conv.service
-                ));
-            if handle.starts_with('+') {
-                patch = patch.identity("phone", &handle);
-            }
             let merged = merge_person_page(existing.as_deref(), &patch);
 
             // Stamp `updated:` with the last message date on the merged
@@ -309,6 +313,7 @@ pub(crate) fn name_slug(title: &str) -> Option<String> {
 pub struct PollStats {
     pub conversations_with_new: usize,
     pub emails_inserted: usize,
+    pub messages_reclassified: usize,
 }
 
 /// New entries of one conversation since the stored cursor. `first_run`
@@ -387,6 +392,23 @@ pub fn poll_once(bundle: &Bundle, store: &Store) -> Result<(PollStats, Vec<PollD
         c.query_row("SELECT MAX(firstSeenAt) FROM emails WHERE platform='imessage'", [], |r| r.get(0))
     })?;
     let conversations = bundle.conversations()?;
+    let group_threads: Vec<_> = conversations
+        .iter()
+        .filter(|conv| conv.is_group())
+        .map(|conv| format!("imessage:{}", conv.identifier))
+        .collect();
+    if !group_threads.is_empty() {
+        // The old writer marked every iMessage as a DM. Update the source
+        // rows even if the cursor is current. The kind update queues reindexing.
+        let threads = serde_json::to_string(&group_threads)?;
+        stats.messages_reclassified = store.with_conn(|c| {
+            c.execute(
+                "UPDATE emails SET kind = 'group' WHERE platform = 'imessage' AND kind = 'dm'
+                 AND threadId IN (SELECT value FROM json_each(?1))",
+                [&threads],
+            )
+        })?;
+    }
     store.set_archive_newest_entry(
         "imessage",
         crate::bundle::newest_entry_of(
@@ -494,7 +516,7 @@ pub fn batched_delta_email(delta: &PollDelta) -> augmentagent_store::Email {
             .unwrap_or_default(),
         account_entity_id: Some("imessage".into()),
         platform: "imessage".into(),
-        kind: "dm".into(),
+        kind: if conv.is_group() { "group" } else { "dm" }.into(),
     }
 }
 
@@ -674,6 +696,27 @@ mod tests {
                 .person_slug,
             "derek-meegan"
         );
+    }
+
+    /// #3183: the page holds the number in another format (as LLM ingest
+    /// wrote it); the iMessage handle must land there, not on a stub.
+    #[test]
+    fn backfill_resolves_a_differently_formatted_phone_instead_of_stubbing() {
+        let (dir, layout, store) = fresh_env();
+        std::fs::write(
+            layout.people_dir().join("14155550123.md"),
+            "---\nkind: person\nidentities:\n  phone: ['4155550123']\n---\n\n# 14155550123\n",
+        )
+        .unwrap();
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[("+14155550123", "John_Smith", "John Smith", DM_MD)],
+        );
+        let syncer = ImessageSyncer { bundle: &bundle, layout: &layout, store: &store, apply: true };
+        let report = syncer.run().unwrap();
+        assert_eq!(report.pages_created, 0, "{:?}", report.diffs);
+        assert_eq!(report.diffs[0].slug.as_deref(), Some("14155550123"));
+        assert_eq!(std::fs::read_dir(layout.people_dir()).unwrap().count(), 1);
     }
 
     #[test]
@@ -938,6 +981,52 @@ mod tests {
         let (stats2, deltas2) = poll_once(&bundle, &store).unwrap();
         assert_eq!(stats2.emails_inserted, 0);
         assert!(deltas2.is_empty());
+    }
+
+    #[test]
+    fn poll_reclassifies_old_uuid_group_rows_without_new_messages() {
+        let (dir, _layout, store) = fresh_env();
+        let group_id = "00000000-0000-4000-8000-000000000001";
+        let bundle = fixture_bundle(
+            dir.path(),
+            &[
+                (group_id, "group", "Synthetic group", DM_MD),
+                ("+14155550123", "direct", "Synthetic DM", DM_MD),
+            ],
+        );
+        let index_path = dir.path().join("conversations/index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        index[group_id]["chat_guid"] = serde_json::json!(format!("iMessage;+;{group_id}"));
+        std::fs::write(&index_path, index.to_string()).unwrap();
+
+        let (stats, _) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.emails_inserted, 4);
+        let thread = format!("imessage:{group_id}");
+        let kind_count = |kind| {
+            store.with_conn(|c| c.query_row(
+                "SELECT COUNT(*) FROM emails WHERE platform = 'imessage' AND kind = ?1",
+                [kind],
+                |r| r.get::<_, usize>(0),
+            )).unwrap()
+        };
+        assert_eq!(kind_count("group"), 2, "new UUID-group rows use the source kind");
+        store.with_conn(|c| c.execute(
+            "UPDATE emails SET kind = 'dm' WHERE threadId = ?1", [&thread],
+        )).unwrap();
+        store.with_conn(|c| c.execute("DELETE FROM message_index_queue", [])).unwrap();
+
+        let (stats, deltas) = poll_once(&bundle, &store).unwrap();
+        assert_eq!(stats.messages_reclassified, 2);
+        assert_eq!(stats.emails_inserted, 0);
+        assert!(deltas.is_empty());
+        assert_eq!(kind_count("group"), 2);
+        assert_eq!(kind_count("dm"), 2);
+        let requeued = store.with_conn(|c| c.query_row(
+            "SELECT COUNT(*) FROM message_index_queue", [], |r| r.get::<_, usize>(0),
+        )).unwrap();
+        assert_eq!(requeued, 2);
+        assert_eq!(poll_once(&bundle, &store).unwrap().0.messages_reclassified, 0);
     }
 
     /// #1429 — every bundle reader leaves a freshness cursor behind, `None`

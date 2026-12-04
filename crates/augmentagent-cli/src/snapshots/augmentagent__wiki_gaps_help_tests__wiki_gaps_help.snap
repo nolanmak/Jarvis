@@ -1,0 +1,21 @@
+---
+source: crates/augmentagent-cli/src/main.rs
+expression: help
+---
+Rank knowledge gaps from the wiki graph (#3099).
+
+Ghosts (missing pages, most linked first), orphan pages, people with no org, stale hubs (5+ edges, stale evidence) and small isolated clusters. Page ids and counts only, never page bodies.
+
+Usage: gaps [OPTIONS]
+
+Options:
+      --json
+          Print the report as JSON instead of a summary
+
+      --limit <LIMIT>
+          Entries listed per section in the summary
+          
+          [default: 20]
+
+  -h, --help
+          Print help (see a summary with '-h')

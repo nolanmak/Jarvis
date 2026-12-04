@@ -272,6 +272,7 @@ pub async fn run_readiness(repo:Option<&Path>,json_output:bool) -> i32 {
             println!("{provider}: {}",body["credentials"][provider]["status"].as_str().unwrap_or("unknown"));
         }
         println!("Native guest: {}; build runtime: {}",body["runtime"]["status"],body["runtime"]["build_status"]);
+        if let Some(sandbox)=body["runtime"]["sandbox"].as_str() {println!("Sandbox: sandbox:{sandbox}");}
         for role in ["builder","independent_reviewer","adjudicator"] {
             println!("{role}: {}",body["roles"][role]["status"]);
         }

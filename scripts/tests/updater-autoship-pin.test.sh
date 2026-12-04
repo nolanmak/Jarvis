@@ -39,6 +39,27 @@ check "no pin, nothing to bootstrap from: nothing"           "$(autoship_pin_dec
 check "unpinned while a pinned build is installed: unpin"    "$(autoship_pin_decision main "$A" 1 "$B")" unpin
 check "unpinned and already following main: nothing"         "$(autoship_pin_decision main main 1 "$B")" none
 
+# #3037 — a daemon-only host builds no pinned worker; an invalid host role
+# refuses (even over AUGMENTAGENT_AUTOSHIP_PIN=on); absent/combined/worker-only
+# keep today's switch.
+echo "autoship pin host role (#3037):"
+ROLE_HOME=$(mktemp -d)
+pin_enabled() {
+  # $1 role file content ('-' = no file), then extra env for the switch.
+  local content="$1"; shift
+  rm -rf "$ROLE_HOME/augmentagent"
+  if [ "$content" != - ]; then mkdir -p "$ROLE_HOME/augmentagent"; printf '%s' "$content" > "$ROLE_HOME/augmentagent/autopr-host-role"; fi
+  env -u AUGMENTAGENT_AUTOSHIP_PIN XDG_CONFIG_HOME="$ROLE_HOME" "$@" \
+    bash -c '. "$0"; if autoship_pin_enabled; then echo on; else echo off; fi' "$REPO_ROOT/scripts/lib/autoship-pin.sh" 2>&1
+}
+check "absent role: pinning follows the switch"              "$(pin_enabled - AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "combined role: pinning follows the switch"            "$(pin_enabled $'combined\n' AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "worker-only role: pinning follows the switch"         "$(pin_enabled worker-only AUGMENTAGENT_AUTOSHIP_PIN=on)" on
+check "absent role, switch off: off"                         "$(pin_enabled - AUGMENTAGENT_AUTOSHIP_PIN=off)" off
+check "daemon-only role: no pinned build, even when on"      "$(pin_enabled $'daemon-only\n' AUGMENTAGENT_AUTOSHIP_PIN=on)" off
+check "invalid role: refused"                                "$(pin_enabled bogus AUGMENTAGENT_AUTOSHIP_PIN=on | cut -d: -f1 | tr '\n' ' ')" 'autopr-host-role-invalid off '
+rm -rf "$ROLE_HOME"
+
 # --- the GitHub lookup's curl fallback (#2580) ------------------------------
 # gh is preferred, so a stub that fails sends every case down the fallback,
 # where the credential is handed to curl on stdin: the curl stub prints the
@@ -70,7 +91,7 @@ make_case() {
   cp "$REPO_ROOT/scripts/check-for-updates.sh" "$REPO_ROOT/scripts/autoship-pin.sh" \
      "$REPO_ROOT/scripts/recover-autopr-worker.py" "$REPO_ROOT/scripts/secure-release-executables.py" "$TMP/work/scripts/"
   cp "$REPO_ROOT/scripts/lib/service-restart.sh" "$REPO_ROOT/scripts/lib/update-build.sh" \
-     "$REPO_ROOT/scripts/lib/autoship-pin.sh" "$TMP/work/scripts/lib/"
+     "$REPO_ROOT/scripts/lib/autoship-pin.sh" "$REPO_ROOT/scripts/lib/autopr-host-role.sh" "$TMP/work/scripts/lib/"
   printf 'import sys; sys.exit(0)\n' > "$TMP/work/scripts/pdf-runtime.py"
   printf '#!/bin/sh\nexec ./target/release/augmentagent "$@"\n' > "$TMP/work/scripts/run-rs.sh"
   # Provisioning is tested on its own (autopr_worker_install_test.py); here
@@ -435,6 +456,50 @@ pin_cli "$FIRST" --no-apply
 check "pin CLI backwards: auto-advance turned off"         "$(tr -d '[:space:]' < "$TMP/config/augmentagent/autoship-pin-auto")" off
 run_updater
 check "pin CLI backwards: the next tick keeps the rollback" "$(pin_now)" "$FIRST"
+rm -rf "$TMP"
+
+# --- #3260: auto-advance on a worker-only host ------------------------------
+# The worker-only updater (update-autoship-worker.sh) reconciles the pin the
+# same way. That host has no personal gh login: the updater's GitHub
+# identity is the App wrapper the worker env names in GH_BIN (#3036). A bare
+# `gh` there fails as an unauthenticated one does.
+echo "auto-advance on a worker-only host (#3260):"
+worker_case() {
+  make_case
+  cp "$REPO_ROOT/scripts/update-autoship-worker.sh" "$TMP/work/scripts/"
+  printf 'print("{}")\n' > "$TMP/work/scripts/recover-autopr-worker.py"
+  git -C "$TMP/work" add -A
+  git -C "$TMP/work" -c user.email=t@e -c user.name=t commit -qm "worker host"
+  git -C "$TMP/work" push -q origin HEAD:main
+  mkdir -p "$TMP/config/augmentagent" "$TMP/app"
+  printf 'worker-only\n' > "$TMP/config/augmentagent/autopr-host-role"
+  mv "$TMP/bin/gh" "$TMP/app/gh"
+  printf '#!/bin/sh\necho "gh: not logged in" >&2\nexit 4\n' > "$TMP/bin/gh"; chmod +x "$TMP/bin/gh"
+  WORKER_LOG="$TMP/state/augmentagent/autoship-worker-update.log"
+  FIRST=$(git -C "$TMP/work" rev-parse HEAD)
+  run_worker_updater
+  : > "$TMP/gh.calls"
+}
+run_worker_updater() {
+  ( cd "$TMP/work" && run_env GH_BIN="$TMP/app/gh" "$@" ./scripts/update-autoship-worker.sh >/dev/null 2>&1 )
+}
+
+worker_case
+check "worker-only: bootstrap pins the checkout"           "$(pin_now)" "$FIRST"
+SECOND=$(merge_to_main second); green "$SECOND"
+run_worker_updater
+check "worker-only, green main: pin advances"              "$(pin_now)" "$SECOND"
+check "worker-only, green main: logged"                    "$(count "AUTOSHIP PIN AUTO-ADVANCED: $FIRST -> $SECOND" "$WORKER_LOG")" 1
+check "worker-only, green main: the new pin is installed"  "$(tr -d '[:space:]' < "$PIN_STAMP" 2>/dev/null)" "$SECOND"
+check "worker-only: asks GitHub through GH_BIN"            "$(count "check-runs" "$TMP/gh.calls")" 1
+rm -rf "$TMP"
+
+# GH_BIN unset (the combined host): bare gh is still the first choice.
+worker_case
+SECOND=$(merge_to_main second); green "$SECOND"
+mv "$TMP/app/gh" "$TMP/bin/gh"
+( cd "$TMP/work" && run_env ./scripts/update-autoship-worker.sh >/dev/null 2>&1 )
+check "no GH_BIN: bare gh answers; pin advances"           "$(pin_now)" "$SECOND"
 rm -rf "$TMP"
 
 echo

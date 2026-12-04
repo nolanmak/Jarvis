@@ -2584,6 +2584,66 @@ fn event(
 mod tests {
     use super::*;
 
+    // Fixtures that reach a store must build their roots with
+    // `augmentagent_test_support::canonical_tempdir`: macOS resolves /tmp to
+    // /private/tmp, and the NOFOLLOW opens above then refuse the database.
+    // Isolation checks on such a root compare against the canonical /tmp for
+    // the same reason. The sources below still await conversion; the list only
+    // shrinks.
+    const UNCONVERTED_FIXTURE_SOURCES: &[&str] = &[
+        "self_improve_amendment.rs",
+        "self_improve_amendment_source.rs",
+        "self_improve_baseline_witness.rs",
+        "self_improve_ci_fixture.rs",
+        "self_improve_contract.rs",
+        "self_improve_hosted_ci.rs",
+        "self_improve_readiness.rs",
+        "self_improve_review.rs",
+        "self_improve_scope.rs",
+        "self_improve_workflow.rs",
+    ];
+
+    fn converted_fixture_sources() -> Vec<(String, String)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if UNCONVERTED_FIXTURE_SOURCES.contains(&name.as_str()) {
+                continue;
+            }
+            sources.push((name, std::fs::read_to_string(&path).unwrap()));
+        }
+        sources
+    }
+
+    #[test]
+    fn fixture_sources_build_temporary_roots_through_the_canonical_helper() {
+        // Composed so this guard is not itself a match.
+        let symlinked = format!("tempdir_in({:?})", "/tmp");
+        for (name, source) in converted_fixture_sources() {
+            assert!(
+                !source.contains(&symlinked),
+                "{name} builds a fixture under the /tmp symlink; use augmentagent_test_support::canonical_tempdir"
+            );
+        }
+    }
+
+    #[test]
+    fn fixture_sources_compare_isolated_roots_against_the_canonical_tmp() {
+        // Composed so this guard is not itself a match.
+        let uncanonical = format!("starts_with({:?})", "/tmp");
+        for (name, source) in converted_fixture_sources() {
+            assert!(
+                !source.contains(&uncanonical),
+                "{name} compares a canonical root against the /tmp symlink; compare against Path::new(\"/tmp\").canonicalize()"
+            );
+        }
+    }
+
     #[test]
     fn in_flight_work_is_distinguished_from_a_fresh_start() {
         let snapshot=|stage:Stage,pr:Option<u64>,reason:&str,action:&str|Snapshot {workflow:"owner/repo#7".into(),branch:"agent-fix/issue-7".into(),pr,
@@ -3550,7 +3610,7 @@ mod tests {
     #[test]
     fn qualification_evidence_derivation_preserves_dispatch_and_publication_fences() {
         for fault in ["none","paused","pending-publication","terminal","held","expired","wrong-binding"] {
-            let dir=tempfile::tempdir_in("/tmp").unwrap();let path=dir.path().join("state.db");
+            let dir=augmentagent_test_support::canonical_tempdir("autoship-qualification-evidence-").unwrap();let path=dir.path().join("state.db");
             let (mut store,lease)=setup(&path);let mut expected=binding();let mut now=40;
             match fault {
                 "paused"=>{store.set_owner_pause(&lease.workflow,"owner",0,true,30).unwrap();},

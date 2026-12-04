@@ -21,11 +21,25 @@ class ContractTests(unittest.TestCase):
                     {'autoship_commands_cli','autoship_resolution_cli','autoship_submit_cli','env_key_snapshot_cli'})
  def fixture(self,root,body='printf ok',matrix=None):
   workflows=root/'.github/workflows';workflows.mkdir(parents=True);source=workflows/'test.yml';source.write_text('fixture')
-  job={'runs-on':'${{ matrix.os }}' if matrix else 'ubuntu-latest','steps':[{'command_id':'test/check/0'}]}
+  job={'runs-on':'${{ matrix.os }}' if matrix else 'macos-latest' if sys.platform=='darwin' else 'ubuntu-latest','steps':[{'command_id':'test/check/0'}]}
   if matrix:job['strategy']={'matrix':{'os':matrix}}
   return {'version':1,'commands':{'test/check/0':{'body':body,'shell':'bash'}},'workflows':{'.github/workflows/test.yml':{'role':'validation','sha256':hashlib.sha256(b'fixture').hexdigest(),'events':{'pull_request':{'paths':['src/**']}},'env':{},'jobs':{'check':job}}}}
  def args(self,root,**changes):
   return argparse.Namespace(**dict({'root':str(root),'head':'head','base':'base','platform':'linux','changed_file':['src/a.rs'],'probe_prerequisites':False},**changes))
+ def test_fixture_default_runner_matches_host(self):
+  # `step` refuses a job whose runner is another system, so a fixture that
+  # executes locally has to name the runner of the host running the test.
+  def job(contract):return contract['workflows']['.github/workflows/test.yml']['jobs']['check']
+  def host(job):
+   runner=ci.resolve(job['runs-on'],{})
+   return 'darwin' if runner.startswith('macos-') else 'linux' if runner.startswith('ubuntu-') else 'unsupported'
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);self.assertEqual(host(job(self.fixture(root))),sys.platform)
+   for platform in ['darwin','linux']:
+    with patch.object(sys,'platform',platform):
+     self.assertEqual(host(job(self.fixture(root/platform))),platform)
+   explicit=job(self.fixture(root/'matrix',matrix=['ubuntu-latest','macos-latest']))
+   self.assertEqual(explicit['runs-on'],'${{ matrix.os }}');self.assertEqual(explicit['strategy']['matrix']['os'],['ubuntu-latest','macos-latest'])
  def test_vm_provisioning_is_exact_and_does_not_skip_unrelated_tests(self):
   c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
   with patch.object(ci,'prerequisite_check',return_value=[]):
@@ -192,6 +206,11 @@ class ContractTests(unittest.TestCase):
   d=copy.deepcopy(c);mac(d)['name']='channels (macos-14)';cases.append(('name not derived from runner',d))
   d=copy.deepcopy(c);[x for x in linux(d)['steps'] if x.get('uses','').startswith('actions/setup-python@')][0]['with']['python-version']='3.13';cases.append(('changed setup input',d))
   d=copy.deepcopy(c);linux(d)['timeout-minutes']=10;cases.append(('changed timeout',d))
+  router=lambda d:d['workflows']['.github/workflows/model-router.yml']['jobs']
+  d=copy.deepcopy(c);mac(d)['if']="needs.mac-paths.outputs.macos == 'true'";cases.append(('ungranted macOS job condition',d))
+  d=copy.deepcopy(c);router(d)['installer-macos']['if']='always()';cases.append(('changed path gate',d))
+  d=copy.deepcopy(c);router(d)['installer-macos']['needs']=['installer'];cases.append(('path gate not needed',d))
+  d=copy.deepcopy(c);router(d)['installer']['if']="needs.mac-paths.outputs.macos == 'true'";cases.append(('gated Linux twin',d))
   for label,case in cases:self.assertNotEqual(mirror_drift(case),[],label)
   # A Linux-only step needs no macOS twin.
   d=copy.deepcopy(c);row=dict(command_steps(linux(d))[0]);row['if']="runner.os == 'Linux'";linux(d)['steps'].insert(3,row)
@@ -199,6 +218,29 @@ class ContractTests(unittest.TestCase):
   # So does a macOS-only step.
   d=copy.deepcopy(c);row=dict(command_steps(mac(d))[0]);row['if']="runner.os == 'macOS'";mac(d)['steps'].insert(3,row)
   self.assertEqual(mirror_drift(d),[])
+ def test_model_router_macos_leg_runs_on_prs_only_for_macos_paths(self):
+  c=json.loads((ROOT/'scripts/ci-contract.json').read_text())
+  job=c['workflows']['.github/workflows/model-router.yml']['jobs']['mac-paths']
+  self.assertEqual(job['steps'][0]['with']['fetch-depth'],0)
+  step=job['steps'][1];body=c['commands'][step['command_id']]['body']
+  self.assertEqual(job['outputs']['macos'],'${{ steps.'+step['id']+'.outputs.macos }}')
+  with tempfile.TemporaryDirectory() as d:
+   repo=Path(d)/'repo';repo.mkdir();out=Path(d)/'out'
+   git=lambda *a:subprocess.run(['git','-c','user.name=t','-c','user.email=t@example.invalid','-c','commit.gpgsign=false',*a],cwd=repo,check=True,capture_output=True,text=True).stdout.strip()
+   git('init','-q');(repo/'README.md').write_text('x\n');git('add','.');git('commit','-qm','base');base=git('rev-parse','HEAD')
+   def decide(path,event_base):
+    git('checkout','-q','--detach',base);target=repo/path;target.parent.mkdir(parents=True,exist_ok=True);target.write_text(path+'\n')
+    git('add','.');git('commit','-qm',path);head=git('rev-parse','HEAD');out.write_text('')
+    env={'PATH':os.environ['PATH'],'GITHUB_OUTPUT':str(out),'MACOS_PATHS_BASE':base if event_base else '','MACOS_PATHS_HEAD':head if event_base else ''}
+    done=subprocess.run(['bash','--noprofile','--norc','-e','-o','pipefail','-c',body],cwd=repo,env=env,capture_output=True,text=True)
+    self.assertEqual(done.returncode,0,done.stderr);return out.read_text()
+   for path in ['docs/ci/macos-batching.md','README.md','scripts/ci-targeted.py','crates/augmentagent-cli/src/main.rs','scripts/tests/autoship_hosted_ci_test.py']:
+    self.assertEqual(decide(path,True),'macos=false\n',path)
+    self.assertEqual(decide(path,False),'macos=true\n','push/nightly: '+path)
+   for path in ['scripts/install-omniroute.sh','scripts/lib/omniroute_install.py','scripts/runpod-adapter/server.py','scripts/install-runpod-adapter.py',
+                'scripts/tests/runpod-adapter-uninstall.test.sh','scripts/lib/install-launchd-plist.sh','docs/macos-parity-inventory.json',
+                'scripts/tests/model_router_retirement_test.py','.github/workflows/model-router.yml','scripts/ci-contract.json']:
+    self.assertEqual(decide(path,True),'macos=true\n',path)
  def test_validation_rust_jobs_restore_the_warm_cache_without_writing(self):
   # rust-cache.yml is the only writer; a job only hits its cache when the key
   # inputs (runner label, toolchain, CARGO* env) match the warm job's.
@@ -219,12 +261,98 @@ class ContractTests(unittest.TestCase):
     for s in job['steps']:
      if s.get('uses','').startswith('dtolnay/rust-toolchain@'):self.assertEqual(s['with']['toolchain'],toolchain,where)
   self.assertGreaterEqual(checked,9)
- def test_platform_no_longer_cancels_main_runs(self):
-  syncspec=importlib.util.spec_from_file_location('sync_platform',ROOT/'scripts/ci-contract-sync.py');sync=importlib.util.module_from_spec(syncspec);syncspec.loader.exec_module(sync)
+ def test_linux_keeps_a_run_per_main_commit_and_macos_batches(self):
+  # Policy: docs/ci/macos-batching.md. Linux work is not batched: its group
+  # carries the run id outside pull requests, so main runs neither cancel nor
+  # wait for each other. A macOS-only workflow shares one group per ref, which
+  # keeps one run in progress and one waiting; only pull requests cancel.
+  sync=load_sync('sync_platform')
   with self.assertRaisesRegex(ValueError,'PR concurrency policy'):
    sync.validate_concurrency('platform.yml',{'concurrency':{'group':'platform-${{ github.ref }}','cancel-in-progress':True}})
-  sync.validate_concurrency('macos.yml',{'concurrency':sync.PR_CONCURRENCY})
+  linux={'jobs':{'platform':{'runs-on':'ubuntu-latest'}}}
+  sync.validate_concurrency('platform.yml',{**linux,'concurrency':sync.PR_CONCURRENCY})
+  with self.assertRaisesRegex(ValueError,'PR concurrency policy'):sync.validate_concurrency('platform.yml',{**linux,'concurrency':sync.MACOS_CONCURRENCY})
+  self.assertIn('github.run_id',sync.PR_CONCURRENCY['group'])
+  mac={'jobs':{'suite':{'runs-on':'macos-latest'}}}
+  sync.validate_concurrency('macos.yml',{**mac,'concurrency':sync.MACOS_CONCURRENCY})
+  for policy in [None,sync.PR_CONCURRENCY,{**sync.MACOS_CONCURRENCY,'cancel-in-progress':True},{**sync.MACOS_CONCURRENCY,'cancel-in-progress':False},
+                 {**sync.MACOS_CONCURRENCY,'group':sync.MACOS_CONCURRENCY['group']+'-${{ github.sha }}'},{**sync.MACOS_CONCURRENCY,'queue':'max'}]:
+   with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.validate_concurrency('macos.yml',{**mac,'concurrency':policy})
+  with self.assertRaisesRegex(ValueError,'macOS batching policy'):
+   sync.validate_concurrency('macos.yml',{'jobs':{'suite':{'runs-on':'macos-latest','concurrency':sync.macos_job_concurrency('suite')}},'concurrency':sync.MACOS_CONCURRENCY})
+  group=sync.MACOS_CONCURRENCY['group']
+  self.assertNotIn('run_id',group);self.assertNotIn('sha',group);self.assertIn('github.event.pull_request.number || github.ref',group)
+  self.assertEqual(sync.MACOS_CONCURRENCY['cancel-in-progress'],"${{ github.event_name == 'pull_request' }}")
+  live=yaml_load(ROOT/'.github/workflows/macos.yml')
+  self.assertEqual(live['concurrency'],sync.MACOS_CONCURRENCY);self.assertEqual(sync.macos_jobs(live),set(live['jobs']))
+  # Main, the nightly run and dispatches stay; pull requests stay path-filtered.
+  events=live.get('on',live.get(True));self.assertEqual(events['push'],{'branches':['main']})
+  self.assertTrue(events['schedule']);self.assertIn('workflow_dispatch',events);self.assertTrue(events['pull_request']['paths'])
+ def test_macos_legs_of_mixed_workflows_batch_and_wait_for_linux(self):
+  sync=load_sync('sync_mixed')
+  def workflow(mac,**linux):return {'concurrency':sync.PR_CONCURRENCY,'jobs':{'unit':{'runs-on':'ubuntu-latest',**linux},'unit-macos':mac}}
+  good={'name':'unit (macos-latest)','runs-on':'macos-latest','needs':['unit'],'concurrency':sync.macos_job_concurrency('unit-macos')}
+  sync.validate_concurrency('mixed.yml',workflow(good));sync.validate_concurrency('mixed.yml',workflow({**good,'needs':'unit'}))
+  self.assertEqual(good['concurrency']['cancel-in-progress'],False)
+  self.assertNotIn('run_id',good['concurrency']['group']);self.assertIn('-unit-macos-',good['concurrency']['group'])
+  def without(key):return {k:v for k,v in good.items() if k!=key}
+  cases=[('not batched',without('concurrency'),'job batching group'),
+         ('another job\'s group',{**good,'concurrency':sync.macos_job_concurrency('unit')},'job batching group'),
+         ('cancels a running main job',{**good,'concurrency':{**good['concurrency'],'cancel-in-progress':True}},'job batching group'),
+         ('a slot per run',{**good,'concurrency':{**good['concurrency'],'group':good['concurrency']['group']+'-${{ github.run_id }}'}},'job batching group'),
+         ('starts before Linux',without('needs'),'wait for a Linux job'),
+         ('waits for nothing real',{**good,'needs':['missing']},'wait for a Linux job'),
+         ('waits only for macOS',{**good,'needs':['unit-macos']},'wait for a Linux job'),
+         ('matrix leg',{**good,'runs-on':'${{ matrix.os }}','strategy':{'matrix':{'os':['macos-latest']}}},'static macOS job'),
+         ('templated check name',{**good,'name':'unit (${{ github.ref_name }})'},'static macOS job')]
+  for label,job,message in cases:
+   with self.assertRaisesRegex(ValueError,message,msg=label):sync.validate_concurrency('mixed.yml',workflow(job))
+  # A gated leg reaches its group when Linux finishes, so main needs a scheduled backstop.
+  on_main={**workflow(good),'on':{'pull_request':None,'push':{'branches':['main']}}}
+  with self.assertRaisesRegex(ValueError,'scheduled run'):sync.validate_concurrency('mixed.yml',on_main)
+  on_main['on']['schedule']=[{'cron':'1 2 * * *'}];sync.validate_concurrency('mixed.yml',on_main)
+  # The old shape, one matrix over both systems, is refused.
+  with self.assertRaisesRegex(ValueError,'static macOS job'):
+   sync.validate_concurrency('mixed.yml',{'concurrency':sync.PR_CONCURRENCY,'jobs':{'lint':{'runs-on':'ubuntu-latest'},'unit':{'runs-on':'${{ matrix.os }}','strategy':{'matrix':{'os':['ubuntu-latest','macos-latest']}}}}})
+  # An ungated macOS job is a named exception, and the exception cannot go stale.
+  ungated=without('needs');ungated['concurrency']=sync.macos_job_concurrency('macos-check')
+  data={'concurrency':sync.PR_CONCURRENCY,'jobs':{'unit':{'runs-on':'ubuntu-latest'},'macos-check':ungated}}
+  sync.validate_concurrency('rust.yml',data)
+  with self.assertRaisesRegex(ValueError,'wait for a Linux job'):sync.validate_concurrency('other.yml',data)
+  data['jobs']['macos-check']={**ungated,'needs':['unit']}
+  with self.assertRaisesRegex(ValueError,'stale ungated exception'):sync.validate_concurrency('rust.yml',data)
+  self.assertEqual(set(sync.MACOS_UNGATED),{('rust.yml','macos-check')})
+ def test_every_macos_job_in_the_repository_is_batched(self):
+  # Includes workflows outside the contract (the cache warmer): any job that
+  # can take a macOS runner must sit in a group that is not per run and that
+  # never cancels a running main job.
+  sync=load_sync('sync_all');seen={};groups=set()
+  for source in sorted((ROOT/'.github/workflows').glob('*.y*ml')):
+   data=yaml_load(source)
+   if source.name not in sync.EXCLUDED:sync.validate_concurrency(source.name,data)
+   for name in sorted(sync.macos_jobs(data)):
+    job=data['jobs'][name];policy=job.get('concurrency') or data.get('concurrency');where=source.name+':'+name
+    self.assertIsInstance(policy,dict,where);self.assertNotIn('run_id',policy['group'],where);self.assertNotIn('queue',policy,where)
+    self.assertIn(policy.get('cancel-in-progress',False),(False,"${{ github.event_name == 'pull_request' }}"),where)
+    self.assertIn('github.ref',policy['group'],where)
+    groups.add((source.name if 'github.workflow' in policy['group'] else '')+policy['group']);seen[where]=job.get('needs')
+  self.assertEqual(set(seen),{'macos.yml:channels-macos','macos.yml:platform-macos','rust.yml:macos-check','rust-cache.yml:warm',
+   'dashboard-sessions.yml:sessions-macos','model-router.yml:installer-macos','browser-sidecar.yml:synthetic-page-macos','computer-use.yml:browser-macos'})
+  # One group per workflow-level policy and one per batched job: no two
+  # different macOS jobs replace each other's waiting run.
+  self.assertEqual(len(groups),7)
+  self.assertEqual({k:v for k,v in seen.items() if v},{'dashboard-sessions.yml:sessions-macos':['sessions'],'model-router.yml:installer-macos':['installer','mac-paths'],
+   'browser-sidecar.yml:synthetic-page-macos':['synthetic-page'],'computer-use.yml:browser-macos':['browser']})
+  # A new macOS job cannot enter a contract workflow unbatched.
+  with tempfile.TemporaryDirectory() as d:
+   root=Path(d);shutil.copytree(ROOT/'.github/workflows',root/'.github/workflows');(root/'scripts').mkdir()
+   shutil.copyfile(ROOT/'scripts/ci-contract.json',root/'scripts/ci-contract.json')
+   target=root/'.github/workflows/privacy.yml';target.write_text(target.read_text().rstrip()+'\n  extra-macos:\n    runs-on: macos-latest\n    steps:\n      - run: "true"\n')
+   with self.assertRaisesRegex(ValueError,'macOS batching policy'):sync.generate(root)
 
+def load_sync(name):
+ syncspec=importlib.util.spec_from_file_location(name,ROOT/'scripts/ci-contract-sync.py');sync=importlib.util.module_from_spec(syncspec);syncspec.loader.exec_module(sync)
+ return sync
 def yaml_load(path):
  import yaml
  return yaml.safe_load(path.read_text())
@@ -233,7 +361,15 @@ def yaml_load(path):
 # checkout/toolchain/cache setup appears once. It may add `runner.os ==
 # 'macOS'` steps of its own.
 MIRRORS={('.github/workflows/macos.yml','channels-macos'):[('.github/workflows/rust.yml','channels'),('.github/workflows/rust.yml','phone')],
-         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform')]}
+         ('.github/workflows/macos.yml','platform-macos'):[('.github/workflows/platform.yml','platform')],
+         ('.github/workflows/dashboard-sessions.yml','sessions-macos'):[('.github/workflows/dashboard-sessions.yml','sessions')],
+         ('.github/workflows/model-router.yml','installer-macos'):[('.github/workflows/model-router.yml','installer')],
+         ('.github/workflows/browser-sidecar.yml','synthetic-page-macos'):[('.github/workflows/browser-sidecar.yml','synthetic-page')],
+         ('.github/workflows/computer-use.yml','browser-macos'):[('.github/workflows/computer-use.yml','browser')]}
+# macOS job -> the job-level condition it may carry: a Linux job of its own
+# workflow that decides from the pull request's diff whether the macOS leg
+# is needed (docs/ci/macos-batching.md, "Path filters").
+MACOS_GATES={('.github/workflows/model-router.yml','installer-macos'):('mac-paths',"needs.mac-paths.outputs.macos == 'true'")}
 LINUX_ONLY="runner.os == 'Linux'";MACOS_ONLY="runner.os == 'macOS'"
 ALLOWED_STEP_IF={None,'always()','success()',LINUX_ONLY,MACOS_ONLY}
 def mirror_drift(contract):
@@ -251,9 +387,15 @@ def mirror_drift(contract):
    # A Linux twin may keep a one-entry matrix so its check ids keep their suffix.
    rows=ci.matrices(job)
    return ci.resolve(job['runs-on'],{'matrix.'+k:v for k,v in rows[0].items()}) if len(rows)==1 else None
-  def display(job):return ci.resolve(job.get('name',''),{'matrix.'+k:v for k,v in ci.matrices(job)[0].items()})
-  for job,os_name in [(mac,'macos-latest')]+[(j,'ubuntu-latest') for j in linux]:
-   if job.get('if') or runner(job)!=os_name:drift.append('job must run only on '+os_name+': '+str(job.get('name')))
+  def display(job,key):
+   # GitHub's default for an unnamed matrix job: `<job id> (<values>)`.
+   values=ci.matrices(job)[0]
+   return ci.resolve(job['name'],{'matrix.'+k:v for k,v in values.items()}) if 'name' in job else key+(' ('+', '.join(str(v) for v in values.values())+')' if values else '')
+  gate=MACOS_GATES.get((mac_path,mac_name))
+  if gate and (gate[0] not in mac.get('needs',[]) or runner(workflows[mac_path]['jobs'].get(gate[0],{'runs-on':''}))!='ubuntu-latest'):
+   drift.append(mac_name+': path gate must be a Linux job it needs: '+gate[0])
+  for job,os_name,allowed in [(mac,'macos-latest',gate[1] if gate else None)]+[(j,'ubuntu-latest',None) for j in linux]:
+   if job.get('if')!=allowed or runner(job)!=os_name:drift.append('job must run only on '+os_name+': '+str(job.get('name')))
   expected=[]
   for j in linux:
    for s in j['steps']:
@@ -261,7 +403,9 @@ def mirror_drift(contract):
     r=row(s)
     if r[0]=='uses' and r[1].split('@')[0] in ('actions/checkout','dtolnay/rust-toolchain','Swatinem/rust-cache') and r in expected:continue
     expected.append(r)
-  actual=[row(s) for s in mac['steps'] if s.get('if')!=MACOS_ONLY]
+  # A macOS-only step the Linux twin also declares (it never runs there) is
+  # mirrored like any other; one only the macOS job has is its own.
+  actual=[r for r in (row(s) for s in mac['steps']) if r[-1]!=MACOS_ONLY or r in expected]
   if actual!=expected:
    first=next((i for i,(a,b) in enumerate(zip(actual,expected)) if a!=b),min(len(actual),len(expected)))
    drift.append(mac_name+': steps differ from '+', '.join(n for _,n in twins)+' at step '+str(first))
@@ -269,6 +413,6 @@ def mirror_drift(contract):
    for key in ('env','timeout-minutes'):
     if j.get(key)!=mac.get(key):drift.append(mac_name+': job '+key+' differs')
   prefix=mac['name'].split(' (')[0]
-  if display(mac)!=prefix+' (macos-latest)' or display(linux[0])!=prefix+' (ubuntu-latest)':drift.append(mac_name+': check names must be <job> (<runner>)')
+  if display(mac,mac_name)!=prefix+' (macos-latest)' or display(linux[0],twins[0][1])!=prefix+' (ubuntu-latest)':drift.append(mac_name+': check names must be <job> (<runner>)')
  return drift
 if __name__=='__main__':unittest.main()

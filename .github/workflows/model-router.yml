@@ -67,6 +67,11 @@ on:
       - "scripts/tests/ci_contract_test.py"
       - "scripts/ci-pinned-tools.py"
       - "scripts/tests/ci_pinned_tools_test.py"
+  schedule:
+    # Nightly backstop for macOS batching (docs/ci/macos-batching.md): the
+    # macOS leg waits for its Linux leg, so two close pushes can reach the
+    # batching group out of order and leave the newer commit without a run.
+    - cron: '23 9 * * *'
 permissions:
   contents: read
 # Superseded PR heads cancel; non-PR runs retain distinct queue slots.
@@ -79,7 +84,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # A single entry on purpose: the check name keeps its
+        # `(ubuntu-latest)` suffix. The macOS leg is the `installer-macos` job.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -109,6 +116,60 @@ jobs:
 
       - name: Optional OmniRoute installer contracts
         run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer/11"
+
+  # The trigger paths cover all of docs/, scripts/ and crates/ for the Linux
+  # checks. On a pull request the macOS leg runs only when a file its steps
+  # exercise on macOS changed (docs/ci/macos-batching.md, "Path filters").
+  # Pushes and the nightly run have no base and always run it.
+  mac-paths:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          # Diff against the merge base, as GitHub path filters do.
+          fetch-depth: 0
+      - id: paths
+        env:
+          MACOS_PATHS_BASE: ${{ github.event.pull_request.base.sha }}
+          MACOS_PATHS_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/mac-paths/1"
+
+  installer-macos:
+    # Mirrors `installer`; scripts/tests/ci_contract_test.py fails if they
+    # drift. Starts only after the Linux leg passes for the same commit, and
+    # on a pull request only when `mac-paths` found a macOS-relevant change.
+    name: installer (macos-latest)
+    needs: [installer, mac-paths]
+    if: needs.mac-paths.outputs.macos == 'true'
+    runs-on: macos-latest
+    # macOS batching (docs/ci/macos-batching.md): on main one run of this job
+    # is in progress and at most one waits; a newer push replaces the waiting
+    # one. The workflow-level policy cancels a pull request's superseded runs.
+    concurrency:
+      group: "${{ github.workflow }}-installer-macos-${{ github.event.pull_request.number || github.ref }}"
+      cancel-in-progress: false
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/1"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/2"
+        if: runner.os == 'macOS'
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/3"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/4"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/5"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/6"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/7"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/8"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/9"
+      - run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/10"
+      - name: Optional OmniRoute installer contracts
+        run: "python3 \"${{ github.workspace }}/scripts/ci-contract.py\" step --hosted --id model-router/installer-macos/11"
 
   dashboard:
     runs-on: ubuntu-latest

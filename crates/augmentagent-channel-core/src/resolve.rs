@@ -168,7 +168,7 @@ impl AskResolveMode {
 fn extract_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: ASK_EXTRACT_PROMPT.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some("haiku".into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -535,6 +535,12 @@ impl CalendlyResolver {
     }
 }
 
+fn indexed_wiki_bodies(root: &std::path::Path) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(root.join("index.md"))
+        .chain(augmentagent_wiki::index::SECTIONS.iter().map(|(_, dir)| root.join(dir).join("index.md")))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+}
+
 fn find_booking_url(haystack: &str) -> Option<String> {
     for token in haystack.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '<' || c == '>' || c == '"') {
         let t = token.trim_end_matches(['.', ',', ';', ']', ')']);
@@ -571,16 +577,13 @@ impl AskResolver for CalendlyResolver {
                 }));
             }
         }
-        if let Some(root) = &self.ctx.wiki_root {
-            let index = root.join("index.md");
-            if let Ok(body) = std::fs::read_to_string(&index) {
-                if let Some(url) = find_booking_url(&body) {
-                    return Ok(Some(ResolvedFill {
-                        kind: ResolverKind::Calendly,
-                        fill: format!("The user's booking link is: {url}"),
-                    }));
-                }
-            }
+        if let Some(url) = self.ctx.wiki_root.as_deref()
+            .and_then(|root| indexed_wiki_bodies(root).find_map(|body| find_booking_url(&body)))
+        {
+            return Ok(Some(ResolvedFill {
+                kind: ResolverKind::Calendly,
+                fill: format!("The user's booking link is: {url}"),
+            }));
         }
         Ok(None)
     }
@@ -650,16 +653,13 @@ impl AskResolver for MeetingLinkResolver {
                 }));
             }
         }
-        if let Some(root) = &self.ctx.wiki_root {
-            let index = root.join("index.md");
-            if let Ok(body) = std::fs::read_to_string(&index) {
-                if let Some(url) = find_meeting_url(&body) {
-                    return Ok(Some(ResolvedFill {
-                        kind: ResolverKind::MeetingLink,
-                        fill: format!("The user's video-call link is: {url}"),
-                    }));
-                }
-            }
+        if let Some(url) = self.ctx.wiki_root.as_deref()
+            .and_then(|root| indexed_wiki_bodies(root).find_map(|body| find_meeting_url(&body)))
+        {
+            return Ok(Some(ResolvedFill {
+                kind: ResolverKind::MeetingLink,
+                fill: format!("The user's video-call link is: {url}"),
+            }));
         }
         Ok(None)
     }

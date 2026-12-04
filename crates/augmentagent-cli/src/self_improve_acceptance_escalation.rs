@@ -672,7 +672,7 @@ mod tests {
     impl Fixture {
         async fn new() -> Self {
             let repo = tempfile::tempdir().unwrap();
-            let control = tempfile::tempdir_in("/tmp").unwrap();
+            let control = augmentagent_test_support::canonical_tempdir("escalation-control-").unwrap();
             for args in [
                 vec!["init", "-q", "-b", "candidate"],
                 vec![

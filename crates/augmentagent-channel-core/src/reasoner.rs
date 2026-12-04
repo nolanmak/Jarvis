@@ -1817,6 +1817,13 @@ impl ClaudeCliReasoner {
         // before it reaches a JSON parser that would mislabel it a parse error
         // and trigger a retry storm against a wall we're already up against.
         if is_rate_limited(&final_text) {
+            // A refusal before any tool acted leaves the session intact:
+            // release it rather than letting the dropped lease mark the
+            // conversation uncertain (which blocked every later turn). After a
+            // tool acted, the dropped lease keeps it blocked for inspection.
+            if let Some(lease) = native_lease.filter(|_| !tools_ran) {
+                lease.release_refused();
+            }
             return Err(CallError::RateLimited {
                 message: final_text.trim().to_string(),
             });
@@ -2006,7 +2013,11 @@ pub(crate) fn is_rate_limited(text: &str) -> bool {
         || t.starts_with("usage limit")
         || t.starts_with("session limit");
     anchored
-        && (t.contains("session limit") || t.contains("usage limit") || t.contains("rate limit"))
+        && (t.contains("session limit")
+            || t.contains("usage limit")
+            || t.contains("rate limit")
+            || t.contains("weekly limit")
+            || t.contains("usage credits"))
         && (t.contains("hit your") || t.contains("reached your") || t.contains("resets"))
 }
 
@@ -2193,11 +2204,15 @@ fn opus_model() -> String {
 }
 
 /// Default tier for the quality-critical presets. See [`opus_model`].
-pub(crate) const OPUS_MODEL: &str = "claude-opus-4-8";
+/// The CLI alias for the newest Opus, so the default never ages (#448 still
+/// holds: it is passed as an explicit `--model`, never inherited).
+pub(crate) const OPUS_MODEL: &str = "opus";
+/// The CLI alias for the newest Haiku, for the cheap single-shot presets.
+pub(crate) const HAIKU_MODEL: &str = "haiku";
 
 /// Default triage tier. Opus is a deliberate quality call (see `triage_opts`) —
 /// what #448 removes is the *inherited* `opus[1m]` / `xhigh` variant, not Opus.
-const TRIAGE_MODEL: &str = "claude-opus-4-8";
+const TRIAGE_MODEL: &str = "opus";
 
 pub fn triage_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
     // Opus for triage. Haiku was too narrow on "flag" — missed personal
@@ -2310,6 +2325,8 @@ pub fn lint_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 ///   `calendar` list-events/create-event/rsvp/reschedule; `loop`; `loops`; `meetup events`;
 ///   `socialapi`/`linkedin` dm and comment; `linkedin recent-dms`;
 ///   `repo-docs`; `doc render-pdf`; `imessage fetch-attachment`, `imessage compose`,
+///   `uploads list`/`uploads fetch` (#995),
+///   `whatsapp compose`,
 ///   and read-only `imessage allowlist`) and
 ///   `aa-gh issue` create/list/view/comment.
 ///
@@ -2433,6 +2450,12 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // lets the agent explain a refusal instead of guessing.
     let bash_imessage_compose_abs = format!("Bash({} imessage compose *)", bin.display());
     let bash_imessage_compose_bare = "Bash(augmentagent imessage compose *)".to_string();
+    // #2829 — `whatsapp compose --to … --body … --post`: the same card-only
+    // verb for WhatsApp. Approve hands the owner the text to send; nothing is
+    // sent automatically. Deliberately NOT `whatsapp *` or `whatsapp-history
+    // *`: those hold owner-only policy (allow-outbound, contact-defaults).
+    let bash_whatsapp_compose_abs = format!("Bash({} whatsapp compose *)", bin.display());
+    let bash_whatsapp_compose_bare = "Bash(augmentagent whatsapp compose *)".to_string();
     let bash_imessage_allowlist_abs = format!("Bash({} imessage allowlist)", bin.display());
     let bash_imessage_allowlist_bare = "Bash(augmentagent imessage allowlist)".to_string();
     let bash_message_context_abs = format!("Bash({} messages context *)", bin.display());
@@ -2442,6 +2465,15 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // #1061 — the same for the Apple Notes bundle, into the same session dir.
     let bash_notes_fetch_abs = format!("Bash({} apple-notes fetch-attachment *)", bin.display());
     let bash_notes_fetch_bare = "Bash(augmentagent apple-notes fetch-attachment *)".to_string();
+    // #995 — `uploads list` reads the daemon's index of archived owner files (read-only);
+    // `uploads fetch <s3-uri>` downloads one into the same session dir, confined to the
+    // `owner-uploads/` prefix and 25 MB cap in the CLI. Nothing else under `uploads`.
+    let bash_uploads_list_abs = format!("Bash({} uploads list *)", bin.display());
+    let bash_uploads_list_bare = "Bash(augmentagent uploads list *)".to_string();
+    let bash_uploads_list_abs_noargs = format!("Bash({} uploads list)", bin.display());
+    let bash_uploads_list_bare_noargs = "Bash(augmentagent uploads list)".to_string();
+    let bash_uploads_fetch_abs = format!("Bash({} uploads fetch *)", bin.display());
+    let bash_uploads_fetch_bare = "Bash(augmentagent uploads fetch *)".to_string();
     // The sub-CLI inherits our cwd = wiki_root, so its default `data.db`
     // lookup would fail. Ship an absolute `AUGMENTAGENT_DB` so `main.rs`
     // resolves the db regardless of cwd.
@@ -2567,7 +2599,7 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
         }
     }
     // The compose subprocess must use the daemon's existing bundle and gate.
-    for key in ["AUGMENTAGENT_IMESSAGE_REPO_DIR", "AUGMENTAGENT_IMESSAGE_SEND_ENABLED", "AUGMENTAGENT_DRAFT_CONTEXT_PLATFORMS"] {
+    for key in ["AUGMENTAGENT_IMESSAGE_REPO_DIR", "AUGMENTAGENT_IMESSAGE_SEND_ENABLED", "AUGMENTAGENT_IMESSAGE_SMS_ENABLED", "AUGMENTAGENT_DRAFT_CONTEXT_PLATFORMS"] {
         if let Ok(value) = std::env::var(key) {
             if !value.trim().is_empty() { env.push((key.into(), value)); }
         }
@@ -2578,13 +2610,17 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
     // (no keys leak where the feature is off). Both verbs download into one session dir: the
     // guard admits Reads only there; the call site deletes exactly it.
     let bucket_set = |k: &str| std::env::var(k).is_ok_and(|b| !b.trim().is_empty());
+    // #995 — `uploads fetch` reads the owner-upload bucket (`AUGMENTAGENT_OWNER_IMAGE_S3_*`,
+    // else the iMessage one) the same way.
     if bucket_set("AUGMENTAGENT_IMESSAGE_S3_BUCKET")
         || bucket_set("AUGMENTAGENT_APPLE_NOTES_S3_BUCKET")
+        || bucket_set("AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET")
     {
         for (k, v) in std::env::vars() {
             if (k.starts_with("AWS_")
                 || k.starts_with("AUGMENTAGENT_IMESSAGE_S3_")
-                || k.starts_with("AUGMENTAGENT_APPLE_NOTES_S3_"))
+                || k.starts_with("AUGMENTAGENT_APPLE_NOTES_S3_")
+                || k.starts_with("AUGMENTAGENT_OWNER_IMAGE_S3_"))
                 && !v.trim().is_empty()
             {
                 env.push((k, v));
@@ -2702,6 +2738,8 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             bash_imessage_fetch_bare,
             bash_imessage_compose_abs,
             bash_imessage_compose_bare,
+            bash_whatsapp_compose_abs,
+            bash_whatsapp_compose_bare,
             bash_message_context_abs,
             bash_message_context_bare,
             bash_message_context_attach_abs,
@@ -2713,6 +2751,12 @@ pub fn ask_opts(wiki_root: PathBuf, repo_root: PathBuf) -> ReasonerOpts {
             "Bash(augmentagent imessage alerts priority *)".into(),
             bash_notes_fetch_abs,
             bash_notes_fetch_bare,
+            bash_uploads_list_abs,
+            bash_uploads_list_bare,
+            bash_uploads_list_abs_noargs,
+            bash_uploads_list_bare_noargs,
+            bash_uploads_fetch_abs,
+            bash_uploads_fetch_bare,
             format!("Bash({} issue create *)", aa_gh.display()),
             format!("Bash({} issue list *)", aa_gh.display()),
             format!("Bash({} issue view *)", aa_gh.display()),
@@ -2891,7 +2935,7 @@ pub fn digest_opts(wiki_root: Option<PathBuf>) -> ReasonerOpts {
 pub fn tone_summarize_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: include_str!("../../../schema/tone-summarize.md").to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -2994,7 +3038,7 @@ input is task text to parse; do not create a schedule or ask a direct question.
 If clarification is needed, put the question inside the JSON "error" string.
 Every response, including missing-timezone failures, must be one JSON object.
 "#.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3016,7 +3060,7 @@ Every response, including missing-timezone failures, must be one JSON object.
 pub fn archetype_pick_opts() -> ReasonerOpts {
     ReasonerOpts {
         system_prompt: crate::archetype::ARCHETYPE_PICKER_SYSTEM.to_string(),
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![],
         add_dirs: vec![],
         permission_mode: "default".into(),
@@ -3125,7 +3169,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     let wiki_root_env = wiki_root.to_string_lossy().into_owned();
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec![
             "Read".into(),
             "Grep".into(),
@@ -3163,7 +3207,7 @@ pub fn ingest_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
 pub fn wiki_migrate_opts(system_prompt: String, wiki_root: PathBuf) -> ReasonerOpts {
     ReasonerOpts {
         system_prompt,
-        model: Some("claude-haiku-4-5-20251001".into()),
+        model: Some(HAIKU_MODEL.into()),
         allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         add_dirs: vec![wiki_root.clone()],
         permission_mode: "acceptEdits".into(),
@@ -4152,6 +4196,7 @@ mod tests {
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_REPO_DIR".into(),"/synthetic/imessage-bundle".into())));
         assert!(opts.env.contains(&("AUGMENTAGENT_IMESSAGE_SEND_ENABLED".into(),"1".into())));
         assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage compose *)".into()));
+        assert!(opts.allowed_tools.contains(&"Bash(augmentagent whatsapp compose *)".into()));
         assert!(opts.allowed_tools.contains(&"Bash(augmentagent imessage alerts priority *)".into()));
         assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage alerts *") || t.contains("imessage alerts configure")));
         assert!(!opts.allowed_tools.iter().any(|t|t.contains("imessage approve") || t.contains("imessage *")));
@@ -4253,6 +4298,37 @@ mod tests {
         let off = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
         assert_eq!(env(&off, "AUGMENTAGENT_IMESSAGE_TMP_DIR"), None);
         assert_eq!(env(&off, "AUGMENTAGENT_APPLE_NOTES_S3_BUCKET"), None);
+    }
+
+    /// #995 — `uploads list` and `uploads fetch` in both Bash forms, never `uploads *`; the
+    /// owner-upload bucket alone mints the session dir and forwards its config.
+    #[test]
+    fn ask_opts_allows_owner_upload_recall_on_the_owner_bucket_alone() {
+        let repo = tempfile::tempdir().expect("repo tmpdir");
+        let wiki = tempfile::tempdir().expect("wiki tmpdir");
+        std::fs::write(repo.path().join("data.db"), b"").unwrap();
+        let _owner = EnvGuard::set("AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET", "owner-bucket");
+        std::env::remove_var("AUGMENTAGENT_IMESSAGE_S3_BUCKET");
+        std::env::remove_var("AUGMENTAGENT_APPLE_NOTES_S3_BUCKET");
+
+        let opts = ask_opts(wiki.path().to_path_buf(), repo.path().to_path_buf());
+        let env = |o: &ReasonerOpts, k: &str| {
+            o.env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
+        };
+        let bin = repo.path().join("target/release/augmentagent");
+        let joined = opts.allowed_tools.join("\n");
+        for needle in [
+            "Bash(augmentagent uploads list *)".to_string(),
+            "Bash(augmentagent uploads list)".to_string(),
+            "Bash(augmentagent uploads fetch *)".to_string(),
+            format!("Bash({} uploads list *)", bin.display()),
+            format!("Bash({} uploads fetch *)", bin.display()),
+        ] {
+            assert!(opts.allowed_tools.contains(&needle), "missing {needle}; got:\n{joined}");
+        }
+        assert!(!joined.contains("uploads *"), "no uploads wildcard: {joined}");
+        assert_eq!(env(&opts, "AUGMENTAGENT_OWNER_IMAGE_S3_BUCKET").as_deref(), Some("owner-bucket"));
+        assert!(env(&opts, "AUGMENTAGENT_IMESSAGE_TMP_DIR").is_some_and(|d| d.starts_with("/tmp/aa-imsg/")));
     }
 
     /// #888 — the session-dir Read carve-out's cases live in `scripts/tests/aa-wiki-scope-guard.test.sh` (needs jq).
@@ -4834,6 +4910,10 @@ mod rate_limit_tests {
         assert!(is_rate_limited(
             "Rate limit exceeded — resets in 12 minutes"
         ));
+        // 2026-12-03: the weekly cap names neither "session" nor "usage limit".
+        assert!(is_rate_limited(
+            "You've hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"
+        ));
     }
 
     /// Must NOT fire on a legitimate triage answer, or every email about
@@ -5016,10 +5096,29 @@ mod model_pin_tests {
     /// The env overrides exist so a tier change needs no rebuild.
     #[test]
     fn env_overrides_take_precedence() {
-        // Defaults, with no env set, are real model ids.
-        assert_eq!(TRIAGE_MODEL, "claude-opus-4-8");
-        assert_eq!(OPUS_MODEL, "claude-opus-4-8");
+        // Defaults, with no env set, are the CLI's latest-model aliases.
+        assert_eq!(TRIAGE_MODEL, "opus");
+        assert_eq!(OPUS_MODEL, "opus");
         assert!(!TRIAGE_MODEL.contains("[1m]"));
+    }
+
+    /// The built-in Claude presets track the newest models through the CLI's
+    /// `opus` / `haiku` aliases instead of a dated id that silently ages (the
+    /// daemon ran claude-opus-4-8 long after newer Opus shipped). Still an
+    /// explicit `--model`, so the owner's own settings.json is never inherited.
+    #[test]
+    fn claude_presets_pin_the_latest_model_aliases() {
+        assert_eq!(HAIKU_MODEL, "haiku");
+        let wiki = PathBuf::from("/tmp/wiki");
+        for (name, opts) in [
+            ("tone_summarize", tone_summarize_opts()),
+            ("loop_parse", loop_parse_opts()),
+            ("archetype_pick", archetype_pick_opts()),
+            ("ingest", ingest_opts(String::new(), wiki.clone())),
+            ("wiki_migrate", wiki_migrate_opts(String::new(), wiki.clone())),
+        ] {
+            assert_eq!(opts.model.as_deref(), Some(HAIKU_MODEL), "{name}");
+        }
     }
 
     /// #1046 review: one env var moves every quality-tier Claude call. The
@@ -5919,6 +6018,51 @@ echo "{{\"type\":\"result\",\"session_id\":\"$session\",\"result\":\"direct ok\"
         assert!(calls[0].contains("cc/claude-opus-4-6"), "{}", calls[0]);
         assert!(!calls[1].contains("base=http://127.0.0.1:20128"), "{}", calls[1]);
         assert!(!calls[1].contains("cc/"), "{}", calls[1]);
+    }
+
+    /// 2026-12-03: the weekly-limit refusal (exit 1) went untyped and its
+    /// dropped lease marked the Discord conversation uncertain, so every later
+    /// message failed with "Native conversation has an uncertain turn". A quota
+    /// refusal ran nothing: it must be typed for failover and leave the native
+    /// session certain.
+    #[tokio::test]
+    async fn quota_refusal_is_typed_and_leaves_the_native_session_certain() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let bin = stub_cli(&dir, "fake-claude-weekly-limit", &format!(r#"
+cat >/dev/null
+echo call >>{log}
+echo '{{"type":"result","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"}}'
+exit 1
+"#, log = log.display()));
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let err = crate::native_session::CURRENT.scope(Arc::clone(&session),
+            crate::model_router::SNAPSHOT.scope(None, reasoner.call(&dummy_opts(), "test")))
+            .await
+            .unwrap_err();
+        assert!(matches!(ReasonerError::find_in(&err), Some(ReasonerError::RateLimited { .. })),
+            "{err:?}");
+        assert!(!session.is_uncertain(), "a quota refusal must not wedge the conversation");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+
+        // A limit hit mid-turn, after a tool acted, is still uncertain: the
+        // tool's side effects are unknown, so replay stays blocked.
+        let bin = stub_cli(&dir, "fake-claude-limit-after-tool", r#"
+cat >/dev/null
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Bash","input":{"command":"send"}}]}}'
+echo '{"type":"result","is_error":true,"result":"You'"'"'ve hit your weekly limit · resets Dec 7, 10am (America/New_York) · out of usage credits"}'
+exit 1
+"#);
+        let session = crate::native_session::NativeSession::new(
+            crate::providers::ProviderKind::Claude).unwrap();
+        let reasoner = ClaudeCliReasoner { bin, gate: Arc::new(CliGate::new(1)) };
+        let _ = crate::native_session::CURRENT.scope(Arc::clone(&session),
+            crate::model_router::SNAPSHOT.scope(None, reasoner.call(&dummy_opts(), "test")))
+            .await
+            .unwrap_err();
+        assert!(session.is_uncertain(), "a turn whose tools acted must stay blocked for inspection");
     }
 
     #[tokio::test]

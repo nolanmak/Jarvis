@@ -273,6 +273,9 @@ pub(super) struct WorkflowGuard {
     acceptance_source:Option<crate::autoship_contract::AcceptanceSource>,
     /// #2471: set only while an admitted own-PR witness regeneration runs.
     witness_regeneration:Arc<AtomicBool>,
+    /// #3259: the latest CI gate this run consumed was a real local pass,
+    /// not a deferral to hosted CI. Only then may a PR body claim one.
+    local_ci_gate_passed:bool,
 }
 
 #[derive(Debug)]
@@ -701,6 +704,7 @@ impl SweepGuard {
         };
         let existing = store.snapshot(&id)?;
         if issue.is_none() && existing.is_none() {
+            info!(pr, workflow = %id, "merge sweep lease declined: no workflow owns this PR");
             return Ok(None);
         }
         let binding = existing
@@ -719,6 +723,7 @@ impl SweepGuard {
             LEASE_MS,
         )?
         else {
+            info!(pr, workflow = %id, "merge sweep lease declined: workflow busy (another holder owns the lease)");
             return Ok(None);
         };
         // #2592: everything between the claim and the guard that owns it must
@@ -743,6 +748,7 @@ impl SweepGuard {
         // worker. Re-claiming it every tick only re-invalidated it and kept the
         // worker from running that verification; the worker's result decides.
         if existing.is_some_and(|s| s.checkpoint.next.action == "reverify_candidate") {
+            info!(pr, workflow = id, "merge sweep lease declined: awaiting the worker's queued reverification");
             return Ok(None);
         }
         // Bind merge metadata to the protected review that granted authority,
@@ -769,6 +775,14 @@ impl SweepGuard {
             true
         };
         if !authorized {
+            let why = if binding.head != head {
+                format!("workflow is bound to head {} but the PR head is {head}", binding.head)
+            } else if nightly {
+                "no recorded approval for this head".to_string()
+            } else {
+                "recorded review does not approve this head".to_string()
+            };
+            info!(pr, workflow = id, "merge sweep lease declined: {why}");
             return Ok(None);
         }
         store.attach_pr_in_repo(lease, repository, pr, now)?;
@@ -830,6 +844,7 @@ impl SweepGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:source_from_workflow(&id),
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
             family_wait_released: Arc::new(AtomicBool::new(false)),
             released: false,
         };
@@ -1309,6 +1324,7 @@ impl WorkflowGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::RecoveryOnly)),
             acceptance_source:source_from_workflow(&id),
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
         };
         if let Some(context)=guard.execution_context(&guard.binding)? {
             let result=guard.store.lock().map_err(|_|anyhow::anyhow!("workflow context lock poisoned"))?
@@ -1519,6 +1535,7 @@ impl WorkflowGuard {
             acceptance_authority:Arc::new(Mutex::new(AcceptanceAuthority::Unbound)),
             acceptance_source:None,
             witness_regeneration:Arc::new(AtomicBool::new(false)),
+            local_ci_gate_passed:false,
             heartbeat:tokio_util::sync::CancellationToken::new(),lease_failure:Arc::new(Mutex::new(None)),started:std::time::Instant::now(),accounted_ms:Arc::new(AtomicU64::new(0)),capacity_exhausted:Arc::new(AtomicBool::new(false)),family_budget_wait:Arc::new(AtomicBool::new(false)),family_wait_released:Arc::new(AtomicBool::new(false)),released:false };
         guard.install_model_accounting()?;
         guard.audit_event("observation_claimed",serde_json::json!({"key":key}))?;
@@ -2510,6 +2527,9 @@ impl WorkflowGuard {
             .map(|r| r.evidence))
     }
 
+    pub(super) fn local_ci_gate_passed(&self)->bool { self.local_ci_gate_passed }
+    pub(super) fn set_local_ci_gate_passed(&mut self,passed:bool) { self.local_ci_gate_passed=passed; }
+
     pub(super) async fn verification_gate_passed(&mut self,domain:durable::VerificationDomain)->Result<()> {
         if self.audit.resource_capacity_seen() {return Ok(());}
         self.audit_health().await?;
@@ -2913,7 +2933,10 @@ pub(super) async fn canonical_repository(repo_root: &Path) -> Result<String> {
     );
     Ok(name.to_owned())
     }).await?;
-    repository_identity::Policy::from_env()?.canonical(&name)
+    let canonical = repository_identity::Policy::from_env()?.canonical(&name)?;
+    // #2929: requests address the name GitHub reported; state keeps `canonical`.
+    gh_budget::note_api_repository(&canonical, &name);
+    Ok(canonical)
 }
 
 async fn untracked_evidence(worktree: &Path) -> Result<Vec<(String, String)>> {
@@ -3160,9 +3183,28 @@ async fn git_evidence(worktree: &Path, args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// #2800: "workflow busy or approval evidence changed" hid three causes
+    /// (#2788 awaiting reverification, #2786 bound to an unpushed head, a held
+    /// lease). Every sweep-lease decline says which one it is.
+    #[test]
+    fn every_sweep_lease_decline_logs_its_reason() {
+        let src = include_str!("self_improve_workflow.rs");
+        let start = src.find("    fn acquire_source_at(").expect("sweep lease acquisition");
+        let end = start + src[start..].find("    fn finish_acquire(").expect("acquisition ends");
+        let body = &src[start..end];
+        let declines: Vec<usize> = body.match_indices("return Ok(None);").map(|(i, _)| i).collect();
+        assert!(declines.len() >= 4, "acquisition and authorization declines are all inspected");
+        for at in declines {
+            let before = &body[..at];
+            let line_start = before.rfind("info!(").expect("a decline with no log at all");
+            assert!(body[line_start..at].contains("merge sweep lease declined:")
+                && body[line_start..at].matches(';').count() == 1,
+                "decline without its own reason: {}", &body[at.saturating_sub(160)..at]);
+        }
+    }
+
     fn plan_repo()->tempfile::TempDir {
-        let tmp=std::fs::canonicalize("/tmp").unwrap();
-        let root=tempfile::tempdir_in(&tmp).unwrap();
+        let root=augmentagent_test_support::canonical_tempdir("workflow-plan-repo-").unwrap();
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("src/phone.rs"),"pub fn format(n:&str)->String {n.into()}\n").unwrap();
         for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","main"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
@@ -3386,13 +3428,55 @@ mod tests {
     pub(super) fn control_dir() -> tempfile::TempDir {
         // Managed Cargo puts TMPDIR inside the writable build cache. Control
         // evidence must live outside every worker write root even in fixtures.
-        let dir = tempfile::Builder::new()
-            .prefix("autoship-control-test-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    /// #2989 AC: control evidence is opened with `SQLITE_OPEN_NOFOLLOW`, so the
+    /// fixture directory must contain no symlink component even where `/tmp`
+    /// itself is one.
+    #[test]
+    fn control_dir_is_canonical() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = control_dir();
+        assert_eq!(dir.path(), std::fs::canonicalize(dir.path()).unwrap());
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    /// #2989 AC: every autoship acceptance and workflow fixture below either
+    /// holds a `SQLITE_OPEN_NOFOLLOW` database or is compared against its own
+    /// canonicalization, so none of them may root at the literal `/tmp`, which
+    /// is a symlink on macOS. `canonical_tempdir` is the only admitted root:
+    /// resolving `/tmp` by hand instead skips the descriptive prefix, the 0700
+    /// mode and the short path the helper guarantees. Only the CI fixture may
+    /// resolve `/tmp`, because its trusted root is what fixtures are compared
+    /// against.
+    #[test]
+    fn autoship_acceptance_fixtures_root_at_the_canonical_tmp() {
+        // Split so this guard does not match its own source text.
+        const LITERAL: &str = concat!("tempdir_in(\"/", "tmp\")");
+        const BY_HAND: &str = concat!("canonicalize(\"/", "tmp\")");
+        for (file, source, owns_trusted_root) in [
+            ("self_improve_workflow.rs", include_str!("self_improve_workflow.rs"), false),
+            ("self_improve_contract.rs", include_str!("self_improve_contract.rs"), false),
+            ("self_improve_scope.rs", include_str!("self_improve_scope.rs"), false),
+            ("self_improve_review.rs", include_str!("self_improve_review.rs"), false),
+            ("self_improve_readiness.rs", include_str!("self_improve_readiness.rs"), false),
+            ("self_improve_hosted_ci.rs", include_str!("self_improve_hosted_ci.rs"), false),
+            ("self_improve_baseline_witness.rs", include_str!("self_improve_baseline_witness.rs"), false),
+            ("self_improve_ci_fixture.rs", include_str!("self_improve_ci_fixture.rs"), true),
+            ("self_improve_amendment_source.rs", include_str!("self_improve_amendment_source.rs"), false),
+            ("self_improve_amendment.rs", include_str!("self_improve_amendment.rs"), false),
+        ] {
+            assert!(!source.contains(LITERAL), "{file} roots a fixture at the symlinked {LITERAL}");
+            assert!(owns_trusted_root || !source.contains(BY_HAND),
+                "{file} resolves {BY_HAND} by hand; root fixtures at augmentagent_test_support::canonical_tempdir");
+        }
     }
 
     pub(super) fn repo() -> tempfile::TempDir {
@@ -3899,7 +3983,7 @@ mod tests {
 
     #[test]
     fn interrupted_audit_generation_reopens_without_erasing_failure_or_old_approval() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -3930,7 +4014,7 @@ mod tests {
     async fn cancelled_real_worker_recovers_under_new_lease_and_executes_again() {
         use tokio::io::AsyncBufReadExt;
         assert_eq!(std::env::var("AUGMENTAGENT_RUN_RESOURCES").unwrap(),"1");
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -3975,7 +4059,7 @@ mod tests {
 
     #[test]
     fn abandoned_recovery_sink_does_not_poison_later_lease() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -4001,7 +4085,7 @@ mod tests {
 
     #[test]
     fn audit_generation_recovery_does_not_accept_tampered_history() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = augmentagent_test_support::canonical_tempdir("autoship-audit-test-").unwrap();
         let state = dir.path().join("workflow.db");
         let mut store = WorkflowStore::open(&state).unwrap();
         let id = durable::pr_workflow_id("owner/repo",42).unwrap();
@@ -4846,6 +4930,44 @@ mod tests {
         }
     }
 
+    /// #3259: a builder whose sandbox ran nothing defers like other
+    /// infrastructure (no attempt, retry after backoff, candidate kept), and
+    /// only a real local pass lets the PR body claim one.
+    #[tokio::test]
+    async fn unexecuted_builder_defers_as_infrastructure_and_hosted_preflight_is_not_a_local_pass() {
+        let directory=repo();let state=control_dir();let path=state.path().join("workflow.db");
+        let mut guard=WorkflowGuard::acquire_at(&path,Start {
+            repo_root:directory.path(),worktree:directory.path(),repository:"owner/repo",
+            source_issue:Some(3259),pr:None,branch:"fixture",contract:"C1",environment:"rust-a"
+        },millis()).await.unwrap().unwrap();
+        guard.checkpoint(Stage::Build,"criteria_registered","build",0,&["receipt".into()]).await.unwrap();
+        assert!(!guard.local_ci_gate_passed());
+        assert!(matches!(CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(!guard.local_ci_gate_passed(),"hosted preflight is not a local gate pass");
+        assert!(matches!(CiGateResult(Ok(())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(guard.local_ci_gate_passed());
+        assert!(matches!(CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).for_workflow(&mut guard).await,Ok(Ok(()))));
+        assert!(!guard.local_ci_gate_passed(),"the latest gate decides what the body says");
+        let before=WorkflowStore::open(&path).unwrap().snapshot(guard.id()).unwrap().unwrap();
+        let summary="TEST-PROOF\ntest: t\nred: unable to execute: isolated execution supervisor failed before Cargo output\ngreen: unable to execute: isolated execution supervisor failed before Cargo output\nEND-TEST-PROOF\n";
+        let outcome=CiGateResult(Err(hosted_ci::AwaitingHostedCi.into())).require_builder_execution(summary).for_workflow(&mut guard).await;
+        let error=outcome.expect_err("an unexecuted build must not proceed to publication");
+        assert!(error.downcast_ref::<CiInfrastructureDeferred>().is_some(),"{error:#}");
+        let store=WorkflowStore::open(&path).unwrap();
+        let after=store.snapshot(guard.id()).unwrap().unwrap();
+        assert_eq!(after.attempts,before.attempts,"no attempt is charged");
+        assert_eq!(after.checkpoint.stage,Stage::Build);
+        assert_eq!(after.checkpoint.binding,before.checkpoint.binding,"candidate kept");
+        assert_eq!(after.checkpoint.evidence,before.checkpoint.evidence);
+        assert_eq!((after.checkpoint.next.reason.as_str(),after.checkpoint.next.action.as_str()),
+            ("verification_infrastructure_retry","retry_verification"));
+        assert!(after.checkpoint.next.eligible_at_ms>millis(),"retried after backoff");
+        let retry:Vec<serde_json::Value>=store.events(guard.id()).unwrap().into_iter()
+            .filter(|(_,kind,_,_)|kind=="verification_infrastructure_retry")
+            .map(|(_,_,raw,_)|serde_json::from_str(&raw).unwrap()).collect();
+        assert_eq!(retry.last().unwrap()["failure_code"],"builder execution sandbox");
+    }
+
     #[tokio::test]
     async fn ci_gate_consumption_defers_revisions_before_repair_and_preserves_paid_accounting() {
         for stage in [Stage::Build, Stage::Review, Stage::Reconcile] {
@@ -5248,7 +5370,7 @@ mod initial_acceptance_hold_tests {
             assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         }
-        let root=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+        let root=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
         let upstream=root.path().join("upstream");let candidate=root.path().join("candidate");
         std::fs::create_dir(&upstream).unwrap();
         std::fs::write(upstream.join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
@@ -5306,7 +5428,7 @@ mod initial_acceptance_hold_tests {
             ("acceptance_verifier_infrastructure_unavailable","await_verifier_infrastructure_recovery"),
         ] {
             for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-                let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+                let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
                 std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
                 for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                     let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();
@@ -5382,7 +5504,7 @@ mod initial_acceptance_hold_tests {
     #[tokio::test]
     async fn all_initial_source_families_keep_precise_hold_without_false_progress() {
         for (issue,pr) in [(Some(7),None),(Some(7),Some(42)),(None,Some(42))] {
-            let repo=tempfile::tempdir().unwrap();let control=tempfile::tempdir_in("/tmp").unwrap();
+            let repo=tempfile::tempdir().unwrap();let control=augmentagent_test_support::canonical_tempdir("autoship-control-test-").unwrap();
             std::fs::write(repo.path().join("implementation.py"),"def add(a,b): return a-b\n").unwrap();
             for args in [vec!["init","-q"],vec!["add","."],vec!["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgsign=false","-c","core.hooksPath=/dev/null","commit","-qm","initial"],vec!["update-ref","refs/remotes/origin/main","HEAD"]] {
                 let output=tokio::process::Command::new("/usr/bin/git").args(args).current_dir(repo.path()).env_clear().env("PATH","/usr/bin:/bin").output().await.unwrap();

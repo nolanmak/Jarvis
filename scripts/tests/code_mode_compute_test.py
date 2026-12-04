@@ -1,5 +1,6 @@
 """Compute requests must be validated before any VM or package transport exists."""
 import importlib.util
+import sys
 from pathlib import Path
 import unittest
 
@@ -532,6 +533,7 @@ print('60')
         self.assertEqual(executed['downloads']['requests'], 0)
 
 
+@unittest.skipUnless(sys.platform == 'linux', 'compute lifecycle is Linux-only; refused off Linux (#1253)')
 class TaskLifecycleContractTests(unittest.TestCase):
     class Backend:
         fingerprint = 'trusted-runtime-fixture'
@@ -824,6 +826,7 @@ class TaskLifecycleContractTests(unittest.TestCase):
 
 
 class HostProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'compute host protocol is Linux-only; refused off Linux (#1253)')
     def test_disabled_helper_rejects_compute_without_reading_runtime(self):
         import json
         import subprocess
@@ -842,6 +845,350 @@ class HostProtocolTests(unittest.TestCase):
             self.assertTrue(frames[0]['ready'])
             self.assertEqual(frames[1]['result']['error']['code'], 'compute_disabled')
             self.assertTrue(frames[2]['cleanupVerified'])
+
+import json
+import stat
+import subprocess
+from types import SimpleNamespace
+
+
+# Stands in for gvisor-wrapper.py -> jarvis-runsc -> runsc: it checks the compute bundle
+# it was handed, then speaks the guest's unchanged result wire format on its own stdout.
+FAKE_COMPUTE_GVISOR = r'''
+import base64, json, os, sys
+from pathlib import Path
+behaviour = Path(__file__).with_name('behaviour').read_text()
+private, bundle = Path(sys.argv[1]), Path(sys.argv[2])
+(private / 'sandbox-id').write_text('0123456789abcdef\n')
+config = json.loads((bundle / 'config.json').read_text())
+rootfs = bundle / 'rootfs'
+job = json.loads((rootfs / 'job.json').read_text())
+Path(__file__).with_name('observed.json').write_text(json.dumps({
+    'argv': sys.argv[1:], 'job': job, 'process': config['process']['args'],
+    'mounts': [[m['destination'], m.get('source'), m['type'], m.get('options')] for m in config['mounts']],
+    'rootfs': sorted(str(p.relative_to(rootfs)) for p in rootfs.rglob('*')),
+    'program': (rootfs / 'program.py').read_text(), 'stdin_is_pipe': not os.isatty(0)}))
+if job['prepare']:
+    # The worker (the service uid) installs into the writable /cache; nothing is sealed in the guest.
+    binds = {m['destination']: m for m in config['mounts'] if m['type'] == 'bind'}
+    target = Path(binds['/cache']['source']) / 'envs' / job['environmentId']
+    (target / 'site/fixture').mkdir(parents=True)
+    (target / 'site/fixture/__init__.py').write_text('VALUE = 60\n')
+    (target / 'site/fixture/tool').write_text('#!/bin/sh\n'); (target / 'site/fixture/tool').chmod(0o700)
+    (target / 'lock.json').write_text(json.dumps([{'name': 'fixture', 'version': '1.0', 'sha256': 'f' * 64}]))
+    if behaviour == 'symlink':
+        (target / 'site/escape').symlink_to('/etc/passwd')
+    if behaviour == 'oversized':
+        (target / 'site/fixture/blob').write_bytes(b'x' * 4096)
+logs = {'stdout': b'computed\n', 'stderr': b''}
+out = os.fdopen(1, 'wb', buffering=0)
+frame = {'stream': 'stdout', 'offset': 0, 'data': base64.b64encode(logs['stdout']).decode()}
+out.write(b'JARVIS_COMPUTE_LOG:' + json.dumps(frame, separators=(',', ':')).encode() + b'\n')
+data = b'{"total":60}'
+import hashlib
+result = {'ok': True, 'exitCode': 0, 'error': None,
+          'privateLogs': {name: base64.b64encode(value).decode() for name, value in logs.items()},
+          'files': {} if job['prepare'] else {'result.json': {'data': base64.b64encode(data).decode(),
+                                                             'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}},
+          'dependencyLock': []}
+out.write(('\nJARVIS_COMPUTE_RESULT:' + json.dumps(result, separators=(',', ':')) + '\n').encode())
+if behaviour != 'no-proof':
+    descriptor = os.open(private / 'sandbox-proof', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.write(descriptor, b'sandbox-deleted\n'); os.close(descriptor)
+sys.exit(0)
+'''
+# provider-supervisor.py is Linux-only (prctl); this keeps its contract: run the
+# child with inherited stdio, then publish the exact receipt and pass its status.
+FAKE_SUPERVISOR = r'''
+import subprocess, sys
+status = subprocess.call(sys.argv[2:])
+with open(sys.argv[1], 'w') as receipt:
+    receipt.write('all-descendants-reaped\n')
+sys.exit(status)
+'''
+
+
+class ComputeGvisorTests(unittest.TestCase):
+    """D12: a v2 config runs compute through sandbox.prepare(mode='compute'), start and channel."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(os.path.realpath(temporary.name))
+        self.sandboxes = self.root / 'sandbox'; self.sandboxes.mkdir(mode=0o700)
+        (self.root / 'fake-gvisor.py').write_text(FAKE_COMPUTE_GVISOR)
+        (self.root / 'fake-supervisor.py').write_text(FAKE_SUPERVISOR)
+        self.private = self.root / 'scratch'; self.private.mkdir(mode=0o700)
+        self.vm = compute.vm_module()
+
+    def run_v2(self, behaviour='complete', call=None, **kwargs):
+        from unittest import mock
+        (self.root / 'behaviour').write_text(behaviour)
+        sandbox = self.vm.sandbox
+        started = []
+        original_start = sandbox.start
+        def recording_start(launch):
+            started.append(launch)
+            return original_start(launch)
+        with mock.patch.object(compute, 'vm_module', return_value=self.vm), \
+                mock.patch.object(self.vm.Runtime, 'load', return_value=SimpleNamespace(config={'version': 2, 'memory_mb': 1024})), \
+                mock.patch.object(sandbox, 'sandbox_root', return_value=self.sandboxes), \
+                mock.patch.object(sandbox, 'WRAPPER', self.root / 'fake-gvisor.py'), \
+                mock.patch.object(sandbox, 'start', side_effect=recording_start), \
+                mock.patch.object(compute, 'SUPERVISOR', self.root / 'fake-supervisor.py'):
+            try:
+                if call is not None:
+                    return call(), started
+                return compute.run_execution('fixture', self.private, request(
+                    code="print('computed')", outputs=['result.json']), timeout=30, **kwargs), started
+            finally:
+                observed = self.root / 'observed.json'
+                self.observed = json.loads(observed.read_text()) if observed.exists() else None
+
+    def test_request_round_trips_over_fake_runsc_stdio(self):
+        result, started = self.run_v2()
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['runner'], 'vm')
+        self.assertTrue(result['cleanupVerified'])
+        self.assertEqual(result['stdout'], 'computed\n')
+        self.assertEqual(result['files'], {'result.json': b'{"total":60}'})
+        [launch] = started
+        self.assertEqual(launch.spec.mode, 'compute')
+        self.assertEqual(launch.sandbox_dir.parent, self.sandboxes)
+        # D12: stdio is the channel, stderr goes to DEVNULL; no virtio port, no QEMU.
+        self.assertEqual((launch.spec.stdio['stdin'], launch.spec.stdio['stdout'], launch.spec.stdio['stderr']),
+                         (subprocess.PIPE, subprocess.PIPE, subprocess.DEVNULL))
+        self.assertIsNone(launch.spec.channel_endpoint)
+        # compute -> SUP -> wrapper: the supervisor is the prefix, the wrapper the argv.
+        self.assertEqual(launch.spec.prefix[-2:][0], str(self.root / 'fake-supervisor.py'))
+        self.assertEqual(launch.argv[2], str(self.root / 'fake-gvisor.py'))
+        observed = self.observed
+        self.assertEqual(observed['argv'], [str(launch.sandbox_dir), str(launch.sandbox_dir / 'bundle')])
+        self.assertEqual(observed['process'], ['/usr/bin/python3', '-I', '-S', '/guest.py'])
+        self.assertEqual(observed['job']['transport'], 'stdio')
+        self.assertEqual(observed['program'], "print('computed')")
+        for dropped in ('init', 'dev/console', 'bootstrap', 'modules'):
+            self.assertNotIn(dropped, observed['rootfs'])
+        self.assertNotIn('/ort-cache', [m[0] for m in observed['mounts']])
+        # A proven sandbox leaves nothing behind.
+        self.assertFalse(launch.sandbox_dir.exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+
+    def test_cache_is_read_only_ort_cache_mount(self):
+        cache = self.root / 'cache'; cache.mkdir(mode=0o700)
+        (cache / 'envs').mkdir()
+        environment = 'a' * 32
+        result, _ = self.run_v2(cache=cache, environment_id=environment)
+        self.assertTrue(result['ok'], result)
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/ort-cache', '/usr'])
+        self.assertEqual(binds['/ort-cache'][1], str(cache))
+        self.assertIn('ro', binds['/ort-cache'][3])
+        self.assertEqual(self.observed['job']['cacheRoot'], '/ort-cache')
+        self.assertNotIn('cache', self.observed['rootfs'])
+        # The v1 ext4 image is not a gVisor cache.
+        image = self.root / 'cache.img'; image.write_bytes(b''); image.chmod(0o600)
+        with self.assertRaises(compute.ComputeError) as untrusted:
+            self.run_v2(cache=image, environment_id=environment)
+        self.assertEqual(untrusted.exception.code, 'sandbox_unavailable')
+
+    def test_v2_policy_fingerprint_hashes_runsc_not_qemu(self):
+        from unittest import mock
+        gvisor = self.root / 'gvisor'; gvisor.mkdir()
+        (gvisor / 'runsc').write_bytes(b'runsc-a')
+        config = {'version': 2, 'memory_mb': 1024, 'gvisor_dir': str(gvisor), 'gvisor_manifest': {}}
+        backend = SimpleNamespace(runtime_path='fixture', pip_runtime=None)
+        with mock.patch.object(compute, 'vm_module', return_value=self.vm), \
+                mock.patch.object(self.vm.Runtime, 'load', return_value=SimpleNamespace(config=config)):
+            first = compute.VMBackend.fingerprint.fget(backend)
+            (gvisor / 'runsc').write_bytes(b'runsc-b')
+            self.assertNotEqual(compute.VMBackend.fingerprint.fget(backend), first)
+
+    def test_guest_exits_zero_after_result_frame(self):
+        # The real guest program on stdio: its result frame is the last thing on
+        # its own stdout, and it exits 0. Stray prints never reach the channel.
+        guest = Path(__file__).parents[1] / 'code-mode-compute-guest.py'
+        script = f"""
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('guest', {str(guest)!r})
+guest = importlib.util.module_from_spec(spec); spec.loader.exec_module(guest)
+channel = guest.result_channel({{'transport': 'stdio'}})
+print('stray diagnostic', flush=True)
+with channel:
+    channel.write(b'\\nJARVIS_COMPUTE_RESULT:{{"ok":true}}\\n')
+"""
+        completed = subprocess.run([sys.executable, '-I', '-c', script], capture_output=True, timeout=20)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout, b'\nJARVIS_COMPUTE_RESULT:{"ok":true}\n')
+        # Without its proof the sandbox may remain: compute tries the B3 delete by id,
+        # and if that can't prove deletion either, cleanup is unverified and kept.
+        from unittest import mock
+        recovered = []
+        with mock.patch.object(self.vm.sandbox, 'recover', side_effect=recovered.append):
+            with self.assertRaises(compute.ComputeError) as unverified:
+                self.run_v2('no-proof')
+        self.assertEqual(unverified.exception.code, 'cleanup_unverified')
+        self.assertEqual(len(recovered), 1)
+        self.assertEqual([path.name.split('-')[0] for path in self.sandboxes.iterdir()], ['compute'])
+
+
+
+class ComputeGvisorPrepareTests(unittest.TestCase):
+    """#3135: v2 dependency preparation on a writable cache dir, sealed host-side after both proofs."""
+    ENVIRONMENT = 'b' * 32
+    run_v2 = ComputeGvisorTests.run_v2
+
+    def setUp(self):
+        ComputeGvisorTests.setUp(self)
+        import hashlib
+        self.cache = self.root / 'cache'; self.cache.mkdir(mode=0o700)
+        pip = self.root / 'pip.whl'; pip.write_bytes(b'pinned pip'); pip.chmod(0o600)
+        self.pip = {'path': str(pip), 'sha256': hashlib.sha256(b'pinned pip').hexdigest()}
+
+    def prepare(self, behaviour='complete', **kwargs):
+        from unittest import mock
+        with mock.patch.object(self.vm.sandbox, 'trusted_owners', return_value=frozenset({os.getuid()})):
+            return self.run_v2(behaviour, call=lambda: compute.run_preparation(
+                'fixture', self.private, self.cache, self.pip, ['fixture==1.0'], self.ENVIRONMENT, timeout=60, **kwargs))
+
+    def test_prepare_round_trips_over_fake_runsc_with_writable_cache_dir(self):
+        result, started = self.prepare()
+        self.assertTrue(result['ok'], result)
+        self.assertTrue(result['cleanupVerified'])
+        self.assertEqual(result['dependencyLock'], [{'name': 'fixture', 'version': '1.0', 'sha256': 'f' * 64}])
+        [launch] = started
+        self.assertEqual(launch.spec.mode, 'compute')
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/cache', '/root/control', '/usr'])
+        self.assertEqual(binds['/cache'][3], ['rw', 'nosuid', 'nodev', 'bind'])
+        self.assertEqual(binds['/root/control'][3], ['rw', 'nosuid', 'nodev', 'noexec', 'bind'])
+        # The sandbox never sees the shared cache dir or an earlier environment: only its own staging.
+        self.assertNotEqual(binds['/cache'][1], str(self.cache))
+        self.assertFalse(Path(binds['/cache'][1]).exists(), 'staging outlived the run')
+        self.assertTrue(self.observed['job']['prepare'])
+        self.assertEqual(self.observed['job']['transport'], 'stdio')
+        self.assertIn('cache', self.observed['rootfs'])
+        self.assertTrue((self.cache / 'envs' / self.ENVIRONMENT / 'site/fixture/__init__.py').is_file())
+        self.assertFalse(launch.sandbox_dir.exists())
+        self.assertEqual(list(self.private.iterdir()), [])
+        # Execution then reads the same environment read-only at /ort-cache.
+        executed, _ = self.run_v2(cache=self.cache, environment_id=self.ENVIRONMENT)
+        self.assertTrue(executed['ok'], executed)
+        binds = {m[0]: m for m in self.observed['mounts'] if m[2] == 'bind'}
+        self.assertEqual(sorted(binds), ['/ort-cache', '/usr'])
+        self.assertIn('ro', binds['/ort-cache'][3])
+
+    def test_environment_is_sealed_host_side_as_service_user(self):
+        result, _ = self.prepare()
+        self.assertTrue(result['ok'], result)
+        environment = self.cache / 'envs' / self.ENVIRONMENT
+        modes = {}
+        for path in [environment, *environment.rglob('*')]:
+            info = path.lstat()
+            self.assertEqual(info.st_uid, os.getuid(), path)
+            modes[str(path.relative_to(self.cache))] = stat.S_IMODE(info.st_mode)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture/__init__.py'], 0o444)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/site/fixture/tool'], 0o555)
+        self.assertEqual(modes[f'envs/{self.ENVIRONMENT}/lock.json'], 0o444)
+        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o700)
+
+    def test_links_unproven_cleanup_and_oversized_environments_are_never_published(self):
+        result, _ = self.prepare('symlink')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error'], 'dependency_integrity')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+        from unittest import mock
+        with mock.patch.object(self.vm.sandbox, 'recover'), self.assertRaises(compute.ComputeError) as unverified:
+            self.prepare('no-proof')
+        self.assertEqual(unverified.exception.code, 'cleanup_unverified')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+        result, _ = self.prepare('oversized', cache_bytes=1024)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['error'], 'resource_limit')
+        self.assertFalse((self.cache / 'envs' / self.ENVIRONMENT).exists())
+
+    def test_v2_backend_uses_a_cache_directory_not_an_image(self):
+        from unittest import mock
+        runtime = self.root / 'runtime.json'
+        for config, directory in (({'version': 2}, True), ({'qemu': '/usr/bin/qemu'}, False)):
+            with self.subTest(directory=directory):
+                runtime.write_text(json.dumps(config)); runtime.chmod(0o600)
+                backend = compute.VMBackend(runtime, self.root)
+                formatted = []
+                with mock.patch.object(backend.scratch, '_open_root', side_effect=lambda: os.open(self.root, os.O_RDONLY)), \
+                        mock.patch.object(backend.scratch, 'open'), \
+                        mock.patch.object(backend.scratch, 'session', self.root, create=True), \
+                        mock.patch.object(compute, 'run_host_phase', side_effect=lambda *args: formatted.append(args)):
+                    with backend.admit():
+                        pass
+                self.assertEqual(backend.scratch.directory_mode, directory)
+                self.assertEqual(bool(formatted), not directory, 'mke2fs ran for a v2 cache directory')
+
+
+class ComputeGvisorCacheCleanupTests(unittest.TestCase):
+    """#3135 follow-up: sealed environments are 0555 dirs; closing or resetting the session cache must
+    still remove them, giving back only the owner write bit on dirs and never following a link."""
+    ENVIRONMENT = ComputeGvisorPrepareTests.ENVIRONMENT
+    run_v2 = ComputeGvisorTests.run_v2
+    prepare = ComputeGvisorPrepareTests.prepare
+
+    def setUp(self):
+        ComputeGvisorPrepareTests.setUp(self)
+        self.session = self.root / 'session'; self.session.mkdir(mode=0o700)
+        self.cache = self.session / 'build-cache'; self.cache.mkdir(mode=0o700)
+        result, _ = self.prepare()
+        self.assertTrue(result['ok'], result)
+        self.environment = self.cache / 'envs' / self.ENVIRONMENT
+        # Outside the env: a read-only dir and file a link inside the sealed env points at.
+        self.outside = self.root / 'outside'; self.outside.mkdir()
+        (self.outside / 'file').write_text('keep'); (self.outside / 'file').chmod(0o444); self.outside.chmod(0o555)
+        self.environment.chmod(0o755)
+        (self.environment / 'escape-dir').symlink_to(self.outside)
+        (self.environment / 'escape-file').symlink_to(self.outside / 'file')
+        self.environment.chmod(0o555)
+        self.addCleanup(self.outside.chmod, 0o755)
+        self.backend = compute.VMBackend('fixture', self.root)
+        self.backend.scratch.session = self.session
+        self.backend.scratch.directory_mode = True
+
+    def assert_outside_untouched(self):
+        self.assertEqual(stat.S_IMODE(self.outside.lstat().st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE((self.outside / 'file').lstat().st_mode), 0o444)
+        self.assertEqual((self.outside / 'file').read_text(), 'keep')
+
+    def test_close_removes_a_session_holding_sealed_environments(self):
+        self.assertEqual(stat.S_IMODE(self.environment.stat().st_mode), 0o555)
+        self.backend.close()
+        self.assertFalse(self.session.exists())
+        self.assert_outside_untouched()
+
+    def test_over_budget_reset_removes_sealed_environments(self):
+        self.assertFalse(self.backend.reset_cache_if_over_budget())
+        self.assertEqual(stat.S_IMODE(self.environment.lstat().st_mode), 0o555, 'an in-budget cache was unsealed')
+        self.backend.scratch.cache_bytes = 1
+        self.assertTrue(self.backend.reset_cache_if_over_budget())
+        self.assertEqual(list(self.cache.iterdir()), [])
+        self.assert_outside_untouched()
+
+
+class GuestRegistryModeTests(unittest.TestCase):
+    """#3135 follow-up: under gVisor sandbox root writes the proxy mailbox as the B2 sandbox uid, so the
+    host broker (the service user) can read a request only at 0644, as in build mode; KVM keeps 0600."""
+    def test_registry_mode_is_0644_only_under_gvisor_and_main_uses_it(self):
+        import ast
+        path = Path(__file__).parents[1] / 'code-mode-compute-guest.py'
+        spec = importlib.util.spec_from_file_location('compute_guest_mode', path)
+        guest = importlib.util.module_from_spec(spec); spec.loader.exec_module(guest)
+        self.assertEqual(guest.registry_mode({'transport': 'stdio'}), 0o644)
+        self.assertEqual(guest.registry_mode({}), 0o600)
+        calls = [node for node in ast.walk(ast.parse(path.read_text()))
+                 if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'make_proxy']
+        self.assertEqual(len(calls), 1)
+        mode = {keyword.arg: keyword.value for keyword in calls[0].keywords}.get('mode')
+        self.assertIsNotNone(mode, 'make_proxy keeps its 0600 default under gVisor')
+        self.assertEqual(ast.unparse(mode), 'registry_mode(job)')
 
 
 if __name__ == '__main__':

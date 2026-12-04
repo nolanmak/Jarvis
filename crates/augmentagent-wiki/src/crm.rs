@@ -28,6 +28,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::normalize::normalize_identity;
+
 /// One fill-blanks-only patch against a single person page.
 ///
 /// Every field is "set only if the page has no value for it". `identities`
@@ -63,10 +65,13 @@ impl PersonPatch {
     /// [`crate::identity::Identities`] understands (`email`, `linkedin`,
     /// `discord`, `twitter`, `slack`, `whatsapp`, `instagram`, plus the
     /// CRM-only `phone` / `address`). Empty ids are dropped.
+    ///
+    /// Ids are stored normalized (#3183, [`stored_identity`]), so every writer
+    /// puts one spelling of a number or address on disk.
     pub fn identity(mut self, platform: impl Into<String>, id: impl Into<String>) -> Self {
-        let id = id.into();
-        if !id.trim().is_empty() {
-            self.identities.push((platform.into(), id));
+        let platform = platform.into();
+        if let Some(id) = stored_identity(&platform, &id.into()) {
+            self.identities.push((platform, id));
         }
         self
     }
@@ -92,6 +97,26 @@ impl PersonPatch {
     /// True if the patch carries nothing to write.
     pub fn is_empty(&self) -> bool {
         self.identities.is_empty() && self.profile.is_empty() && self.sources.is_empty()
+    }
+}
+
+/// The form an identity is written to a page in (#3183): its normalized
+/// value ([`normalize_identity`]) when the platform has one, so phones are
+/// E.164 and emails lowercase. A phone, email or iMessage handle that does
+/// not normalize (a short code, garbage) is dropped rather than stored as a
+/// lookup key. WhatsApp JIDs are kept verbatim, because the channel matches
+/// senders by JID; the index still sees `<n>@s.whatsapp.net` as a phone.
+/// Platforms without a normalizer (`address`) keep their trimmed value.
+pub fn stored_identity(platform: &str, id: &str) -> Option<String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    match (platform, normalize_identity(platform, id)) {
+        ("whatsapp", _) => Some(id.to_string()),
+        (_, Some(key)) => Some(key.value),
+        ("phone" | "email" | "imessage", None) => None,
+        _ => Some(id.to_string()),
     }
 }
 
@@ -758,6 +783,35 @@ fn join_preserving_trailing_nl(original: &str, lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patches_store_identities_in_normalized_form() {
+        let p = PersonPatch::new()
+            .identity("phone", "(415) 555-0123")
+            .identity("email", "Matt Elder <Matt@Example.com>")
+            .identity("imessage", "+1 415 555 0123")
+            .identity("whatsapp", " 14155550123@s.whatsapp.net ") // pii-ok synthetic
+            .identity("instagram", "@Matt.Elder")
+            .identity("linkedin", "urn:li:fsd_profile:ACoAAB")
+            .identity("address", " 1 Main St ")
+            .identity("phone", "29694")
+            .identity("imessage", "72849");
+        let got: Vec<(&str, &str)> =
+            p.identities.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("phone", "+14155550123"),
+                ("email", "matt@example.com"),
+                ("imessage", "+14155550123"),
+                ("whatsapp", "14155550123@s.whatsapp.net"), // pii-ok synthetic
+                ("instagram", "matt.elder"),
+                ("linkedin", "urn:li:fsd_profile:ACoAAB"),
+                ("address", "1 Main St"),
+            ],
+            "short codes are dropped, JIDs and opaque ids kept verbatim"
+        );
+    }
     use crate::identity::IdentityIndex;
     use crate::layout::WikiLayout;
 
