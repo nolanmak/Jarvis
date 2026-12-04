@@ -3649,9 +3649,11 @@ class BuildScratchTests(unittest.TestCase):
 
             @staticmethod
             def run(runtime, workspace, argv, environment, timeout=120, node_workspaces=(),
-                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None):
+                    download_info=None, scratch_dir=None, build_cache=None, storage_lease=None, cleanup_receipt=None,
+                    failure_evidence=None):
                 test.calls.append({'workspace': Path(workspace), 'argv': argv, 'environment': environment,
-                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache})
+                                   'timeout': timeout, 'scratch_dir': scratch_dir, 'build_cache': build_cache,
+                                   'failure_evidence': failure_evidence})
                 return {'exit_code': 0, 'stdout': '', 'stderr': ''}
         self.fake_vm = FakeVm
 
@@ -4100,6 +4102,24 @@ class BuildScratchTests(unittest.TestCase):
         self.assertNotIn('SYNTHETIC_PRIVATE', text)
         self.assertNotIn('Operation denied', text)
         self.assertNotIn('JARVIS_READINESS:', text)
+
+    @requires_build_cache
+    def test_supervisor_failure_evidence_outlives_the_session_and_stays_private(self):
+        """#3259: the log tail goes to a private directory under the scratch root."""
+        policy = self.policy(); seen = {}
+        def failed(*args, **kwargs):
+            seen['evidence'] = kwargs['failure_evidence']; seen['scratch'] = kwargs['scratch_dir']
+            raise self.fake_vm.ExecutionFailed('SYNTHETIC_PRIVATE_SUPERVISOR_DETAIL')
+        self.fake_vm.run = staticmethod(failed)
+        response = bridge.Server(policy).dispatch({'method': 'tools/call', 'params': {
+            'name': 'Bash', 'arguments': {'command': 'cargo test'}}})
+        text = response['content'][0]['text']
+        self.assertTrue(text.startswith('[runner=vm] JARVIS_EXECUTION:supervisor_failure '), text)
+        self.assertNotIn('SYNTHETIC_PRIVATE', text)
+        evidence = Path(seen['evidence'])
+        self.assertEqual(evidence, self.scratch / 'supervisor-failures')
+        self.assertFalse(self.under(evidence, policy._scratch.session), 'evidence would be deleted with the session')
+        self.assertNotIn('supervisor-failures', text, 'the public diagnostic does not name private evidence')
 
     @requires_build_cache
     def test_guest_error_text_cannot_impersonate_a_controller_supervisor_failure(self):

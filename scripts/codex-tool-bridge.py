@@ -2583,7 +2583,9 @@ class Policy:
                     result = vm.run(runtime, snapshot.root, guest, build_environment, timeout=timeout,
                         node_workspaces=[] if install else dependencies, download_info=downloads,
                         scratch_dir=str(scratch.tmp), build_cache=build_cache, storage_lease=self._active_command_storage,
-                        cleanup_receipt=cleanup_receipt)
+                        cleanup_receipt=cleanup_receipt,
+                        # #3259: outside the session, which close() deletes.
+                        failure_evidence=str(scratch.root / 'supervisor-failures'))
                 except vm.CleanupUnverified:
                     try:scratch.command_cleanup(cleanup_receipt,unverified=True)
                     except (OSError,ValueError):pass  # The existing marker still holds storage.
