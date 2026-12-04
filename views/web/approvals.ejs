@@ -39,6 +39,10 @@
         <button type="submit" name="verb" value="schedule" class="j-btn-text j-btn-solid">Set</button>
       </div>
     </div>
+    <details class="j-conv" id="conv-<%= a.id %>" hx-preserve>
+      <summary>Show conversation</summary>
+      <div class="j-conv-log" hx-get="/web/approvals/<%= id %>/conversation" hx-trigger="toggle from:closest details once" hx-swap="innerHTML"><p class="j-conv-note">Loading…</p></div>
+    </details>
   </form>
 <% }) %>
 <% if (scheduled.length) { %>

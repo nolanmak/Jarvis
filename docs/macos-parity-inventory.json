@@ -4583,5 +4583,61 @@
     "test_plan": "Run uninstall-stale-prs.sh against stubbed systemd in a disposable home; check the units are removed and unrelated services are untouched.",
     "status": "gap",
     "evidence": null
+  },
+  {
+    "id": "route:web/attachments:GET:/web/turns/:id/attachments/:n",
+    "source": "src/web/attachments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/turns/:id/attachments/:n with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/turns/:id/attachments/:n with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/turns/:id/attachments/:n in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/alerts",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/alerts with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/alerts with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/alerts in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:POST:/web/alerts/:id",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves POST /web/alerts/:id with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves POST /web/alerts/:id with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise POST /web/alerts/:id in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
+  },
+  {
+    "id": "route:web/fragments:GET:/web/approvals/:id/conversation",
+    "source": "src/web/fragments.ts",
+    "linux_baseline": "Linux dashboard serves GET /web/approvals/:id/conversation with its current auth and response contract.",
+    "macos_target": "Mac dashboard serves GET /web/approvals/:id/conversation with equivalent auth and response contract.",
+    "prerequisites": [
+      "Node dashboard",
+      "synthetic session and database"
+    ],
+    "owner_issue": "https://github.com/nolanmak/Jarvis/issues/1247",
+    "test_plan": "Exercise GET /web/approvals/:id/conversation in a native Mac and Linux dashboard fixture, including unauthorized access.",
+    "status": "unverified",
+    "evidence": null
   }
 ]
