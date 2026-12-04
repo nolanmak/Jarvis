@@ -458,6 +458,50 @@ run_updater
 check "pin CLI backwards: the next tick keeps the rollback" "$(pin_now)" "$FIRST"
 rm -rf "$TMP"
 
+# --- #3260: auto-advance on a worker-only host ------------------------------
+# The worker-only updater (update-autoship-worker.sh) reconciles the pin the
+# same way. That host has no personal gh login: the updater's GitHub
+# identity is the App wrapper the worker env names in GH_BIN (#3036). A bare
+# `gh` there fails as an unauthenticated one does.
+echo "auto-advance on a worker-only host (#3260):"
+worker_case() {
+  make_case
+  cp "$REPO_ROOT/scripts/update-autoship-worker.sh" "$TMP/work/scripts/"
+  printf 'print("{}")\n' > "$TMP/work/scripts/recover-autopr-worker.py"
+  git -C "$TMP/work" add -A
+  git -C "$TMP/work" -c user.email=t@e -c user.name=t commit -qm "worker host"
+  git -C "$TMP/work" push -q origin HEAD:main
+  mkdir -p "$TMP/config/augmentagent" "$TMP/app"
+  printf 'worker-only\n' > "$TMP/config/augmentagent/autopr-host-role"
+  mv "$TMP/bin/gh" "$TMP/app/gh"
+  printf '#!/bin/sh\necho "gh: not logged in" >&2\nexit 4\n' > "$TMP/bin/gh"; chmod +x "$TMP/bin/gh"
+  WORKER_LOG="$TMP/state/augmentagent/autoship-worker-update.log"
+  FIRST=$(git -C "$TMP/work" rev-parse HEAD)
+  run_worker_updater
+  : > "$TMP/gh.calls"
+}
+run_worker_updater() {
+  ( cd "$TMP/work" && run_env GH_BIN="$TMP/app/gh" "$@" ./scripts/update-autoship-worker.sh >/dev/null 2>&1 )
+}
+
+worker_case
+check "worker-only: bootstrap pins the checkout"           "$(pin_now)" "$FIRST"
+SECOND=$(merge_to_main second); green "$SECOND"
+run_worker_updater
+check "worker-only, green main: pin advances"              "$(pin_now)" "$SECOND"
+check "worker-only, green main: logged"                    "$(count "AUTOSHIP PIN AUTO-ADVANCED: $FIRST -> $SECOND" "$WORKER_LOG")" 1
+check "worker-only, green main: the new pin is installed"  "$(tr -d '[:space:]' < "$PIN_STAMP" 2>/dev/null)" "$SECOND"
+check "worker-only: asks GitHub through GH_BIN"            "$(count "check-runs" "$TMP/gh.calls")" 1
+rm -rf "$TMP"
+
+# GH_BIN unset (the combined host): bare gh is still the first choice.
+worker_case
+SECOND=$(merge_to_main second); green "$SECOND"
+mv "$TMP/app/gh" "$TMP/bin/gh"
+( cd "$TMP/work" && run_env ./scripts/update-autoship-worker.sh >/dev/null 2>&1 )
+check "no GH_BIN: bare gh answers; pin advances"           "$(pin_now)" "$SECOND"
+rm -rf "$TMP"
+
 echo
 echo "updater-autoship-pin: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
