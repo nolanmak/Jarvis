@@ -5912,7 +5912,15 @@ async fn main_is_red(repo_root: &Path) -> std::result::Result<Option<RedMain>, b
     // Re-read hosted evidence on every observation: reruns can change the
     // verdict without a new commit. Never reuse the legacy local-gate cache.
     hosted_ci::main_status(repo_root).await.map_err(|error| {
-        warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        // #3260: a held answer repeats the last read inside its backoff;
+        // it was logged when read. A stale controller is named as such.
+        if error.downcast_ref::<hosted_ci::HeldMainRead>().is_some() {
+            tracing::debug!("main CI read held; yielding without local build: {error:#}");
+        } else if infra_failure_reason(&format!("{error:#}")) == Some("controller CI policy rollout pending") {
+            warn!("main CI not read; yielding until the autoship pin moves: {error:#}");
+        } else {
+            warn!("GitHub main CI unavailable; yielding without local build: {error:#}");
+        }
         baseline_priority::Deferred::DiagnosticUnavailable
     })
 }
