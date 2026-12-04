@@ -33,6 +33,7 @@ mod local_phone_transport;
 mod local_phone;
 // Jarvis Dashboard: socket transport, ops and turn runner.
 mod web_loop_commands;
+mod web_owner_commands;
 mod conversation_sources;
 mod web_attachments;
 mod uploads_cmd;
@@ -4372,6 +4373,7 @@ async fn main() -> Result<()> {
             // Jarvis Dashboard socket: restart sweep, then listen.
             if !dry_run {
                 let web_store = store.clone();
+                let web_journal = journal_ops_from_env(&cli, &build_reasoner()).await;
                 if let Some(worker) = web_surface::start(cli.wiki_dir.as_ref(), store.clone(), |wiki| {
                     Arc::new(wiki_querier(build_reasoner(), wiki,
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), web_store, false))
@@ -4384,6 +4386,12 @@ async fn main() -> Result<()> {
                         store.clone(),
                         Arc::new(LoopReasonerParser { reasoner: build_reasoner() }),
                         web_loop_commands::WebLoopCommands::owner_from_env(),
+                    )) as Arc<dyn web_turn_runner::WebCommand>,
+                    // #3237 — `!journal` and `/crm` typed in a thread.
+                    Arc::new(web_owner_commands::WebOwnerCommands::new(
+                        store.clone(),
+                        cli.wiki_dir.clone(),
+                        web_journal,
                     )) as Arc<dyn web_turn_runner::WebCommand>],
                     conversation_viewer.clone(),
                     shutdown.clone()) {

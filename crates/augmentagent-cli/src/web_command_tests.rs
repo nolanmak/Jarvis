@@ -165,7 +165,7 @@ async fn web_help_lists_the_web_commands_without_a_model_call() {
     let web = web(&root);
     for (turn, text) in [("help", "help"), ("slash", "/help"), ("sigil", "!help")] {
         let help = web.say(turn, text).await;
-        for command in ["/model", "/search", "!loops", "help"] {
+        for command in ["/model", "/search", "!loops", "!journal", "/crm", "help"] {
             assert!(help.contains(command), "{text}: {help}");
         }
     }
