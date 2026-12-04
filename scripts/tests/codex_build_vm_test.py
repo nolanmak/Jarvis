@@ -226,6 +226,74 @@ class BuildScratchPlacementTests(unittest.TestCase):
         self.assertEqual(type(error).__name__, 'ExecutionFailed',
                          'verified supervisor failure must survive bridge dispatch as execution failure')
 
+    def supervisor_failure_fixture(self, root, written, evidence):
+        """A supervisor that writes `written` to its log, then exits 1 after verified cleanup."""
+        from unittest.mock import Mock
+        workspace = root / 'workspace'; workspace.mkdir()
+        runtime = self.runtime(root); process = Mock(); process.poll.return_value = None; seen = {}
+        def launch(command, **kwargs):
+            seen['cleanup'] = Path(command[3])
+            kwargs['stderr'].write(written); kwargs['stderr'].flush()
+            return process
+        def wait(**kwargs):
+            seen['cleanup'].write_bytes(b'all-descendants-reaped\n'); seen['cleanup'].chmod(0o600)
+            process.poll.return_value = 1
+            return 1
+        process.wait.side_effect = wait
+        def certificate(command, **kwargs):
+            Path(command[command.index('-keyout') + 1]).write_bytes(b'fixture key')
+            Path(command[command.index('-out') + 1]).write_bytes(b'fixture certificate')
+        from io import StringIO
+        warnings = StringIO()
+        with patch.object(vm.subprocess, 'run', side_effect=certificate), \
+                patch.object(vm, 'initrd', return_value=b'fixture'), \
+                patch.object(vm, 'qemu_command', return_value=['synthetic-qemu']), \
+                patch.object(vm.dependency_proxy, 'Broker'), \
+                patch.object(vm.subprocess, 'Popen', side_effect=launch), \
+                patch.object(vm.sys, 'stderr', warnings):
+            with self.assertRaises(vm.ExecutionFailed) as raised:
+                vm.run(runtime, workspace, ['true'], {}, scratch_dir=str(root), failure_evidence=evidence)
+        return raised.exception, warnings.getvalue()
+
+    def test_supervisor_failure_keeps_a_private_log_tail_as_evidence(self):
+        """#3259: a supervisor exit was undiagnosable; its log was discarded."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'supervisor-failures'
+            noise = b'x' * (vm.FAILURE_LOG_TAIL * 2)
+            error, warnings = self.supervisor_failure_fixture(
+                root, noise + b'\nrunsc: SYNTHETIC_GUEST_STDERR cannot create sandbox\n', str(evidence))
+            self.assertEqual(str(error), 'VM execution failed', 'public failure text must not gain guest output')
+            files = list(evidence.iterdir())
+            self.assertEqual(len(files), 1, files)
+            kept = files[0].read_bytes()
+            self.assertTrue(kept.endswith(b'runsc: SYNTHETIC_GUEST_STDERR cannot create sandbox\n'), kept[-200:])
+            self.assertLessEqual(len(kept), vm.FAILURE_LOG_TAIL)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+            self.assertEqual(evidence.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(error.evidence, files[0])
+            self.assertIn('WARN', warnings)
+            self.assertIn('status 1', warnings)
+            self.assertIn(str(files[0]), warnings)
+            self.assertNotIn('SYNTHETIC_GUEST_STDERR', warnings, 'the worker log names the file, never guest output')
+
+    def test_supervisor_failure_evidence_is_bounded_and_refuses_a_shared_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'supervisor-failures'
+            evidence.mkdir(mode=0o700)
+            for index in range(vm.FAILURE_EVIDENCE_KEEP + 3):
+                old = evidence / f'supervisor-{index:020d}-1.log'; old.write_bytes(b'old'); old.chmod(0o600)
+            self.supervisor_failure_fixture(root, b'fresh failure\n', str(evidence))
+            files = sorted(evidence.iterdir())
+            self.assertEqual(len(files), vm.FAILURE_EVIDENCE_KEEP)
+            self.assertTrue(any(path.read_bytes() == b'fresh failure\n' for path in files), 'newest evidence was pruned')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); evidence = root / 'shared'
+            evidence.mkdir(); evidence.chmod(0o755)
+            error, warnings = self.supervisor_failure_fixture(root, b'SYNTHETIC_GUEST_STDERR\n', str(evidence))
+            self.assertIsNone(error.evidence, 'evidence written to a non-private directory')
+            self.assertEqual(list(evidence.iterdir()), [])
+            self.assertIn('WARN', warnings); self.assertIn('status 1', warnings)
+
     def test_explicit_ort_cache_is_read_only_and_pinned_in_guest_environment(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); workspace = root / 'workspace'; workspace.mkdir()
