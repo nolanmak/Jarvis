@@ -670,6 +670,25 @@ impl Store {
         if text.trim().is_empty() {
             return Err(WebChatError::BadRequest("text is empty".into()));
         }
+        self.web_ensure_inbox()?;
+        self.web_post_notice(INBOX_THREAD_ID, text)
+    }
+
+    /// #3235 — a loop report or reminder from a loop created in another
+    /// surface, posted into the Inbox; a reminder carries Acknowledge /
+    /// Dismiss controls for its `(loop_id, cycle_ms)`. Returns the turn id.
+    pub fn web_post_inbox_loop_message(
+        &self,
+        text: &str,
+        control: Option<(&str, i64)>,
+    ) -> WebChatResult<String> {
+        self.web_ensure_inbox()?;
+        self.web_post_loop_message(INBOX_THREAD_ID, text, control)
+    }
+
+    /// Create the Inbox thread (pinned) on first use; unarchive it so a new
+    /// post is seen, keeping a title the owner set.
+    fn web_ensure_inbox(&self) -> WebChatResult<()> {
         let now = now_millis();
         self.web_tx(|conn| {
             conn.execute(
@@ -679,8 +698,7 @@ impl Store {
                 params![INBOX_THREAD_ID, INBOX_TITLE, now],
             )?;
             Ok(())
-        })?;
-        self.web_post_notice(INBOX_THREAD_ID, text)
+        })
     }
 
     /// #3236 — post one phone transcript part into the Phone calls thread
